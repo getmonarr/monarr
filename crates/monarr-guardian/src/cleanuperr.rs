@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -83,12 +83,14 @@ impl Default for CleanuperrPolicyConfig {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+pub const MAX_CLEANUPERR_STRIKES_ENTRIES: usize = 10_000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StrikeCounter {
     pub entries: BTreeMap<String, StrikeEntry>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StrikeEntry {
     pub stalled_strikes: u32,
     pub slow_strikes: u32,
@@ -97,15 +99,19 @@ pub struct StrikeEntry {
 }
 
 impl StrikeCounter {
-    pub fn prune_to_active(&mut self, active: &HashSet<String>) {
-        self.entries.retain(|k, _| active.contains(k));
-        while self.entries.len() > 10_000 {
+    pub fn enforce_entry_cap(&mut self) {
+        while self.entries.len() > MAX_CLEANUPERR_STRIKES_ENTRIES {
             if let Some(first) = self.entries.keys().next().cloned() {
                 self.entries.remove(&first);
             } else {
                 break;
             }
         }
+    }
+
+    pub fn prune_to_active(&mut self, active: &HashSet<String>) {
+        self.entries.retain(|k, _| active.contains(k));
+        self.enforce_entry_cap();
     }
 
     pub fn inc_stalled(&mut self, hash: &str, now: DateTime<Utc>) -> u32 {
@@ -156,6 +162,8 @@ pub struct CleanuperrActionOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CleanuperrExecutionSummary {
     pub dry_run: bool,
+    #[serde(default)]
+    pub hydration_degraded: bool,
     pub evaluated: usize,
     pub flagged: usize,
     pub removed_count: usize,
@@ -178,7 +186,9 @@ pub struct CleanuperrRunner {
     policy_cfg: Arc<RwLock<CleanuperrPolicyConfig>>,
     mutation_policy: Arc<RwLock<MutationPolicy>>,
     strikes: Arc<Mutex<StrikeCounter>>,
+    strikes_loaded: Arc<AtomicBool>,
     recent_summaries: Arc<Mutex<VecDeque<CleanuperrExecutionSummary>>>,
+    hydrate_timeout: Duration,
 }
 
 impl CleanuperrRunner {
@@ -201,8 +211,26 @@ impl CleanuperrRunner {
             policy_cfg: Arc::new(RwLock::new(CleanuperrPolicyConfig::default())),
             mutation_policy: Arc::new(RwLock::new(mutation_policy)),
             strikes: Arc::new(Mutex::new(StrikeCounter::default())),
+            strikes_loaded: Arc::new(AtomicBool::new(false)),
             recent_summaries: Arc::new(Mutex::new(VecDeque::with_capacity(100))),
+            hydrate_timeout: Duration::from_secs(30),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_hydrate_timeout(mut self, timeout: Duration) -> Self {
+        self.hydrate_timeout = timeout;
+        self
+    }
+
+    pub async fn hydrate_strikes(&self) -> Result<()> {
+        let mut strikes_guard = self.strikes.lock().await;
+        if !self.strikes_loaded.load(Ordering::Acquire) {
+            let loaded = self.store.load_cleanuperr_strikes().await?;
+            *strikes_guard = loaded;
+            self.strikes_loaded.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub fn update_config(&self, cfg: CleanuperrConfig, mutation_policy: MutationPolicy) {
@@ -249,11 +277,19 @@ impl CleanuperrRunner {
             || dry_run_override.unwrap_or(cfg.dry_run);
 
         let mut transfers = self.transfers.list_transfers().await?;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(30),
+        let hydration_degraded = tokio::time::timeout(
+            self.hydrate_timeout,
             self.transfers.hydrate_transfers(&mut transfers),
         )
-        .await;
+        .await
+        .is_err();
+        if hydration_degraded {
+            warn!(
+                count = transfers.len(),
+                "cleanuperr hydrate_transfers exceeded 30s bound; forcing dry_run and skipping strike mutation"
+            );
+        }
+        let effective_dry_run = effective_dry_run || hydration_degraded;
 
         let inode_ctx = if pcfg.unlinked_download_enabled {
             self.store.load_protected_inode_context().await?
@@ -263,7 +299,19 @@ impl CleanuperrRunner {
 
         let now = Utc::now();
         let mut strikes_guard = self.strikes.lock().await;
-        let candidates = evaluate_cleanuperr_candidates(
+        if !self.strikes_loaded.load(Ordering::Acquire) {
+            match self.store.load_cleanuperr_strikes().await {
+                Ok(loaded) => {
+                    *strikes_guard = loaded;
+                    self.strikes_loaded.store(true, Ordering::Release);
+                }
+                Err(e) => {
+                    warn!(error = %e, "failed to load guardian.cleanuperr_strikes");
+                }
+            }
+        }
+        let before_strikes = strikes_guard.clone();
+        let candidates = evaluate_cleanuperr_candidates_with_hydration(
             &transfers,
             &cfg,
             &pcfg,
@@ -271,8 +319,19 @@ impl CleanuperrRunner {
             &inode_ctx,
             &mut strikes_guard,
             now,
+            hydration_degraded,
         );
+        let strikes_snapshot = if !hydration_degraded && *strikes_guard != before_strikes {
+            Some(strikes_guard.clone())
+        } else {
+            None
+        };
         drop(strikes_guard);
+        if let Some(updated_strikes) = strikes_snapshot {
+            if let Err(e) = self.store.save_cleanuperr_strikes(&updated_strikes).await {
+                warn!(error = %e, "failed to persist guardian.cleanuperr_strikes");
+            }
+        }
 
         let mut removed_count = 0usize;
         let mut quarantined_count = 0usize;
@@ -548,6 +607,7 @@ impl CleanuperrRunner {
 
         let summary = CleanuperrExecutionSummary {
             dry_run: effective_dry_run,
+            hydration_degraded,
             evaluated: transfers.len(),
             flagged: candidates.len(),
             removed_count,
@@ -614,6 +674,7 @@ fn normalized_tracker_domain(tr: &TransferInfo) -> Option<String> {
         .filter(|d| !d.is_empty())
 }
 
+#[cfg(test)]
 fn evaluate_cleanuperr_candidates<'a>(
     transfers: &'a [TransferInfo],
     cfg: &CleanuperrConfig,
@@ -623,11 +684,29 @@ fn evaluate_cleanuperr_candidates<'a>(
     strikes: &mut StrikeCounter,
     now: DateTime<Utc>,
 ) -> Vec<CleanuperrCandidate<'a>> {
+    evaluate_cleanuperr_candidates_with_hydration(
+        transfers, cfg, pcfg, g_cfg, inode_ctx, strikes, now, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_cleanuperr_candidates_with_hydration<'a>(
+    transfers: &'a [TransferInfo],
+    cfg: &CleanuperrConfig,
+    pcfg: &CleanuperrPolicyConfig,
+    g_cfg: &monarr_core::config::GuardianConfig,
+    inode_ctx: &ProtectedInodeContext,
+    strikes: &mut StrikeCounter,
+    now: DateTime<Utc>,
+    hydration_degraded: bool,
+) -> Vec<CleanuperrCandidate<'a>> {
     let active_hashes: HashSet<String> = transfers
         .iter()
         .map(|t| t.info_hash.trim().to_ascii_lowercase())
         .collect();
-    strikes.prune_to_active(&active_hashes);
+    if !hydration_degraded {
+        strikes.prune_to_active(&active_hashes);
+    }
 
     // Fleet-wide Unregistered outage protection matching GuardianEngine::audit:
     // suppress `unregistered_tracker` candidates when a tracker shows a mass unregistered
@@ -752,22 +831,24 @@ fn evaluate_cleanuperr_candidates<'a>(
                 || tr.download_rate_bps <= pcfg.stalled_min_speed_bps)
             && (now - tr.last_activity_at.unwrap_or(tr.added_at)) >= stalled_grace;
         if stalled_now && !(pcfg.stalled_ignore_private_trackers && tr.is_private) {
-            let count = strikes.inc_stalled(&hash_low, now);
-            if count >= pcfg.stalled_max_strikes.max(1) {
-                out.push(CleanuperrCandidate {
-                    transfer: tr,
-                    verdict: "stalled_candidate_for_swap".into(),
-                    reason: format!(
-                        "stalled at {:.1}% ({} B/s) past {}m ({count}/{} strikes)",
-                        tr.progress * 100.0,
-                        tr.download_rate_bps,
-                        cfg.stalled_threshold_minutes,
-                        pcfg.stalled_max_strikes.max(1)
-                    ),
-                });
-                continue;
+            if !hydration_degraded {
+                let count = strikes.inc_stalled(&hash_low, now);
+                if count >= pcfg.stalled_max_strikes.max(1) {
+                    out.push(CleanuperrCandidate {
+                        transfer: tr,
+                        verdict: "stalled_candidate_for_swap".into(),
+                        reason: format!(
+                            "stalled at {:.1}% ({} B/s) past {}m ({count}/{} strikes)",
+                            tr.progress * 100.0,
+                            tr.download_rate_bps,
+                            cfg.stalled_threshold_minutes,
+                            pcfg.stalled_max_strikes.max(1)
+                        ),
+                    });
+                    continue;
+                }
             }
-        } else {
+        } else if !hydration_degraded {
             strikes.reset_stalled(&hash_low);
         }
 
@@ -778,21 +859,23 @@ fn evaluate_cleanuperr_candidates<'a>(
             && tr.download_rate_bps < pcfg.slow_min_speed_bps
             && (now - tr.added_at) >= stalled_grace;
         if slow_now && !(pcfg.stalled_ignore_private_trackers && tr.is_private) {
-            let count = strikes.inc_slow(&hash_low, now);
-            if count >= pcfg.slow_max_strikes.max(1) {
-                out.push(CleanuperrCandidate {
-                    transfer: tr,
-                    verdict: "slow_download".into(),
-                    reason: format!(
-                        "slow download {} B/s < {} B/s ({count}/{} strikes)",
-                        tr.download_rate_bps,
-                        pcfg.slow_min_speed_bps,
-                        pcfg.slow_max_strikes.max(1)
-                    ),
-                });
-                continue;
+            if !hydration_degraded {
+                let count = strikes.inc_slow(&hash_low, now);
+                if count >= pcfg.slow_max_strikes.max(1) {
+                    out.push(CleanuperrCandidate {
+                        transfer: tr,
+                        verdict: "slow_download".into(),
+                        reason: format!(
+                            "slow download {} B/s < {} B/s ({count}/{} strikes)",
+                            tr.download_rate_bps,
+                            pcfg.slow_min_speed_bps,
+                            pcfg.slow_max_strikes.max(1)
+                        ),
+                    });
+                    continue;
+                }
             }
-        } else {
+        } else if !hydration_degraded {
             strikes.reset_slow(&hash_low);
         }
 
@@ -966,6 +1049,7 @@ mod tests {
             seeding_time_limit_mins: None,
             inactive_seeding_time_limit_mins: None,
             client_state: None,
+            ..TransferInfo::default()
         }
     }
 
@@ -974,7 +1058,7 @@ mod tests {
         let now = Utc::now();
         let tr = sample_transfer(
             "dormant1",
-            TransferBackendKind::NativeBt,
+            TransferBackendKind::Qbittorrent,
             Some("tracker.example"),
             Some("dormant (tracker outage suspected, retrying): Unregistered torrent"),
             10,
@@ -1004,7 +1088,7 @@ mod tests {
         let now = Utc::now();
         let tr = sample_transfer(
             "perm1",
-            TransferBackendKind::NativeBt,
+            TransferBackendKind::Qbittorrent,
             Some("tracker.example"),
             Some("stopped (permanent): Unregistered torrent"),
             10,
@@ -1134,5 +1218,127 @@ mod tests {
         assert!(candidates
             .iter()
             .all(|c| c.verdict != "unregistered_tracker"));
+    }
+
+    #[tokio::test]
+    async fn cleanuperr_strikes_persist_across_runner_restart() {
+        use async_trait::async_trait;
+        use monarr_core::config::ExternalClientsConfig;
+        use monarr_core::TransferBackendKind;
+
+        struct StalledBackend(TransferInfo);
+
+        #[async_trait]
+        impl TransferBackend for StalledBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "stalled-qbit"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(vec![self.0.clone()])
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok((self.0.info_hash == info_hash).then(|| self.0.clone()))
+            }
+            async fn add_transfer(
+                &self,
+                _req: monarr_core::AddTransferRequest,
+            ) -> Result<TransferInfo> {
+                Err(MonarrError::Internal("unused".into()))
+            }
+            async fn control_transfer(
+                &self,
+                _info_hash: &str,
+                _action: TransferAction,
+                _delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let mut tr = sample_transfer(
+            "stalled_persist_1",
+            TransferBackendKind::Qbittorrent,
+            Some("tracker.example"),
+            None,
+            0,
+            now,
+        );
+        tr.state = TransferState::Downloading;
+        tr.client_state = Some("stalledDL".into());
+        tr.progress = 0.25;
+        tr.downloaded_bytes = 250_000;
+        tr.added_at = now - ChronoDuration::hours(3);
+
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(Arc::new(StalledBackend(tr))).await;
+        let events = EventBus::default();
+        let c_cfg = CleanuperrConfig {
+            enabled: true,
+            dry_run: true,
+            stalled_threshold_minutes: 60,
+            allowed_categories: vec!["tv-sonarr".into()],
+            ..Default::default()
+        };
+        let p_cfg = CleanuperrPolicyConfig {
+            stalled_max_strikes: 3,
+            ..Default::default()
+        };
+
+        let make_runner = || {
+            let guardian = GuardianEngine::new(
+                GuardianConfig::default(),
+                vec![],
+                db.clone(),
+                router.clone(),
+                events.clone(),
+            );
+            let runner = CleanuperrRunner::new(
+                guardian,
+                db.clone(),
+                router.clone(),
+                events.clone(),
+                c_cfg.clone(),
+                MutationPolicy::default(),
+            );
+            runner.update_policy_config(p_cfg.clone());
+            runner
+        };
+
+        // Pass 1 (runner A): strike 1/3 -> not flagged yet, persisted to kv_settings.
+        let r1 = make_runner();
+        let s1 = r1.run_once(None).await.unwrap();
+        assert_eq!(s1.flagged, 0);
+        drop(r1);
+
+        // Pass 2 (fresh runner B after simulated restart): loads strike 1, increments to 2/3.
+        let r2 = make_runner();
+        let s2 = r2.run_once(None).await.unwrap();
+        assert_eq!(s2.flagged, 0);
+        let persisted = GuardianStore::new(db.clone())
+            .load_cleanuperr_strikes()
+            .await
+            .unwrap();
+        assert_eq!(
+            persisted
+                .entries
+                .get("stalled_persist_1")
+                .map(|e| e.stalled_strikes),
+            Some(2)
+        );
+        drop(r2);
+
+        // Pass 3 (fresh runner C): loads strike 2, hits 3/3 -> flagged!
+        let r3 = make_runner();
+        let s3 = r3.run_once(None).await.unwrap();
+        assert_eq!(s3.flagged, 1);
+        assert_eq!(s3.outcomes[0].verdict, "stalled_candidate_for_swap");
     }
 }

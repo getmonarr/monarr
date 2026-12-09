@@ -1,7 +1,9 @@
 use crate::{
     bytes_json_response, check_auth, check_ws_query_token, json_err, monarr_err_response,
-    send_ws_with_timeout, WebAppState, WebReadCache, WebTelemetryState, WsActiveGuard, WsKind,
+    send_ws_with_timeout, EffectiveWebConfig, WebAppState, WebReadCache, WebTelemetryState,
+    WsActiveGuard, WsKind, WS_IDLE_TIMEOUT, WS_PING_INTERVAL,
 };
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -21,13 +23,14 @@ pub(crate) const WORLD_BORDERS_BIN: &[u8] = include_bytes!("ui/world_borders.bin
 #[cfg(test)]
 pub(crate) const WORLD_FIBER_BIN: &[u8] = include_bytes!("ui/world_fiber.bin");
 #[cfg(test)]
-pub(crate) const UI_GLOBE_JS: &str = include_str!("ui/globe.js");
+pub(crate) const UI_GLOBE_JS: &str = include_str!("ui/dist/globe.min.js");
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct GlobeSnapshotQuery {
     hash: Option<String>,
     backend: Option<String>,
     token: Option<String>,
+    ticket: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,13 +93,44 @@ pub(crate) async fn asset_world_fiber(headers: HeaderMap) -> Response {
     )
 }
 
-pub(crate) async fn asset_globe_js(headers: HeaderMap) -> Response {
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct AssetVersionQuery {
+    v: Option<String>,
+}
+
+fn validate_globe_hash_filter(
+    raw: Option<&str>,
+) -> std::result::Result<Option<String>, &'static str> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(Some(trimmed.to_ascii_lowercase()))
+    } else {
+        Err("invalid hash filter: expected 40-character hex info_hash")
+    }
+}
+
+pub(crate) async fn asset_globe_js(
+    headers: HeaderMap,
+    Query(q): Query<AssetVersionQuery>,
+) -> Response {
+    let expected_v = crate::assets::GLOBE_JS_ETAG.trim_matches('"');
+    let cache_control = if q.v.as_deref().map(str::trim) == Some(expected_v) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=300, must-revalidate"
+    };
     crate::assets::serve_precompressed_asset(
         &headers,
         crate::assets::GLOBE_JS_GZ,
         "application/javascript; charset=utf-8",
         crate::assets::GLOBE_JS_ETAG,
-        "public, max-age=300, must-revalidate",
+        cache_control,
     )
 }
 
@@ -122,8 +156,12 @@ pub(crate) async fn api_globe_snapshot(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let valid_hash = match validate_globe_hash_filter(q.hash.as_deref()) {
+        Ok(h) => h,
+        Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
+    };
     match cache
-        .get_globe_snapshot_json(&st, q.hash.as_deref(), q.backend.as_deref())
+        .get_globe_snapshot_json(&st, valid_hash.as_deref(), q.backend.as_deref())
         .await
     {
         Ok(bytes) => bytes_json_response(bytes),
@@ -230,6 +268,7 @@ pub(crate) async fn api_globe_geocode(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn ws_globe(
     ws: std::result::Result<
         WebSocketUpgrade,
@@ -238,16 +277,44 @@ pub(crate) async fn ws_globe(
     State(st): State<WebAppState>,
     Extension(tel): Extension<Arc<WebTelemetryState>>,
     Extension(cache): Extension<Arc<WebReadCache>>,
+    Extension(ws_tickets): Extension<Arc<crate::auth::WsTicketStore>>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     headers: HeaderMap,
     Query(params): Query<GlobeSnapshotQuery>,
 ) -> Response {
-    if !(check_auth(&st.cfg, &headers) || check_ws_query_token(&st.cfg, params.token.as_deref())) {
+    let eff_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    let mut authorized = check_auth(eff_cfg, &headers)
+        || check_ws_query_token(eff_cfg, params.token.as_deref())
+        || params
+            .ticket
+            .as_deref()
+            .is_some_and(|t| ws_tickets.consume(t, crate::auth::WsTicketScope::Globe));
+    if !authorized {
+        let cookie_tok = crate::auth::extract_session_cookie(&headers);
+        if let Some(tok) = cookie_tok.as_deref().or(params.token.as_deref()) {
+            if let Ok(val) = st.control.seerr_validate_session(tok).await {
+                if val.get("valid").and_then(Value::as_bool).unwrap_or(false)
+                    && val
+                        .get("user")
+                        .and_then(|u| u.get("role"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| r.eq_ignore_ascii_case("admin"))
+                {
+                    authorized = true;
+                }
+            }
+        }
+    }
+    if !authorized {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let initial_hash = params
-        .hash
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
+    let initial_hash = match validate_globe_hash_filter(params.hash.as_deref()) {
+        Ok(h) => h,
+        Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
+    };
     let initial_backend = params
         .backend
         .map(|s| s.trim().to_ascii_lowercase())
@@ -301,6 +368,30 @@ fn globe_snapshot_summary_hash(snap: &monarr_core::GlobeSnapshot) -> u64 {
 }
 
 async fn handle_globe_ws(
+    socket: WebSocket,
+    st: WebAppState,
+    active_hash: Option<String>,
+    active_backend: Option<String>,
+    tel: Arc<WebTelemetryState>,
+    cache: Arc<WebReadCache>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    handle_globe_ws_with_keepalive(
+        socket,
+        st,
+        active_hash,
+        active_backend,
+        tel,
+        cache,
+        permit,
+        WS_PING_INTERVAL,
+        WS_IDLE_TIMEOUT,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_globe_ws_with_keepalive(
     mut socket: WebSocket,
     st: WebAppState,
     mut active_hash: Option<String>,
@@ -308,6 +399,8 @@ async fn handle_globe_ws(
     tel: Arc<WebTelemetryState>,
     cache: Arc<WebReadCache>,
     permit: tokio::sync::OwnedSemaphorePermit,
+    ping_every: Duration,
+    idle_timeout: Duration,
 ) {
     let _ws_guard = WsActiveGuard::new(tel, WsKind::Globe, permit);
     let mut tick_ms = 500u64;
@@ -324,6 +417,10 @@ async fn handle_globe_ws(
     let mut send_full_snapshot = true;
     let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_activity = tokio::time::Instant::now();
+    let mut ping_interval =
+        tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         if send_full_snapshot {
@@ -370,6 +467,14 @@ async fn handle_globe_ws(
         }
 
         tokio::select! {
+            _ = ping_interval.tick() => {
+                if last_activity.elapsed() >= idle_timeout {
+                    break;
+                }
+                if !send_ws_with_timeout(&mut socket, Message::Ping(Bytes::new())).await {
+                    break;
+                }
+            }
             _ = interval.tick() => {
                 if next_retry_at.is_some_and(|t| tokio::time::Instant::now() < t) {
                     continue;
@@ -445,14 +550,48 @@ async fn handle_globe_ws(
             inbound = socket.recv() => {
                 match inbound {
                     Some(Ok(Message::Text(txt))) => {
+                        last_activity = tokio::time::Instant::now();
                         if let Ok(cmd) = serde_json::from_str::<Value>(&txt) {
                             let mut changed = false;
                             if let Some(h) = cmd.get("hash") {
-                                active_hash = h
-                                    .as_str()
-                                    .map(|s| s.trim().to_ascii_lowercase())
-                                    .filter(|s| !s.is_empty());
-                                changed = true;
+                                if h.is_null() {
+                                    active_hash = None;
+                                    changed = true;
+                                } else if let Some(raw_hash) = h.as_str() {
+                                    match validate_globe_hash_filter(Some(raw_hash)) {
+                                        Ok(valid) => {
+                                            active_hash = valid;
+                                            changed = true;
+                                        }
+                                        Err(msg) => {
+                                            let err_msg = json!({
+                                                "type": "error",
+                                                "error": msg,
+                                            });
+                                            if !send_ws_with_timeout(
+                                                &mut socket,
+                                                Message::Text(err_msg.to_string().into()),
+                                            )
+                                            .await
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let err_msg = json!({
+                                        "type": "error",
+                                        "error": "invalid hash filter: expected 40-character hex info_hash",
+                                    });
+                                    if !send_ws_with_timeout(
+                                        &mut socket,
+                                        Message::Text(err_msg.to_string().into()),
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                }
                             }
                             if let Some(b) = cmd.get("backend") {
                                 active_backend = b
@@ -467,9 +606,13 @@ async fn handle_globe_ws(
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
+                        last_activity = tokio::time::Instant::now();
                         if !send_ws_with_timeout(&mut socket, Message::Pong(p)).await {
                             break;
                         }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
+                        last_activity = tokio::time::Instant::now();
                     }
                     Some(Ok(Message::Close(_))) => {
                         // Advance socket once so tokio-tungstenite flushes its queued Close reply frame.
@@ -477,7 +620,6 @@ async fn handle_globe_ws(
                         break;
                     }
                     None | Some(Err(_)) => break,
-                    Some(Ok(_)) => {}
                 }
             }
         }
@@ -543,7 +685,7 @@ mod tests {
             let n = self.tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let active_backend = match backend.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
                 Some("qbittorrent") | Some("qbit") => Some(TransferBackendKind::Qbittorrent),
-                Some("native_bt") | Some("native-bt") => Some(TransferBackendKind::NativeBt),
+                Some("transmission") => Some(TransferBackendKind::Transmission),
                 _ => None,
             };
             let all_peers = vec![
@@ -551,7 +693,7 @@ mod tests {
                     peer_token: "p_a1b2c3d4e5f6".into(),
                     torrent_hash: "deadbeef1234".into(),
                     torrent_name: "Ubuntu ISO".into(),
-                    backend: TransferBackendKind::NativeBt,
+                    backend: TransferBackendKind::Transmission,
                     area_label: "Amsterdam, NL".into(),
                     country_code: Some("NL".into()),
                     geo_key: "NL:Amsterdam".into(),
@@ -634,8 +776,9 @@ mod tests {
                 active_backend,
                 backends: vec![
                     GlobeBackendSummary {
-                        backend: TransferBackendKind::NativeBt,
-                        label: "Monarr BT".into(),
+                        backend: TransferBackendKind::Transmission,
+                        instance_id: Some("transmission".into()),
+                        label: "Transmission".into(),
                         reachable: true,
                         read_only: false,
                         active_torrents: 1,
@@ -646,6 +789,7 @@ mod tests {
                     },
                     GlobeBackendSummary {
                         backend: TransferBackendKind::Qbittorrent,
+                        instance_id: Some("qbit-main".into()),
                         label: "qBittorrent".into(),
                         reachable: true,
                         read_only: true,
@@ -659,7 +803,7 @@ mod tests {
                 torrents: vec![GlobeTorrentSummary {
                     info_hash: "deadbeef1234".into(),
                     name: "Ubuntu ISO".into(),
-                    backend: TransferBackendKind::NativeBt,
+                    backend: TransferBackendKind::Transmission,
                     peer_count: 1,
                     dl_bps: 125_000,
                     ul_bps: 0,
@@ -884,7 +1028,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/globe/history?mode=cumulative&range=24h&backend=native_bt")
+                    .uri("/api/v1/globe/history?mode=cumulative&range=24h&backend=qbittorrent")
                     .header("Authorization", "Bearer secret-globe-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -896,7 +1040,7 @@ mod tests {
             .await
             .unwrap();
         let hist_json: Value = serde_json::from_slice(&hist_bytes).unwrap();
-        assert_eq!(hist_json["backend"], "native_bt");
+        assert_eq!(hist_json["backend"], "qbittorrent");
 
         // Assets serve cleanly
         let map_resp = app
@@ -1078,5 +1222,124 @@ mod tests {
             globe_snapshot_summary_hash(&base),
             globe_snapshot_summary_hash(&changed)
         );
+    }
+
+    #[tokio::test]
+    async fn w2b_globe_hash_validation_and_immutable_asset_cache() {
+        // 1. validate_globe_hash_filter accepts empty/40-hex and rejects malformed hashes.
+        assert_eq!(validate_globe_hash_filter(None), Ok(None));
+        assert_eq!(validate_globe_hash_filter(Some("   ")), Ok(None));
+        let upper_hash = "0123456789ABCDEF0123456789ABCDEF01234567";
+        assert_eq!(
+            validate_globe_hash_filter(Some(upper_hash)),
+            Ok(Some(upper_hash.to_ascii_lowercase()))
+        );
+        assert!(validate_globe_hash_filter(Some("short-hash")).is_err());
+        assert!(
+            validate_globe_hash_filter(Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")).is_err()
+        );
+
+        let ctrl = Arc::new(GlobeTestControl {
+            tick: std::sync::atomic::AtomicU64::new(0),
+        });
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("globe-tok")),
+                    ..Default::default()
+                },
+                control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // 2. /assets/globe.js uses immutable cache ONLY when ?v= matches GLOBE_JS_ETAG.
+        let unversioned = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/globe.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unversioned.status(), StatusCode::OK);
+        assert_eq!(
+            unversioned
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=300, must-revalidate")
+        );
+
+        let expected_v = crate::assets::GLOBE_JS_ETAG.trim_matches('"');
+        let versioned = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/assets/globe.js?v={expected_v}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(versioned.status(), StatusCode::OK);
+        assert_eq!(
+            versioned
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        let wrong_v = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/globe.js?v=stale0000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            wrong_v
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=300, must-revalidate")
+        );
+
+        // 3. Invalid hash filter is rejected with 400 before bypassing WebReadCache.
+        let bad_snap = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/globe/snapshot?hash=not-40-hex")
+                    .header(axum::http::header::AUTHORIZATION, "Bearer globe-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_snap.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(ctrl.tick.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        let bad_ws = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/globe?hash=not-40-hex")
+                    .header(axum::http::header::AUTHORIZATION, "Bearer globe-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ws.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(ctrl.tick.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }

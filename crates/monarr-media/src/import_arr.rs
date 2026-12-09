@@ -1,7 +1,10 @@
 use chrono::Utc;
 use monarr_core::{CatalogItem, MediaKind, MonarrError, Result};
 use monarr_db::Database;
-use reqwest::Client;
+use monarr_kernel::{
+    read_bounded_json, redact_error, redact_url, validate_http_url_with_policy, HttpClientPool,
+    IpScopePolicy,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -54,36 +57,47 @@ pub async fn import_from_arr(
     db: &Database,
     dry_run: bool,
 ) -> Result<ArrImportSummary> {
-    let client = Client::builder()
-        .user_agent("Monarr/0.1.0")
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| MonarrError::Network(e.to_string()))?;
-
-    let base = base_url.trim_end_matches('/');
+    let validated_base =
+        validate_http_url_with_policy(base_url, IpScopePolicy::AllowPrivateButBlockMetadata)?;
+    let base = validated_base.as_str().trim_end_matches('/');
     let endpoint = match kind {
         ArrSourceKind::Sonarr => format!("{base}/api/v3/series"),
         ArrSourceKind::Radarr => format!("{base}/api/v3/movie"),
         ArrSourceKind::Prowlarr => format!("{base}/api/v1/indexer"),
     };
+    let endpoint_url =
+        validate_http_url_with_policy(&endpoint, IpScopePolicy::AllowPrivateButBlockMetadata)?;
+    let safe_endpoint = redact_url(endpoint_url.as_str());
 
-    let resp = client
-        .get(&endpoint)
+    let resp = HttpClientPool::shared()
+        .no_redirect_lan_safe()
+        .get(endpoint_url)
         .header("X-Api-Key", api_key)
+        .timeout(Duration::from_secs(20))
         .send()
         .await
-        .map_err(|e| MonarrError::Network(format!("{} GET '{endpoint}': {e}", kind.as_str())))?;
-    if !resp.status().is_success() {
-        return Err(MonarrError::Network(format!(
-            "{} GET '{endpoint}' HTTP {}",
+        .map_err(|e| {
+            MonarrError::Network(format!(
+                "{} GET '{safe_endpoint}': {}",
+                kind.as_str(),
+                redact_error(&e)
+            ))
+        })?;
+    if resp.status().is_redirection() {
+        return Err(MonarrError::Policy(format!(
+            "{} GET '{safe_endpoint}' refused HTTP redirect {} (redirect following disabled to protect X-Api-Key)",
             kind.as_str(),
             resp.status()
         )));
     }
-    let rows: Vec<Value> = resp
-        .json()
-        .await
-        .map_err(|e| MonarrError::Parse(format!("invalid {} JSON: {e}", kind.as_str())))?;
+    if !resp.status().is_success() {
+        return Err(MonarrError::Network(format!(
+            "{} GET '{safe_endpoint}' HTTP {}",
+            kind.as_str(),
+            resp.status()
+        )));
+    }
+    let rows: Vec<Value> = read_bounded_json(resp, 16 * 1024 * 1024).await?;
 
     let now = Utc::now();
     let mut items = Vec::new();
@@ -436,5 +450,70 @@ mod tests {
         assert_eq!(prowl.discovered, 1);
         assert_eq!(prowl.indexers[0]["kind"], "torznab");
         assert_eq!(prowl.indexers[0]["api_key"], "[REDACTED]");
+    }
+
+    #[tokio::test]
+    async fn import_arr_never_follows_redirects_or_leaks_api_key() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let trap_hits = Arc::new(AtomicUsize::new(0));
+        let trap_hits_c = Arc::clone(&trap_hits);
+        let trap_app = Router::new().fallback(get(move |headers: HeaderMap| {
+            let hits = Arc::clone(&trap_hits_c);
+            async move {
+                let _ = headers.get("X-Api-Key");
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(json!([]))
+            }
+        }));
+        let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_addr = trap_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(trap_listener, trap_app).await;
+        });
+
+        let trap_url = format!("http://{trap_addr}/steal");
+        let redirect_app = Router::new().fallback(get(move || {
+            let loc = trap_url.clone();
+            async move { (StatusCode::FOUND, [("Location", loc)], "").into_response() }
+        }));
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(redirect_listener, redirect_app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let base = format!("http://{redirect_addr}");
+        for kind in [
+            ArrSourceKind::Sonarr,
+            ArrSourceKind::Radarr,
+            ArrSourceKind::Prowlarr,
+        ] {
+            let res = import_from_arr(kind, &base, "secret-arr-key", &db, true).await;
+            assert!(res.is_err(), "redirect must fail closed for {kind:?}");
+        }
+        assert_eq!(
+            trap_hits.load(Ordering::SeqCst),
+            0,
+            "redirect must NEVER be followed or leak X-Api-Key"
+        );
+
+        // Metadata endpoints must be blocked even under LAN opt-in.
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://metadata.google.internal",
+        ] {
+            let err = import_from_arr(ArrSourceKind::Sonarr, blocked, "secret-arr-key", &db, true)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy error for '{blocked}', got {err}"
+            );
+        }
     }
 }

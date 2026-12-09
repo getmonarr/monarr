@@ -255,10 +255,12 @@ impl TmdbClient {
         if self.is_bearer_token() {
             req = req.bearer_auth(self.api_key.expose_secret().trim());
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| MonarrError::Network(format!("TMDB request failed for '{path}': {e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            MonarrError::Network(format!(
+                "TMDB request failed for '{path}': {}",
+                monarr_kernel::redact_error(&e)
+            ))
+        })?;
 
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let retry_after = resp
@@ -288,10 +290,7 @@ impl TmdbClient {
                 resp.status()
             )));
         }
-        let val = resp
-            .json::<Value>()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("TMDB JSON decode error on '{path}': {e}")))?;
+        let val = monarr_kernel::read_bounded_json::<Value>(resp, 8 * 1024 * 1024).await?;
         {
             let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(cache_key, (Instant::now(), val.clone()));
@@ -1385,5 +1384,32 @@ mod tests {
         assert_eq!(det.vote_average, Some(8.4));
         assert_eq!(det.vote_count, Some(500));
         assert_eq!(det.production_companies[0].name, "A24");
+    }
+
+    #[tokio::test]
+    async fn tmdb_v3_api_key_is_redacted_in_transport_errors() {
+        let sentinel_key = "tmdb-test-000000000000";
+        // Bind and immediately drop a loopback listener so connect fails deterministically.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let client = TmdbClient::new(
+            monarr_kernel::HttpClientPool::shared()
+                .no_redirect_lan_safe()
+                .clone(),
+            Some(&format!("http://{closed_addr}")),
+            SecretString::new(sentinel_key),
+            Arc::new(ProviderRateLimiter::new(100, Duration::from_secs(1))),
+        );
+        let err = client
+            .verify_key()
+            .await
+            .expect_err("connection to closed port must fail");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(sentinel_key),
+            "TMDB v3 api_key leaked into error message: {msg}"
+        );
     }
 }

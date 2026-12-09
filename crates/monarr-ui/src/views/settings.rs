@@ -1,12 +1,12 @@
 use crate::api::{api_get, api_post, arr_field, b_field, s_field, url_encode};
+use crate::components::dom as sk;
+use crate::json_lite::{json, Value};
 use crate::state::{AppState, Route, SettingsTab};
-use crate::views::schedule::kit as sk;
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
 
-#[component]
-pub fn SettingsView(tab: Signal<SettingsTab>) -> impl IntoView {
+#[inline(never)]
+pub fn settings_view(tab: Signal<SettingsTab>) -> AnyView {
     let app = expect_context::<AppState>();
     let tab_btns: Vec<AnyView> = [
         (SettingsTab::Indexers, "Indexers & Scorer"),
@@ -38,22 +38,12 @@ pub fn SettingsView(tab: Signal<SettingsTab>) -> impl IntoView {
         vec![
             sk::el("subnav-bar", vec![sk::el("subnav-tabs", tab_btns)]),
             sk::dyn_v(move || match tab.get() {
-                SettingsTab::Indexers => {
-                    view! { <crate::views::settings_indexers::IndexersWorkspace /> }.into_any()
-                }
-                SettingsTab::Profiles => {
-                    view! { <crate::views::settings_profiles::ProfilesWorkspace /> }.into_any()
-                }
+                SettingsTab::Indexers => crate::views::settings_indexers::indexers_workspace(),
+                SettingsTab::Profiles => crate::views::settings_profiles::profiles_workspace(),
                 SettingsTab::Vault => render_vault_workspace(app),
-                SettingsTab::Setup => {
-                    view! { <crate::views::settings_setup::SetupWorkspace /> }.into_any()
-                }
-                SettingsTab::Transition => {
-                    view! { <crate::views::transition::TransitionWorkspace /> }.into_any()
-                }
-                SettingsTab::System => {
-                    view! { <crate::views::settings_system::SystemWorkspace /> }.into_any()
-                }
+                SettingsTab::Setup => crate::views::settings_setup::setup_workspace(),
+                SettingsTab::Transition => crate::views::transition::transition_workspace(),
+                SettingsTab::System => crate::views::settings_system::system_workspace(),
             }),
         ],
     )
@@ -115,7 +105,11 @@ fn render_vault_workspace(app: AppState) -> AnyView {
                             btns.push(sk::btn("btn xs", "Test", move || {
                                 sk::fire_post(
                                     app,
-                                    format!("/api/v1/secrets/{}/test", url_encode(&k_tst)),
+                                    crate::api::fmt_wrap(
+                                        "/api/v1/secrets/",
+                                        &(url_encode(&k_tst)),
+                                        "/test",
+                                    ),
                                     json!({}),
                                     "Secret test passed",
                                     false,
@@ -125,11 +119,10 @@ fn render_vault_workspace(app: AppState) -> AnyView {
                         sk::el(
                             "subbox row",
                             vec![
-                                sk::el_s(
-                                    "",
-                                    "min-width:0;",
+                                sk::el(
+                                    "mw-0",
                                     vec![
-                                        sk::div_ts("mono trunc", "font-weight:600;", k),
+                                        sk::div_t("mono trunc fw-600", k),
                                         sk::status_badge(
                                             if set { "ok" } else { "warn" },
                                             if set { "Sealed" } else { "Unset" }.to_string(),
@@ -167,8 +160,7 @@ fn render_vault_workspace(app: AppState) -> AnyView {
                     ),
                     sk::input_sig(
                         "password",
-                        "",
-                        "flex:1;min-width:240px;",
+                        "f-240",
                         "Paste announce URL (masked, sealed immediately)...",
                         announce_url,
                     ),
@@ -200,10 +192,9 @@ fn render_vault_workspace(app: AppState) -> AnyView {
         sk::el(
             "stack",
             vec![
-                sk::div_ts("mono trunc", "font-weight:600;", key),
+                sk::div_t("mono trunc fw-600", key),
                 sk::input_sig(
                     "password",
-                    "",
                     "",
                     "Paste API key, token, or passkey...",
                     edit_val,
@@ -218,7 +209,7 @@ fn render_vault_workspace(app: AppState) -> AnyView {
                     edit_val.set(String::new());
                     spawn_local(async move {
                         match api_post(
-                            &format!("/api/v1/secrets/{}", url_encode(&k)),
+                            &crate::api::fmt_pre("/api/v1/secrets/", &(url_encode(&k))),
                             json!({ "value": val }),
                         )
                         .await

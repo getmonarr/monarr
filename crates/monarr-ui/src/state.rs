@@ -1,6 +1,6 @@
 use crate::api::{get_stored, set_root_dataset, set_stored};
+use crate::json_lite::Value;
 use leptos::prelude::*;
-use serde_json::Value;
 
 pub const POSTPROCESS_CAPABLE_MODULES: &[&str] = &[
     "media-subtitles",
@@ -89,7 +89,6 @@ pub fn parse_module_status(m: &Value) -> ModuleStatus {
 pub enum Route {
     Overview,
     Library(LibraryTab),
-    Schedule,
     Requests(RequestsTab),
     Pipeline(PipelineTab),
     Globe,
@@ -104,6 +103,7 @@ pub enum LibraryTab {
     Youtube,
     All,
     Collections,
+    Schedule,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,9 +159,9 @@ impl Route {
                 LibraryTab::Youtube => "/library/youtube",
                 LibraryTab::All => "/library/all",
                 LibraryTab::Collections => "/library/collections",
+                LibraryTab::Schedule => "/library/schedule",
             }
             .to_string(),
-            Route::Schedule => "/schedule".to_string(),
             Route::Requests(t) => match t {
                 RequestsTab::Discover => "/requests",
                 RequestsTab::Requests => "/requests/list",
@@ -211,7 +211,7 @@ impl Route {
                 "youtube" => Route::Library(LibraryTab::Youtube),
                 "catalog" => Route::Library(LibraryTab::All),
                 "collections" => Route::Library(LibraryTab::Collections),
-                "calendar" => Route::Schedule,
+                "calendar" => Route::Library(LibraryTab::Schedule),
                 "requests" => Route::Requests(RequestsTab::Discover),
                 "transfers" => Route::Pipeline(PipelineTab::Transfers),
                 "wanted" | "wanted/missing" | "wanted/cutoff" | "wanted/unreleased"
@@ -245,8 +245,8 @@ impl Route {
             Route::Library(LibraryTab::All)
         } else if p == "/library/collections" {
             Route::Library(LibraryTab::Collections)
-        } else if p.starts_with("/schedule") {
-            Route::Schedule
+        } else if p == "/library/schedule" || p.starts_with("/schedule") {
+            Route::Library(LibraryTab::Schedule)
         } else if p == "/requests/list" {
             Route::Requests(RequestsTab::Requests)
         } else if p == "/requests/issues" {
@@ -306,7 +306,7 @@ impl Route {
             Route::Library(LibraryTab::Youtube) => "Library · YouTube & Feeds",
             Route::Library(LibraryTab::All) => "Library · All Media",
             Route::Library(LibraryTab::Collections) => "Library · Collections & Overlays",
-            Route::Schedule => "Release Schedule & Horizon",
+            Route::Library(LibraryTab::Schedule) => "Library · Release Schedule & Horizon",
             Route::Requests(_) => "Discover & Requests",
             Route::Pipeline(PipelineTab::Transfers) => "Pipeline · Transfers",
             Route::Pipeline(PipelineTab::Wanted) => "Pipeline · Wanted & Subtitles",
@@ -420,6 +420,91 @@ pub fn normalize_ui_scale(raw: &str) -> &'static str {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WsConnState {
+    Connecting,
+    Live,
+    Reconnecting { attempt: u32, retry_secs: u32 },
+    AuthPaused,
+    RateLimited { retry_after_secs: u32 },
+    Offline,
+    Stopped,
+}
+
+impl WsConnState {
+    pub fn is_live(&self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    pub fn dot_class(&self) -> &'static str {
+        match self {
+            Self::Live => "ws-dot live",
+            Self::Connecting | Self::Reconnecting { .. } | Self::RateLimited { .. } => {
+                "ws-dot warn"
+            }
+            Self::AuthPaused | Self::Offline | Self::Stopped => "ws-dot err",
+        }
+    }
+
+    pub fn badge_tone(&self) -> &'static str {
+        match self {
+            Self::Live => "ok",
+            Self::AuthPaused => "danger",
+            Self::Connecting
+            | Self::Reconnecting { .. }
+            | Self::RateLimited { .. }
+            | Self::Offline
+            | Self::Stopped => "warn",
+        }
+    }
+
+    pub fn icon_kind(&self) -> crate::components::icons::IconKind {
+        use crate::components::icons::IconKind;
+        match self {
+            Self::Live => IconKind::Check,
+            Self::Connecting | Self::Reconnecting { .. } => IconKind::Refresh,
+            Self::AuthPaused => IconKind::Lock,
+            Self::RateLimited { .. } => IconKind::Warn,
+            Self::Offline | Self::Stopped => IconKind::Alert,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Connecting => "Connecting".to_string(),
+            Self::Live => "Live".to_string(),
+            Self::Reconnecting { retry_secs, .. } => crate::api::cat2(
+                "Reconnecting in ",
+                &crate::api::cat2(&retry_secs.to_string(), "s"),
+            ),
+            Self::AuthPaused => "Auth paused".to_string(),
+            Self::RateLimited { retry_after_secs } => crate::api::cat2(
+                "Rate limited (",
+                &crate::api::cat2(&retry_after_secs.to_string(), "s)"),
+            ),
+            Self::Offline => "Offline".to_string(),
+            Self::Stopped => "Paused".to_string(),
+        }
+    }
+}
+
+pub fn resolve_route_and_canonicalize() -> Route {
+    let loc = crate::api::window().location();
+    let pathname = loc.pathname().unwrap_or_else(|_| "/".to_string());
+    let hash = loc.hash().unwrap_or_default();
+    let route = Route::from_location(&pathname, &hash);
+    let p = pathname.trim_end_matches('/');
+    let h = hash.trim_start_matches('#').trim_start_matches('/');
+    if p.starts_with("/schedule") || ((p.is_empty() || p == "/") && h == "calendar") {
+        if let Ok(hist) = crate::api::window().history() {
+            let search = loc.search().unwrap_or_default();
+            let canonical = crate::api::cat2(&route.to_path(), &search);
+            let _ = hist.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&canonical));
+        }
+    }
+    route
+}
+
 #[derive(Clone, Copy)]
 pub struct AppState {
     pub route: RwSignal<Route>,
@@ -431,7 +516,7 @@ pub struct AppState {
     pub incognito: RwSignal<bool>,
     pub rail_collapsed: RwSignal<bool>,
     pub mobile_rail_open: RwSignal<bool>,
-    pub ws_state: RwSignal<String>,
+    pub ws_state: RwSignal<WsConnState>,
     pub status: RwSignal<Value>,
     pub modules: RwSignal<Vec<Value>>,
     pub events: RwSignal<Vec<Value>>,
@@ -450,7 +535,19 @@ pub struct AppState {
     pub transfer_remove_target: RwSignal<Option<TransferRemoveTarget>>,
     pub focus_transfer_hash: RwSignal<Option<String>>,
     pub transfer_add_open: RwSignal<bool>,
-    pub transfer_dials_open: RwSignal<bool>,
+    pub torrent_create_open: RwSignal<bool>,
+    pub qbit_drawer_open: RwSignal<bool>,
+    pub qbit_cats_open: RwSignal<bool>,
+    pub qbit_instances: RwSignal<Vec<Value>>,
+    pub qbit_ip_audit: RwSignal<Value>,
+    pub qbit_fleet_error: RwSignal<Option<String>>,
+    pub qbit_ip_audit_error: RwSignal<Option<String>>,
+    pub shell_sync_error: RwSignal<Option<String>>,
+    pub qbit_alt_speed: RwSignal<bool>,
+    pub qbit_session_paused: RwSignal<bool>,
+    pub qbit_active_instance: RwSignal<String>,
+    pub transfer_delta_tick: RwSignal<u64>,
+    pub last_transfer_delta: RwSignal<Value>,
     pub escape_tick: RwSignal<u64>,
     pub help_ctx: RwSignal<Option<HelpContext>>,
     pub pr_merge_target: RwSignal<Option<Value>>,
@@ -499,7 +596,7 @@ impl AppState {
             incognito: RwSignal::new(incognito),
             rail_collapsed: RwSignal::new(false),
             mobile_rail_open: RwSignal::new(false),
-            ws_state: RwSignal::new("connecting".to_string()),
+            ws_state: RwSignal::new(WsConnState::Stopped),
             status: RwSignal::new(Value::Null),
             modules: RwSignal::new(Vec::new()),
             events: RwSignal::new(Vec::new()),
@@ -518,7 +615,19 @@ impl AppState {
             transfer_remove_target: RwSignal::new(None),
             focus_transfer_hash: RwSignal::new(None),
             transfer_add_open: RwSignal::new(false),
-            transfer_dials_open: RwSignal::new(false),
+            torrent_create_open: RwSignal::new(false),
+            qbit_drawer_open: RwSignal::new(false),
+            qbit_cats_open: RwSignal::new(false),
+            qbit_instances: RwSignal::new(Vec::new()),
+            qbit_ip_audit: RwSignal::new(Value::Null),
+            qbit_fleet_error: RwSignal::new(None),
+            qbit_ip_audit_error: RwSignal::new(None),
+            shell_sync_error: RwSignal::new(None),
+            qbit_alt_speed: RwSignal::new(false),
+            qbit_session_paused: RwSignal::new(false),
+            qbit_active_instance: RwSignal::new(String::new()),
+            transfer_delta_tick: RwSignal::new(0),
+            last_transfer_delta: RwSignal::new(Value::Null),
             escape_tick: RwSignal::new(0),
             help_ctx: RwSignal::new(None),
             pr_merge_target: RwSignal::new(None),
@@ -734,5 +843,34 @@ pub fn sync_globe_privacy_mask(enabled: bool) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::{LibraryTab, Route};
+
+    #[test]
+    fn schedule_routes_fold_under_library() {
+        assert_eq!(
+            Route::from_location("/schedule", ""),
+            Route::Library(LibraryTab::Schedule)
+        );
+        assert_eq!(
+            Route::from_location("/schedule/horizon", ""),
+            Route::Library(LibraryTab::Schedule)
+        );
+        assert_eq!(
+            Route::from_location("/library/schedule", ""),
+            Route::Library(LibraryTab::Schedule)
+        );
+        assert_eq!(
+            Route::from_location("/", "#calendar"),
+            Route::Library(LibraryTab::Schedule)
+        );
+        assert_eq!(
+            Route::Library(LibraryTab::Schedule).to_path(),
+            "/library/schedule"
+        );
     }
 }

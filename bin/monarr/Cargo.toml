@@ -12,7 +12,6 @@ workspace = true
 default = ["full"]
 full = [
     "indexers",
-    "bt-native",
     "bt-external",
     "usenet",
     "media-tv",
@@ -68,8 +67,6 @@ arr-ecosystem = [
     "live-tv",
 ]
 indexers = ["dep:monarr-indexers"]
-bt-native = ["dep:monarr-bt", "dep:monarr-clients"]
-bt-public-bench = ["bt-native", "monarr-bt/bt-public-discovery"]
 bt-external = ["dep:monarr-clients"]
 usenet = ["dep:monarr-usenet", "dep:monarr-clients"]
 media-tv = ["dep:monarr-media", "monarr-media/tv", "dep:monarr-arr", "monarr-arr/sonarr", "indexers", "bt-external"]
@@ -118,12 +115,12 @@ tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 uuid.workspace = true
 webpki-roots.workspace = true
 
 # Optional modular capability crates
 monarr-arr = { workspace = true, optional = true, default-features = false }
-monarr-bt = { workspace = true, optional = true }
 monarr-clients = { workspace = true, optional = true }
 monarr-crossseed = { workspace = true, optional = true }
 monarr-horizon = { workspace = true, optional = true }
@@ -139,6 +136,9 @@ monarr-postprocess = { workspace = true, optional = true, default-features = fal
 monarr-racer = { workspace = true, optional = true }
 monarr-usenet = { workspace = true, optional = true }
 monarr-web = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }

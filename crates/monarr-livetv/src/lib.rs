@@ -12,15 +12,17 @@ pub mod proxy;
 
 use crate::curation::{apply_curation_rules, is_adult_group_name, preview_curation_rules, slugify};
 use crate::epg::matcher::{apply_automatch, preview_automatch};
-use crate::epg::{resolve_programmes_for_channels, sync_epg_source, EpgSecretPayload};
+use crate::epg::{
+    resolve_programmes_for_channels, sync_epg_source_with_allowed_roots, EpgSecretPayload,
+};
 use crate::ingest::m3u::parse_m3u_str;
 use crate::ingest::{
     deterministic_stream_id, epg_vault_key, store_json_vault_secret, store_source_secret,
-    sync_source, SourceSecretPayload,
+    sync_source_with_allowed_roots, SourceSecretPayload,
 };
 use crate::logos::LogoService;
 use crate::protocols::auth::{generate_client_token, generate_xc_password};
-use crate::protocols::m3u_out::{escape_m3u_attr, escape_xml};
+use crate::protocols::m3u_out::{escape_m3u_attr, escape_xml, sanitize_m3u_text, sanitize_m3u_url};
 use crate::protocols::ssdp::run_ssdp_responder;
 use crate::proxy::{cleanup_orphan_hls_dirs, StreamHub};
 use async_trait::async_trait;
@@ -29,7 +31,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_core::{
     redact_url_secrets, ArrArchetype, ArrModuleMeta, EventBus, LifecycleCoordinator,
     LiveChannelSpec, LiveTvModuleConfig, MediaKind, Module, ModuleId, MonarrError, Result,
-    SecretVault, UiSurfaceSpec,
+    SecretString, SecretVault, UiSurfaceSpec,
 };
 use monarr_db::livetv::{
     encrypt_livetv_stream_url, LiveTvChannelFilter, LiveTvChannelGroupRow,
@@ -68,6 +70,7 @@ pub struct LiveTvEngine {
     events: EventBus,
     hub: Arc<StreamHub>,
     logos: LogoService,
+    jellyfin_auth_token: Option<SecretString>,
 }
 
 impl LiveTvEngine {
@@ -110,7 +113,25 @@ impl LiveTvEngine {
             events,
             hub,
             logos,
+            jellyfin_auth_token: None,
         }
+    }
+
+    /// Configure an optional server-side Jellyfin API auth token (for `/LiveTv/*` requests
+    /// authenticated by `X-Emby-Token` / `Authorization: MediaBrowser` / `?api_key=`).
+    pub fn with_jellyfin_auth_token(mut self, token: impl Into<String>) -> Self {
+        let trimmed = token.into();
+        let trimmed = trimmed.trim();
+        self.jellyfin_auth_token = if trimmed.is_empty() {
+            None
+        } else {
+            Some(SecretString::new(trimmed.to_string()))
+        };
+        self
+    }
+
+    pub fn jellyfin_auth_token(&self) -> Option<&SecretString> {
+        self.jellyfin_auth_token.as_ref()
     }
 
     pub fn config(&self) -> &LiveTvModuleConfig {
@@ -395,8 +416,8 @@ impl LiveTvEngine {
                 "#EXTINF:-1 tvg-id=\"{}\" tvg-chno=\"{}\" group-title=\"Monarr\",{}\n{}\n",
                 escape_m3u_attr(tvg_id),
                 ch.number,
-                ch.name,
-                ch.source_url
+                sanitize_m3u_text(&ch.name),
+                sanitize_m3u_url(&ch.source_url)
             ));
         }
         Ok(out)
@@ -683,12 +704,13 @@ impl LiveTvEngine {
             .get_livetv_source(id)
             .await?
             .ok_or_else(|| MonarrError::NotFound(format!("Live TV source '{id}' not found")))?;
-        let summary = sync_source(
+        let summary = sync_source_with_allowed_roots(
             &self.db,
             &self.vault,
             &self.http,
             &self.events,
             &self.data_dir,
+            &self.cfg.allowed_local_roots,
             &source,
         )
         .await?;
@@ -1453,7 +1475,7 @@ impl LiveTvEngine {
             .get_livetv_epg_source(id)
             .await?
             .ok_or_else(|| MonarrError::NotFound(format!("EPG source '{id}' not found")))?;
-        let summary = sync_epg_source(
+        let summary = sync_epg_source_with_allowed_roots(
             &self.db,
             &self.vault,
             &self.http,
@@ -1461,6 +1483,7 @@ impl LiveTvEngine {
             &self.memory,
             &self.events,
             &self.data_dir,
+            &self.cfg.allowed_local_roots,
             &source,
             true,
         )
@@ -1974,12 +1997,13 @@ impl LiveTvEngine {
                     continue;
                 }
             }
-            let summary = sync_source(
+            let summary = sync_source_with_allowed_roots(
                 &self.db,
                 &self.vault,
                 &self.http,
                 &self.events,
                 &self.data_dir,
+                &self.cfg.allowed_local_roots,
                 &src,
             )
             .await?;
@@ -2011,12 +2035,13 @@ impl LiveTvEngine {
                 None => true,
             };
             if due {
-                if let Err(e) = sync_source(
+                if let Err(e) = sync_source_with_allowed_roots(
                     &self.db,
                     &self.vault,
                     &self.http,
                     &self.events,
                     &self.data_dir,
+                    &self.cfg.allowed_local_roots,
                     &src,
                 )
                 .await
@@ -2043,7 +2068,7 @@ impl LiveTvEngine {
                 None => true,
             };
             if due {
-                if let Err(e) = sync_epg_source(
+                if let Err(e) = sync_epg_source_with_allowed_roots(
                     &self.db,
                     &self.vault,
                     &self.http,
@@ -2051,6 +2076,7 @@ impl LiveTvEngine {
                     &self.memory,
                     &self.events,
                     &self.data_dir,
+                    &self.cfg.allowed_local_roots,
                     &src,
                     false,
                 )

@@ -70,10 +70,13 @@ impl PtpAdapter {
                 message: format!("PTP authkey refresh failed with HTTP {}", resp.status()),
             });
         }
-        let json: Value = resp.json().await.map_err(|_e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: "PTP authkey refresh returned invalid JSON".to_string(),
-        })?;
+        let json: Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|_e| MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: "PTP authkey refresh returned invalid JSON".to_string(),
+                })?;
         self.cache_auth_keys_from_json(&json).await;
         self.auth_cache
             .read()
@@ -168,13 +171,15 @@ impl PtpAdapter {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| MonarrError::Indexer {
-            indexer: "ptp".to_string(),
-            message: scrub_secrets(
-                &format!("PTP verification body read failed: {e}"),
-                &[user, key],
-            ),
-        })?;
+        let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+            .await
+            .map_err(|e| MonarrError::Indexer {
+                indexer: "ptp".to_string(),
+                message: scrub_secrets(
+                    &format!("PTP verification body read failed: {e}"),
+                    &[user, key],
+                ),
+            })?;
         if !status.is_success() {
             let detail = sanitize_error_snippet(&body, &[user, key]);
             let suffix = if detail.is_empty() {
@@ -477,13 +482,15 @@ impl IndexerClient for PtpAdapter {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: scrub_secrets(
-                &format!("PTP response read failed: {e}"),
-                &[api_user, api_key],
-            ),
-        })?;
+        let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+            .await
+            .map_err(|e| MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: scrub_secrets(
+                    &format!("PTP response read failed: {e}"),
+                    &[api_user, api_key],
+                ),
+            })?;
         if !status.is_success() {
             let detail = sanitize_error_snippet(&body, &[api_user, api_key]);
             let suffix = if detail.is_empty() {

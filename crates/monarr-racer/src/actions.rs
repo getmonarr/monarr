@@ -62,6 +62,22 @@ pub trait RacerCrossSeedSink: Send + Sync {
     async fn trigger_cross_seed(&self, req: RacerCrossSeedRequest) -> Result<Value>;
 }
 
+/// Optional live free-space probe (preferring qBittorrent `app/getFreeSpaceAtPath` on `>= 2.15.2`,
+/// falling back to `sync/maindata` `free_space_on_disk`) used for pre-flight admission checks
+/// before pushing raced transfers.
+#[async_trait]
+pub trait RacerFreeSpaceProvider: Send + Sync {
+    async fn free_space_bytes(&self, instance_id: Option<&str>) -> Option<u64>;
+
+    async fn free_space_bytes_at_path(
+        &self,
+        instance_id: Option<&str>,
+        _save_path: Option<&str>,
+    ) -> Option<u64> {
+        self.free_space_bytes(instance_id).await
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RacerActionSpec {
@@ -92,6 +108,10 @@ pub enum RacerActionSpec {
         download_limit_kib: Option<u64>,
         #[serde(default)]
         skip_hash_check: bool,
+        #[serde(default)]
+        save_path: Option<String>,
+        #[serde(default)]
+        share_limits_mode: Option<String>,
     },
     Webhook {
         #[serde(default)]
@@ -188,6 +208,18 @@ impl RacerActionSpec {
                         .get("skip_hash_check")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    save_path: cfg
+                        .get("save_path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    share_limits_mode: cfg
+                        .get("share_limits_mode")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
                 })
             }
             "webhook" => {
@@ -285,6 +317,7 @@ pub struct ActionJob {
 pub struct ActionExecutionDeps {
     pub resolver: Option<Arc<dyn AnnounceDownloadResolver>>,
     pub transfer_backend: Option<Arc<dyn TransferBackend>>,
+    pub free_space_provider: Option<Arc<dyn RacerFreeSpaceProvider>>,
     pub notification_sink: Option<Arc<dyn RacerNotificationSink>>,
     pub cross_seed_sink: Option<Arc<dyn RacerCrossSeedSink>>,
     pub secret_provider: Option<Arc<dyn TrackerSecretProvider>>,
@@ -485,20 +518,47 @@ impl ActionExecutor {
                 upload_limit_kib,
                 download_limit_kib,
                 skip_hash_check,
+                save_path,
+                share_limits_mode,
             } => {
-                if is_strict_whitelist_tracker_key(&job.tracker_key)
-                    && preferred_backend == Some(TransferBackendKind::NativeBt)
-                {
-                    return Err(MonarrError::Policy(format!(
-                        "tracker '{}' prohibits native_bt (-MN0100-); route to whitelisted external client",
-                        job.tracker_key
-                    )));
-                }
                 if job.dry_run {
                     return Ok(Some(format!(
                         "would fetch {} and add transfer (category={:?})",
                         job.announce.download_url, category
                     )));
+                }
+                let effective_share_limits_mode = match share_limits_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(mode) => {
+                        if !monarr_core::is_valid_share_limits_mode(mode) {
+                            return Err(MonarrError::Parse(format!(
+                                "invalid racer share_limits_mode '{mode}'; expected Default, MatchAny, or MatchAll"
+                            )));
+                        }
+                        Some(mode.to_string())
+                    }
+                    None if max_ratio.is_some() || max_seeding_time_mins.is_some() => {
+                        Some("Default".to_string())
+                    }
+                    None => None,
+                };
+                if let Some(ref fs_provider) = self.deps.free_space_provider {
+                    if job.announce.size_bytes > 0 {
+                        if let Some(free_bytes) = fs_provider
+                            .free_space_bytes_at_path(backend_id.as_deref(), save_path.as_deref())
+                            .await
+                        {
+                            if free_bytes < job.announce.size_bytes {
+                                return Err(MonarrError::Policy(format!(
+                                    "insufficient free disk space on target download client ({free_bytes} B free < {} B required)",
+                                    job.announce.size_bytes
+                                )));
+                            }
+                        }
+                    }
                 }
                 let resolver = self.deps.resolver.as_ref().ok_or_else(|| {
                     MonarrError::ModuleUnavailable("AnnounceDownloadResolver not wired".into())
@@ -513,40 +573,52 @@ impl ActionExecutor {
                     )
                     .await?;
 
-                let req = AddTransferRequest {
-                    source: TransferSource::TorrentBytes(resolved.bytes),
-                    save_path: None,
-                    category: category.clone(),
-                    tags: tags.clone(),
-                    paused,
-                    skip_hash_check,
-                    preferred_backend,
-                    tracker_hint: Some(job.tracker_key.clone()),
-                    auto_tmm: None,
-                    content_layout: None,
-                    preferred_backend_name: backend_id,
-                    initial_file_priorities: None,
-                    ratio_limit: max_ratio,
-                    seeding_time_limit_mins: max_seeding_time_mins,
-                };
+                let dl_limit_bps = download_limit_kib
+                    .map(|k| i64::try_from(k.saturating_mul(1024)).unwrap_or(i64::MAX));
+                let up_limit_bps = upload_limit_kib
+                    .map(|k| i64::try_from(k.saturating_mul(1024)).unwrap_or(i64::MAX));
+
+                let mut req =
+                    AddTransferRequest::from_source(TransferSource::TorrentBytes(resolved.bytes));
+                req.save_path = save_path.map(std::path::PathBuf::from);
+                req.category = category.clone();
+                req.tags = tags.clone();
+                req.paused = paused;
+                req.skip_hash_check = skip_hash_check;
+                req.preferred_backend = preferred_backend;
+                req.tracker_hint = Some(job.tracker_key.clone());
+                req.preferred_backend_name = backend_id.clone();
+                req.instance_id = backend_id;
+                req.ratio_limit = max_ratio;
+                req.seeding_time_limit_mins = max_seeding_time_mins;
+                req.dl_limit_bps = dl_limit_bps;
+                req.up_limit_bps = up_limit_bps;
+
                 let info = backend.add_transfer(req).await?;
 
-                let needs_tuning = upload_limit_kib.is_some()
-                    || download_limit_kib.is_some()
-                    || max_ratio.is_some()
-                    || max_seeding_time_mins.is_some()
-                    || !tags.is_empty()
-                    || category.is_some();
-                if needs_tuning {
+                // qBittorrent applies category, tags, limits, and default shareLimitsMode atomically
+                // inside `/api/v2/torrents/add` — skip redundant post-add `tune_transfer` unless an
+                // explicit non-Default `share_limits_mode` was requested.
+                let explicit_custom_share_mode = effective_share_limits_mode
+                    .as_deref()
+                    .is_some_and(|m| !m.eq_ignore_ascii_case("Default"));
+                let needs_post_add_tuning = (info.backend != TransferBackendKind::Qbittorrent
+                    && (dl_limit_bps.is_some()
+                        || up_limit_bps.is_some()
+                        || max_ratio.is_some()
+                        || max_seeding_time_mins.is_some()
+                        || !tags.is_empty()
+                        || category.is_some()))
+                    || explicit_custom_share_mode;
+                if needs_post_add_tuning {
                     let patch = TransferTuningPatch {
                         category,
                         add_tags: tags,
-                        download_limit_bps: download_limit_kib
-                            .map(|k| i64::try_from(k.saturating_mul(1024)).unwrap_or(i64::MAX)),
-                        upload_limit_bps: upload_limit_kib
-                            .map(|k| i64::try_from(k.saturating_mul(1024)).unwrap_or(i64::MAX)),
+                        download_limit_bps: dl_limit_bps,
+                        upload_limit_bps: up_limit_bps,
                         ratio_limit: max_ratio,
                         seeding_time_limit_mins: max_seeding_time_mins,
+                        share_limits_mode: effective_share_limits_mode,
                         ..Default::default()
                     };
                     if let Err(e) = backend.tune_transfer(&info.info_hash, &patch).await {

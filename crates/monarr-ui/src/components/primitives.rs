@@ -1,7 +1,7 @@
-use crate::api::{arr_field, b_field, i_field, s_field};
-use crate::components::icons::{Icon, IconKind};
+use crate::api::{arr_field, b_field, cat2, i_field, s_field};
+use crate::components::icons::{icon, IconKind};
+use crate::json_lite::Value;
 use leptos::prelude::*;
-use serde_json::Value;
 use wasm_bindgen::JsCast;
 
 // ---------------------------------------------------------------------------
@@ -59,40 +59,37 @@ pub fn on_virtual_scroll(sig: RwSignal<f64>) -> impl Fn(web_sys::Event) + Copy {
     }
 }
 
-#[component]
-pub fn StatusBadge(
-    tone: &'static str,
-    label: String,
-    #[prop(optional)] icon: Option<IconKind>,
-) -> impl IntoView {
-    let icon_kind = icon.unwrap_or(match tone {
+#[inline(never)]
+pub fn badge_icon(tone: &'static str, label: String, ico: IconKind) -> AnyView {
+    let cls = cat2("badge ", tone);
+    view! {
+        <span class=cls>
+            {icon(ico, 12)}
+            <span>{label}</span>
+        </span>
+    }
+    .into_any()
+}
+
+#[inline(never)]
+pub fn status_badge(tone: &'static str, label: String) -> AnyView {
+    let icon_kind = match tone {
         "ok" => IconKind::Check,
         "warn" => IconKind::Warn,
         "danger" => IconKind::Alert,
         "accent" => IconKind::Play,
         "violet" => IconKind::Shield,
         _ => IconKind::Info,
-    });
-    let cls = format!("badge {tone}");
-    view! {
-        <span class=cls>
-            <Icon kind=icon_kind size=12 />
-            <span>{label}</span>
-        </span>
-    }
+    };
+    badge_icon(tone, label, icon_kind)
 }
 
-#[component]
-pub fn KpiCard(
-    label: String,
-    value: String,
-    #[prop(default = String::new())] detail: String,
-    #[prop(default = "")] tone: &'static str,
-) -> impl IntoView {
+#[inline(never)]
+pub fn kpi_tone(label: &'static str, value: String, detail: String, tone: &'static str) -> AnyView {
     let val_cls = if tone.is_empty() {
         "kpi-value".to_string()
     } else {
-        format!("kpi-value {tone}")
+        cat2("kpi-value ", tone)
     };
     view! {
         <div class="kpi-card">
@@ -101,30 +98,34 @@ pub fn KpiCard(
             {(!detail.is_empty()).then(|| view! { <div class="kpi-detail">{detail}</div> })}
         </div>
     }
+    .into_any()
 }
 
-#[component]
-pub fn EmptyState(title: String, #[prop(default = String::new())] detail: String) -> impl IntoView {
+#[inline(never)]
+pub fn kpi_card(label: &'static str, value: String, detail: String) -> AnyView {
+    kpi_tone(label, value, detail, "")
+}
+
+#[inline(never)]
+pub fn empty_state_s(title: String, detail: String) -> AnyView {
     view! {
         <div class="empty-state">
-            <Icon kind=IconKind::Info size=22 />
-            <div style="font-weight:600;color:var(--ink-1);">{title}</div>
+            {icon(IconKind::Info, 22)}
+            <div class="fw-600 fg-1">{title}</div>
             {(!detail.is_empty()).then(|| view! { <div class="field-hint">{detail}</div> })}
         </div>
     }
+    .into_any()
 }
 
-#[component]
-pub fn SensitiveText(
-    text: String,
-    #[prop(default = String::new())] class: String,
-) -> impl IntoView {
-    let cls = if class.is_empty() {
-        "sensitive-text".to_string()
-    } else {
-        format!("sensitive-text {class}")
-    };
-    view! { <span class=cls>{text}</span> }
+#[inline(never)]
+pub fn empty_state(title: &'static str, detail: &'static str) -> AnyView {
+    empty_state_s(title.to_string(), detail.to_string())
+}
+
+#[inline(never)]
+pub fn sensitive(text: String) -> AnyView {
+    view! { <span class="sensitive-text">{text}</span> }.into_any()
 }
 
 fn humanize_key(k: &str) -> String {
@@ -149,37 +150,29 @@ fn format_scalar(v: &Value) -> String {
                 s.clone()
             }
         }
-        Value::Array(a) => format!("{} item(s)", a.len()),
-        Value::Object(m) => format!("{} field(s)", m.len()),
+        Value::Array(a) => crate::api::fmt_suf(&(a.len()), " item(s)"),
+        Value::Object(m) => crate::api::fmt_suf(&(m.len()), " field(s)"),
     }
 }
 
-#[component]
-pub fn RawJsonDetails(
-    value: Value,
-    #[prop(default = "Inspect raw JSON")] label: &'static str,
-) -> impl IntoView {
+#[inline(never)]
+pub fn raw_json(value: Value, label: &'static str) -> AnyView {
     if value.is_null() {
         return view! { <span></span> }.into_any();
     }
-    let pretty = serde_json::to_string_pretty(&value).unwrap_or_default();
+    let pretty = crate::json_lite::to_string_pretty(&value).unwrap_or_default();
     view! {
         <details class="debug-raw">
             <summary>{label}</summary>
-            <pre class="code-block sensitive-text" style="max-height:var(--scroll-sm);margin-top:6px;">{pretty}</pre>
+            <pre class="code-block sensitive-text scroll-sm mt-6">{pretty}</pre>
         </details>
     }
     .into_any()
 }
 
-/// Renders structured API telemetry, inspector payloads, and dry-run summaries
-/// as clean key-value tiles + item lists, keeping raw JSON collapsed on demand.
-#[component]
-pub fn StructuredData(
-    value: Value,
-    #[prop(default = String::new())] empty_hint: String,
-    #[prop(default = true)] show_raw: bool,
-) -> impl IntoView {
+#[inline(never)]
+pub fn structured(value: Value, empty_hint: &'static str, show_raw: bool) -> AnyView {
+    let empty_hint = empty_hint.to_string();
     if value.is_null() {
         return view! {
             <div class="field-hint">
@@ -216,12 +209,10 @@ pub fn StructuredData(
                             {scalars.into_iter().map(|(k, v)| {
                                 let key_lbl = humanize_key(&k);
                                 let body = match v {
-                                    Value::Bool(b) => view! {
-                                        <StatusBadge
-                                            tone={if b { "ok" } else { "info" }}
-                                            label={if b { "Enabled / Yes".to_string() } else { "No".to_string() }}
-                                        />
-                                    }.into_any(),
+                                    Value::Bool(b) => status_badge(
+                                        if b { "ok" } else { "info" },
+                                        if b { "Enabled / Yes" } else { "No" }.to_string(),
+                                    ),
                                     other => view! {
                                         <div class="kv-val sensitive-text">{format_scalar(&other)}</div>
                                     }.into_any(),
@@ -242,8 +233,8 @@ pub fn StructuredData(
                             Value::Array(items) => view! {
                                 <div class="subbox stack">
                                     <div class="row">
-                                        <strong style="font-size:12.5px;text-transform:uppercase;letter-spacing:0.04em;">{key_lbl}</strong>
-                                        <span class="badge mono">{format!("{} item(s)", items.len())}</span>
+                                        <strong class="fs-125 caps">{key_lbl}</strong>
+                                        <span class="badge mono">{crate::api::fmt_suf(&(items.len()), " item(s)")}</span>
                                     </div>
                                     {(!items.is_empty()).then(|| view! {
                                         <div class="stack">
@@ -256,7 +247,7 @@ pub fn StructuredData(
                                                     format_scalar(&it)
                                                 };
                                                 view! {
-                                                    <div class="row" style="font-size:12.5px;">
+                                                    <div class="row fs-125">
                                                         <span class="trunc sensitive-text">{line}</span>
                                                         {(!sub.is_empty()).then(|| view! { <span class="badge sensitive-text">{sub}</span> })}
                                                     </div>
@@ -269,8 +260,8 @@ pub fn StructuredData(
                             Value::Object(inner) => view! {
                                 <div class="subbox stack">
                                     <div class="row">
-                                        <strong style="font-size:12.5px;text-transform:uppercase;letter-spacing:0.04em;">{key_lbl}</strong>
-                                        <span class="badge mono">{format!("{} fields", inner.len())}</span>
+                                        <strong class="fs-125 caps">{key_lbl}</strong>
+                                        <span class="badge mono">{crate::api::fmt_suf(&(inner.len()), " fields")}</span>
                                     </div>
                                     <div class="kv-grid">
                                         {inner.into_iter().take(12).map(|(ik, iv)| view! {
@@ -286,7 +277,7 @@ pub fn StructuredData(
                         }
                     }).collect_view()}
 
-                    {show_raw.then(|| view! { <RawJsonDetails value=raw_clone.clone() /> })}
+                    {show_raw.then(|| raw_json(raw_clone.clone(), "Inspect raw JSON"))}
                 </div>
             }.into_any()
         }
@@ -307,12 +298,12 @@ pub fn StructuredData(
                         let line = if !title.is_empty() { title } else { format_scalar(&it) };
                         view! {
                             <div class="subbox row">
-                                <span class="trunc sensitive-text" style="font-weight:500;">{line}</span>
+                                <span class="trunc sensitive-text fw-500">{line}</span>
                                 {(!sub.is_empty()).then(|| view! { <span class="badge sensitive-text">{sub}</span> })}
                             </div>
                         }
                     }).collect_view()}
-                    {show_raw.then(|| view! { <RawJsonDetails value=raw_clone.clone() /> })}
+                    {show_raw.then(|| raw_json(raw_clone.clone(), "Inspect raw JSON"))}
                 </div>
             }.into_any()
         }
@@ -440,11 +431,23 @@ fn fmt_season_episode_pack(parsed: &Value, sonarr: &Value) -> Option<String> {
 
     if let Some(s) = season {
         let mut out = if eps.len() > 1 {
-            format!("S{s:02}E{:02}-E{:02}", eps[0], eps[eps.len() - 1])
+            crate::api::sbuf!(
+                "S",
+                crate::api::PadVal(&(s), 2),
+                "E",
+                crate::api::PadVal(&(eps[0]), 2),
+                "-E",
+                crate::api::PadVal(&(eps[eps.len() - 1]), 2)
+            )
         } else if let Some(e) = episode {
-            format!("S{s:02}E{e:02}")
+            crate::api::sbuf!(
+                "S",
+                crate::api::PadVal(&(s), 2),
+                "E",
+                crate::api::PadVal(&(e), 2)
+            )
         } else {
-            format!("S{s:02}")
+            crate::api::fmt_pre("S", &(crate::api::PadVal(&(s), 2)))
         };
         if is_pack {
             out.push_str(" (Season Pack)");
@@ -456,13 +459,13 @@ fn fmt_season_episode_pack(parsed: &Value, sonarr: &Value) -> Option<String> {
     }
     if !abs_eps.is_empty() {
         return Some(if abs_eps.len() > 1 {
-            format!("Abs {}-{}", abs_eps[0], abs_eps[abs_eps.len() - 1])
+            crate::api::sbuf!("Abs ", abs_eps[0], "-", abs_eps[abs_eps.len() - 1])
         } else {
-            format!("Abs {}", abs_eps[0])
+            crate::api::fmt_pre("Abs ", &(abs_eps[0]))
         });
     }
     if !air_date.is_empty() {
-        return Some(format!("Air {air_date}"));
+        return Some(crate::api::fmt_pre("Air ", &(air_date)));
     }
     None
 }
@@ -513,7 +516,7 @@ fn collect_parsed_tokens(value: &Value) -> (String, Vec<(&'static str, String, b
             detect_audio_channels(raw_title)
         };
         if let Some(c) = ch_disp {
-            audio.push_str(&format!(" {c}"));
+            audio.push_str(&crate::api::fmt_pre(" ", &(c)));
         }
         if b_field(parsed, &["is_lossless_audio"]) {
             audio.push_str(" · Lossless");
@@ -565,17 +568,8 @@ fn collect_parsed_tokens(value: &Value) -> (String, Vec<(&'static str, String, b
     (clean_title, tokens)
 }
 
-fn sb_raw_json(value: Value) -> AnyView {
-    view! { <RawJsonDetails value=value /> }.into_any()
-}
-
-fn sb_banner(
-    cls: &'static str,
-    role: &'static str,
-    style: &'static str,
-    kids: Vec<AnyView>,
-) -> AnyView {
-    view! { <div class=cls role=role style=style>{kids}</div> }.into_any()
+fn sb_banner(cls: &'static str, role: &'static str, kids: Vec<AnyView>) -> AnyView {
+    view! { <div class=cls role=role>{kids}</div> }.into_any()
 }
 
 fn sb_ul_sensitive(items: Vec<String>) -> AnyView {
@@ -583,18 +577,15 @@ fn sb_ul_sensitive(items: Vec<String>) -> AnyView {
         .into_iter()
         .map(|reason| view! { <li class="sensitive-text">{reason}</li> }.into_any())
         .collect();
-    view! { <ul style="margin:0;padding-left:18px;font-size:var(--text-sm);">{lis}</ul> }.into_any()
+    view! { <ul class="list-compact">{lis}</ul> }.into_any()
 }
 
-/// Renders `/api/v1/scoring/explain` output with verdict banner, rejection callout,
-/// parsed release token grid, custom format hits, and collapsible raw JSON.
-#[component]
-pub fn ScoreBreakdown(value: Value) -> impl IntoView {
-    use crate::components::modals::ui_kit as k;
-    use crate::views::schedule::kit as sk;
+#[inline(never)]
+pub fn score_breakdown(value: Value) -> AnyView {
+    use crate::components::dom;
 
     if value.is_null() {
-        return k::div_text(
+        return dom::div_t(
             "field-hint",
             "Enter any release title above to inspect parsed tokens and custom-format weights."
                 .to_string(),
@@ -604,19 +595,18 @@ pub fn ScoreBreakdown(value: Value) -> impl IntoView {
     let raw_clone = value.clone();
     let err_msg = s_field(&value, &["error", "message"]).to_string();
     if !err_msg.is_empty() && value.get("parsed").is_none() && value.get("total_score").is_none() {
-        return k::div(
+        return dom::el(
             "stack",
             vec![
                 sb_banner(
                     "banner danger",
                     "alert",
-                    "",
                     vec![
-                        sk::status_badge("danger", "Evaluation Error".to_string()),
-                        k::span("sensitive-text", err_msg),
+                        status_badge("danger", "Evaluation Error".to_string()),
+                        dom::span_t("sensitive-text", err_msg),
                     ],
                 ),
-                sb_raw_json(raw_clone),
+                raw_json(raw_clone, "Inspect raw JSON"),
             ],
         );
     }
@@ -676,58 +666,74 @@ pub fn ScoreBreakdown(value: Value) -> impl IntoView {
     };
 
     let mut left_badges = vec![
-        sk::status_badge(
+        status_badge(
             if accepted { "ok" } else { "danger" },
             if accepted { "Accepted" } else { "Rejected" }.to_string(),
         ),
-        view! { <StatusBadge tone=cutoff_tone label=cutoff_label icon=cutoff_icon /> }.into_any(),
+        badge_icon(cutoff_tone, cutoff_label, cutoff_icon),
     ];
     if !profile.is_empty() {
-        left_badges.push(k::span("badge accent", format!("Profile: {profile}")));
+        left_badges.push(dom::span_t(
+            "badge accent",
+            crate::api::fmt_pre("Profile: ", &(profile)),
+        ));
     }
 
-    let right_badges = k::div(
+    let right_badges = dom::el(
         "flex wrap",
         vec![
-            k::span(cf_cls, format!("CF Score: {cf_score:+}")),
-            k::span("badge mono", format!("Base Quality: {base_score}")),
-            k::span("badge info mono", format!("Total: {total_score:+}")),
+            dom::span_t(
+                cf_cls,
+                crate::api::fmt_pre("CF Score: ", &(crate::api::SignedVal(&(cf_score)))),
+            ),
+            dom::span_t(
+                "badge mono",
+                crate::api::fmt_pre("Base Quality: ", &(base_score)),
+            ),
+            dom::span_t(
+                "badge info mono",
+                crate::api::fmt_pre("Total: ", &(crate::api::SignedVal(&(total_score)))),
+            ),
         ],
     );
 
-    let mut sections = vec![sk::el_s(
-        "subbox flex wrap",
-        "justify-content:space-between;gap:8px;",
-        vec![k::div("flex wrap", left_badges), right_badges],
+    let mut sections = vec![dom::el(
+        "subbox flex wrap jc-sb g-8",
+        vec![dom::el("flex wrap", left_badges), right_badges],
     )];
 
     if !reject_reasons.is_empty() {
         let cnt = reject_reasons.len();
         sections.push(sb_banner(
-            "banner danger",
+            "banner danger col-start g-6",
             "alert",
-            "flex-direction:column;align-items:flex-start;gap:6px;",
             vec![
-                sk::status_badge("danger", format!("Rejection Reasons ({cnt})")),
+                status_badge(
+                    "danger",
+                    crate::api::fmt_wrap("Rejection Reasons (", &(cnt), ")"),
+                ),
                 sb_ul_sensitive(reject_reasons),
             ],
         ));
     }
 
-    let mut tok_head = vec![k::span("field-label", "Parsed Release Tokens".to_string())];
+    let mut tok_head = vec![dom::span_t(
+        "field-label",
+        "Parsed Release Tokens".to_string(),
+    )];
     if !clean_title.is_empty() {
-        tok_head.push(k::span(
+        tok_head.push(dom::span_t(
             "field-hint trunc sensitive-text",
-            format!("Title: {clean_title}"),
+            crate::api::fmt_pre("Title: ", &(clean_title)),
         ));
     }
     let tok_body = if tokens.is_empty() {
-        k::div_text(
+        dom::div_t(
             "field-hint",
             "No structured release tokens detected.".to_string(),
         )
     } else {
-        sk::kv_grid(
+        dom::kv_grid(
             tokens
                 .into_iter()
                 .map(|(k, v, sensitive)| {
@@ -744,20 +750,19 @@ pub fn ScoreBreakdown(value: Value) -> impl IntoView {
                 .collect(),
         )
     };
-    sections.push(sk::el_s(
-        "subbox stack",
-        "gap:8px;",
-        vec![k::div("row", tok_head), tok_body],
+    sections.push(dom::el(
+        "subbox stack g-8",
+        vec![dom::el("row", tok_head), tok_body],
     ));
 
     let hits_cnt = hits.len();
     let hits_body = if hits.is_empty() {
-        k::div_text(
+        dom::div_t(
             "field-hint",
             "No custom formats matched this release".to_string(),
         )
     } else {
-        k::div(
+        dom::el(
             "flex wrap",
             hits.into_iter()
                 .map(|cf| {
@@ -770,26 +775,28 @@ pub fn ScoreBreakdown(value: Value) -> impl IntoView {
                     } else {
                         "badge info mono"
                     };
-                    k::span(cls, format!("{name} ({pts:+})"))
+                    dom::span_t(
+                        cls,
+                        crate::api::sbuf!(name, " (", crate::api::SignedVal(&(pts)), ")"),
+                    )
                 })
                 .collect(),
         )
     };
-    sections.push(sk::el_s(
-        "subbox stack",
-        "gap:8px;",
+    sections.push(dom::el(
+        "subbox stack g-8",
         vec![
-            k::div(
+            dom::el(
                 "row",
                 vec![
-                    k::span("field-label", "Matched Custom Formats".to_string()),
-                    k::span("badge mono", hits_cnt.to_string()),
+                    dom::span_t("field-label", "Matched Custom Formats".to_string()),
+                    dom::span_t("badge mono", hits_cnt.to_string()),
                 ],
             ),
             hits_body,
         ],
     ));
 
-    sections.push(sb_raw_json(raw_clone));
-    k::div("stack", sections)
+    sections.push(raw_json(raw_clone, "Inspect raw JSON"));
+    dom::el("stack", sections)
 }

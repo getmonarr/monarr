@@ -13,6 +13,7 @@ pub struct PeriodicJobSpec {
     pub initial_delay: Duration,
     pub jitter_pct: u8,
     pub admission: Option<AdmissionKind>,
+    pub timeout: Duration,
 }
 
 /// Deterministic FNV-1a phase jitter in `[0, (base * jitter_pct) / 100]` so multiple
@@ -58,11 +59,12 @@ impl PeriodicScheduler {
     pub fn spawn_job<F, Fut>(&self, spec: PeriodicJobSpec, mut task: F) -> JoinHandle<()>
     where
         F: FnMut() -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + Send,
+        Fut: Future<Output = ()> + Send + 'static,
     {
         let registry = self.registry.clone();
         let admission = self.admission.clone();
         let cancel = self.cancel.child_token();
+        let job_timeout = spec.timeout.max(Duration::from_millis(10));
 
         tokio::spawn(async move {
             let initial_jitter = deterministic_jitter(
@@ -88,13 +90,61 @@ impl PeriodicScheduler {
                 };
                 if module_enabled {
                     let permit = match spec.admission {
-                        Some(kind) => admission.acquire(kind).await.ok(),
+                        Some(kind) => {
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                res = admission.acquire(kind) => res.ok(),
+                            }
+                        }
                         None => None,
                     };
                     if spec.admission.is_none() || permit.is_some() {
-                        task().await;
+                        let mut iter = tokio::spawn(task());
+                        let mut cancelled = false;
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                iter.abort();
+                                let _ = iter.await;
+                                cancelled = true;
+                            }
+                            res = tokio::time::timeout(job_timeout, &mut iter) => {
+                                match res {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(join_err)) => {
+                                        if join_err.is_panic() {
+                                            tracing::error!(
+                                                job = spec.name,
+                                                error = %join_err,
+                                                "periodic job iteration panicked"
+                                            );
+                                        } else if !join_err.is_cancelled() {
+                                            tracing::warn!(
+                                                job = spec.name,
+                                                error = %join_err,
+                                                "periodic job iteration failed"
+                                            );
+                                        }
+                                    }
+                                    Err(_) => {
+                                        tracing::warn!(
+                                            job = spec.name,
+                                            timeout_ms = job_timeout.as_millis() as u64,
+                                            "periodic job iteration timed out; aborting"
+                                        );
+                                        iter.abort();
+                                        let _ = iter.await;
+                                    }
+                                }
+                            }
+                        }
+                        drop(permit);
+                        if cancelled {
+                            break;
+                        }
+                    } else {
+                        drop(permit);
                     }
-                    drop(permit);
                 }
 
                 let next_wait = spec.cadence.saturating_add(deterministic_jitter(
@@ -166,6 +216,7 @@ mod tests {
                 initial_delay: Duration::from_millis(1),
                 jitter_pct: 10,
                 admission: Some(AdmissionKind::DbMaintenance),
+                timeout: Duration::from_secs(5),
             },
             move || {
                 let rd = Arc::clone(&rd);
@@ -185,6 +236,7 @@ mod tests {
                 initial_delay: Duration::from_millis(1),
                 jitter_pct: 10,
                 admission: Some(AdmissionKind::InodeWalk),
+                timeout: Duration::from_secs(5),
             },
             move || {
                 let re = Arc::clone(&re);
@@ -201,5 +253,75 @@ mod tests {
 
         assert_eq!(runs_disabled.load(Ordering::SeqCst), 0);
         assert!(runs_enabled.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn scheduler_timeout_and_panic_release_admission_permit() {
+        let cancel = CancellationToken::new();
+        let reg = ModuleRegistry::new(EventBus::default(), cancel.clone());
+        let budget = crate::ContainerMemoryBudget::from_cgroup_limit(Some(256 * crate::MIB));
+        let adm = SharedAdmissionController::new(&budget);
+        let sched = PeriodicScheduler::new(reg, adm.clone(), cancel.clone());
+
+        let phase = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let ph = Arc::clone(&phase);
+        let comp = Arc::clone(&completed);
+
+        let handle = sched.spawn_job(
+            PeriodicJobSpec {
+                name: "flaky_db_maint",
+                module_id: None,
+                cadence: Duration::from_millis(10),
+                initial_delay: Duration::ZERO,
+                jitter_pct: 0,
+                admission: Some(AdmissionKind::DbMaintenance),
+                timeout: Duration::from_millis(25),
+            },
+            move || {
+                let ph = Arc::clone(&ph);
+                let comp = Arc::clone(&comp);
+                async move {
+                    let step = ph.fetch_add(1, Ordering::SeqCst);
+                    match step {
+                        0 => {
+                            // Hang well past the 25ms timeout.
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        1 => {
+                            panic!("simulated periodic job panic");
+                        }
+                        _ => {
+                            comp.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            },
+        );
+
+        for _ in 0..80 {
+            if completed.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            completed.load(Ordering::SeqCst) >= 1,
+            "scheduler must survive timeout and panic and run subsequent iterations (phase={})",
+            phase.load(Ordering::SeqCst)
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
+
+        // Admission permit must have been released after both timeout and panic.
+        let permit = tokio::time::timeout(
+            Duration::from_millis(200),
+            adm.acquire(AdmissionKind::DbMaintenance),
+        )
+        .await
+        .expect("timed out acquiring DbMaintenance permit after job timeout/panic")
+        .expect("acquire failed");
+        drop(permit);
     }
 }

@@ -14,10 +14,6 @@ pub struct ContainerMemoryBudget {
     pub allow_ffsubsync: bool,
     pub soft_rss_bytes: u64,
     pub hard_rss_bytes: u64,
-    pub bt_in_flight_mem_budget_mib: usize,
-    pub bt_write_queue_max_mib: usize,
-    pub bt_read_cache_mib: usize,
-    pub bt_rss_hard_ceiling_mib: usize,
     pub heavy_slot_permits: usize,
     pub medium_slot_permits: usize,
 }
@@ -75,10 +71,6 @@ impl ContainerMemoryBudget {
                 allow_ffsubsync,
                 soft_rss_bytes,
                 hard_rss_bytes,
-                bt_in_flight_mem_budget_mib: 32,
-                bt_write_queue_max_mib: 24,
-                bt_read_cache_mib: 8,
-                bt_rss_hard_ceiling_mib: 200,
                 heavy_slot_permits: 1,
                 medium_slot_permits: 1,
             }
@@ -89,10 +81,6 @@ impl ContainerMemoryBudget {
                 allow_ffsubsync,
                 soft_rss_bytes,
                 hard_rss_bytes,
-                bt_in_flight_mem_budget_mib: 96,
-                bt_write_queue_max_mib: 64,
-                bt_read_cache_mib: 32,
-                bt_rss_hard_ceiling_mib: 512,
                 heavy_slot_permits: 1,
                 medium_slot_permits: 2,
             }
@@ -143,13 +131,28 @@ impl MemoryPressureMonitor {
                 }
             }
             if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-                return Self::parse_proc_statm_rss_bytes(&statm, 4096);
+                return Self::parse_proc_statm_rss_bytes(&statm, Self::os_page_size_bytes());
             }
             None
         }
         #[cfg(not(target_os = "linux"))]
         {
             None
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn os_page_size_bytes() -> u64 {
+        #[cfg(unix)]
+        {
+            u64::try_from(rustix::param::page_size())
+                .ok()
+                .filter(|&sz| sz > 0)
+                .unwrap_or(4096)
+        }
+        #[cfg(not(unix))]
+        {
+            4096
         }
     }
 
@@ -339,12 +342,11 @@ mod tests {
         let b256 = ContainerMemoryBudget::from_cgroup_limit(Some(256 * MIB));
         assert!(b256.constrained_256m);
         assert!(!b256.allow_ffsubsync);
-        assert_eq!(b256.bt_in_flight_mem_budget_mib, 32);
-        assert_eq!(b256.bt_write_queue_max_mib, 24);
-        assert_eq!(b256.bt_read_cache_mib, 8);
-        assert_eq!(b256.bt_rss_hard_ceiling_mib, 200);
         assert_eq!(b256.medium_slot_permits, 1);
         assert_eq!(b256.heavy_slot_permits, 1);
+
+        let page_sz = MemoryPressureMonitor::os_page_size_bytes();
+        assert!(page_sz >= 4096 && page_sz.is_power_of_two());
 
         let b1024 = ContainerMemoryBudget::from_cgroup_limit(Some(1024 * MIB));
         assert!(!b1024.constrained_256m);

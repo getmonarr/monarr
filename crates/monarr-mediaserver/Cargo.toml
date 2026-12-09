@@ -14,6 +14,7 @@ axum.workspace = true
 chrono.workspace = true
 monarr-core.workspace = true
 monarr-db.workspace = true
+monarr-kernel.workspace = true
 monarr-postprocess = { workspace = true, default-features = false, features = ["subtitles-core"] }
 reqwest.workspace = true
 serde.workspace = true

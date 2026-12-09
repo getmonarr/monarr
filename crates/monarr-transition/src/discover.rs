@@ -3,11 +3,12 @@ use crate::types::{
     MountMapping, UpstreamAppKind,
 };
 use monarr_core::{MonarrError, Result};
+use monarr_kernel::{
+    read_bounded_json, validate_http_url_with_policy, HttpClientPool, IpScopePolicy,
+};
 use regex::Regex;
-use reqwest::Client;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -57,89 +58,9 @@ fn parse_proc_net_route_gateway(raw: &str) -> Option<String> {
     None
 }
 
-fn is_disallowed_ssrf_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return mapped.is_link_local()
-                    || mapped.is_unspecified()
-                    || mapped.is_multicast()
-                    || mapped.is_broadcast();
-            }
-            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
-            v6.is_unspecified() || v6.is_multicast() || is_link_local
-        }
-    }
-}
-
 fn validate_probe_url(raw: &str) -> std::result::Result<url::Url, String> {
-    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("invalid URL: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!(
-            "unsupported URL scheme '{}'; only http/https allowed",
-            parsed.scheme()
-        ));
-    }
-    let Some(host) = parsed.host() else {
-        return Err("URL missing host".to_string());
-    };
-    match host {
-        url::Host::Ipv4(v4) => {
-            if is_disallowed_ssrf_ip(IpAddr::V4(v4)) {
-                return Err(format!("target IP '{v4}' is disallowed (SSRF guard)"));
-            }
-        }
-        url::Host::Ipv6(v6) => {
-            if is_disallowed_ssrf_ip(IpAddr::V6(v6)) {
-                return Err(format!("target IP '{v6}' is disallowed (SSRF guard)"));
-            }
-        }
-        url::Host::Domain(dom) => {
-            let low = dom.trim_end_matches('.').to_ascii_lowercase();
-            if low.is_empty()
-                || low == "metadata.google.internal"
-                || low == "metadata.goog"
-                || low == "metadata"
-            {
-                return Err(format!("target host '{dom}' is disallowed (SSRF guard)"));
-            }
-            if let Ok(ip) = low.parse::<IpAddr>() {
-                if is_disallowed_ssrf_ip(ip) {
-                    return Err(format!("target IP '{ip}' is disallowed (SSRF guard)"));
-                }
-            }
-        }
-    }
-    Ok(parsed)
-}
-
-async fn validate_probe_target_dns(parsed: &url::Url) -> std::result::Result<(), String> {
-    let Some(host) = parsed.host_str() else {
-        return Err("URL missing host".to_string());
-    };
-    if host.parse::<IpAddr>().is_ok() {
-        return Ok(());
-    }
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    if let Ok(Ok(addrs)) = tokio::time::timeout(
-        Duration::from_millis(800),
-        tokio::net::lookup_host((host, port)),
-    )
-    .await
-    {
-        for addr in addrs {
-            if is_disallowed_ssrf_ip(addr.ip()) {
-                return Err(format!(
-                    "host '{host}' resolved to disallowed IP '{}' (SSRF guard)",
-                    addr.ip()
-                ));
-            }
-        }
-    }
-    Ok(())
+    validate_http_url_with_policy(raw, IpScopePolicy::AllowPrivateButBlockMetadata)
+        .map_err(|e| format!("SSRF guard: {e}"))
 }
 
 fn append_unique_url(list: &mut Vec<String>, candidate: String) {
@@ -450,30 +371,16 @@ async fn discover_docker(req: &DiscoverRequest) -> (bool, Option<String>, Vec<Di
 }
 
 async fn discover_docker_http(base_url: &str) -> (bool, Option<String>, Vec<DiscoveredApp>) {
-    let parsed = match validate_probe_url(base_url) {
-        Ok(u) => u,
-        Err(reason) => return (false, Some(reason), Vec::new()),
-    };
-    if let Err(reason) = validate_probe_target_dns(&parsed).await {
+    if let Err(reason) = validate_probe_url(base_url) {
         return (false, Some(reason), Vec::new());
     }
-    let Ok(client) = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(DOCKER_TIMEOUT)
-        .build()
-    else {
-        return (
-            false,
-            Some("failed building HTTP client".into()),
-            Vec::new(),
-        );
-    };
+    let client = HttpClientPool::shared().no_redirect_lan_safe();
     let base = crate::harvesters::scrub_url_secrets(base_url)
         .trim_end_matches('/')
         .to_string();
     let Ok(resp) = client
         .get(format!("{base}/containers/json?all=1"))
+        .timeout(DOCKER_TIMEOUT)
         .send()
         .await
     else {
@@ -490,7 +397,7 @@ async fn discover_docker_http(base_url: &str) -> (bool, Option<String>, Vec<Disc
             Vec::new(),
         );
     }
-    let Ok(containers) = resp.json::<Vec<Value>>().await else {
+    let Ok(containers) = read_bounded_json::<Vec<Value>>(resp, MAX_DOCKER_HTTP_BYTES).await else {
         return (
             false,
             Some("invalid docker containers JSON".into()),
@@ -504,11 +411,14 @@ async fn discover_docker_http(base_url: &str) -> (bool, Option<String>, Vec<Disc
         };
         let detail = client
             .get(format!("{base}/containers/{cid}/json"))
+            .timeout(DOCKER_TIMEOUT)
             .send()
             .await
             .ok();
         let inspect = if let Some(r) = detail {
-            r.json::<Value>().await.ok()
+            read_bounded_json::<Value>(r, MAX_DOCKER_HTTP_BYTES)
+                .await
+                .ok()
         } else {
             None
         };
@@ -1961,14 +1871,7 @@ fn merge_discovered_apps(raw: Vec<DiscoveredApp>) -> Vec<DiscoveredApp> {
 }
 
 async fn probe_existing_apps(apps: &mut [DiscoveredApp]) {
-    let Ok(client) = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(1200))
-        .build()
-    else {
-        return;
-    };
+    let client = HttpClientPool::shared().no_redirect_lan_safe();
     let in_container = is_running_in_container();
     let default_gw = if in_container {
         detect_container_default_gateway()
@@ -2007,13 +1910,15 @@ async fn probe_existing_apps(apps: &mut [DiscoveredApp]) {
                 app.url_base.as_deref().unwrap_or(""),
                 app.kind.ping_path()
             );
-            let Ok(parsed) = validate_probe_url(&probe_url) else {
-                continue;
-            };
-            if validate_probe_target_dns(&parsed).await.is_err() {
+            if validate_probe_url(&probe_url).is_err() {
                 continue;
             }
-            if let Ok(resp) = client.get(&probe_url).send().await {
+            if let Ok(resp) = client
+                .get(&probe_url)
+                .timeout(Duration::from_millis(1200))
+                .send()
+                .await
+            {
                 let code = resp.status().as_u16();
                 if code < 500 {
                     app.reachable = true;
@@ -2027,14 +1932,7 @@ async fn probe_existing_apps(apps: &mut [DiscoveredApp]) {
 }
 
 async fn probe_apps_and_localhost(apps: &mut Vec<DiscoveredApp>) {
-    let Ok(client) = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(900))
-        .build()
-    else {
-        return;
-    };
+    let client = HttpClientPool::shared().no_redirect_lan_safe();
     probe_existing_apps(apps).await;
 
     let mut probed_ports: BTreeSet<u16> = apps.iter().filter_map(|a| a.port).collect();
@@ -2061,19 +1959,20 @@ async fn probe_apps_and_localhost(apps: &mut Vec<DiscoveredApp>) {
 
     let mut set = JoinSet::new();
     for (kind, port) in targets {
-        let client = client.clone();
         let hosts = probe_hosts.clone();
         set.spawn(async move {
             for host in hosts {
                 let base = format!("http://{host}:{port}");
                 let url = format!("{base}{}", kind.ping_path());
-                let Ok(parsed) = validate_probe_url(&url) else {
-                    continue;
-                };
-                if validate_probe_target_dns(&parsed).await.is_err() {
+                if validate_probe_url(&url).is_err() {
                     continue;
                 }
-                if let Ok(resp) = client.get(&url).send().await {
+                if let Ok(resp) = client
+                    .get(&url)
+                    .timeout(Duration::from_millis(900))
+                    .send()
+                    .await
+                {
                     if resp.status().as_u16() < 500 {
                         return Some((kind, port, base));
                     }
@@ -2156,5 +2055,80 @@ mod tests {
         assert!(app_in_container
             .candidate_urls
             .contains(&"http://sonarr-bridge:8989".to_string()));
+    }
+
+    #[tokio::test]
+    async fn discover_ssrf_matrix_allows_lan_blocks_metadata_port_zero_and_redirects() {
+        for allowed in [
+            "http://127.0.0.1:8989/ping",
+            "http://10.0.0.12:7878/ping",
+            "http://192.168.1.50:9696/ping",
+            "http://[fc00::1]:8989/ping",
+            "http://sonarr:8989/ping",
+            "http://host.docker.internal:8989/ping",
+        ] {
+            assert!(
+                validate_probe_url(allowed).is_ok(),
+                "expected LAN/local transition probe URL to be allowed: {allowed}"
+            );
+        }
+
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.100.100.200/latest/meta-data",
+            "http://0.0.0.0:2375/containers/json",
+            "http://255.255.255.255/containers/json",
+            "http://[::]/containers/json",
+            "http://[fe80::1]/containers/json",
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://[::ffff:0:169.254.169.254]/latest/meta-data",
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data",
+            "http://[2002:a9fe:a9fe::1]/latest/meta-data",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.goog/",
+            "http://metadata/",
+            "http://127.0.0.1:0/containers/json",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_probe_url(blocked).is_err(),
+                "expected transition probe SSRF guard to block {blocked}"
+            );
+        }
+
+        // Verify discover_docker_http does not follow HTTP 302 redirects (no_redirect_lan_safe).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let trap_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let trap_hits_srv = std::sync::Arc::clone(&trap_hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = std::sync::Arc::clone(&trap_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /containers/json") {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/trap/containers/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let (ok, err, apps) = discover_docker_http(&format!("http://{addr}")).await;
+        assert!(!ok);
+        assert!(err.is_some());
+        assert!(apps.is_empty());
+        assert_eq!(trap_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        srv.abort();
     }
 }

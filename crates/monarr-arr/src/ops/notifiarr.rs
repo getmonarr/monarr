@@ -11,12 +11,14 @@ use monarr_core::{
 };
 use monarr_db::rusqlite::{params, OptionalExtension};
 use monarr_db::Database;
-use monarr_kernel::{CircuitBreaker, LruCache, TokenBucket};
+use monarr_kernel::{
+    read_bounded_bytes, send_with_ssrf_redirects_with_policy, validate_http_url_with_policy,
+    CircuitBreaker, HttpClientPool, IpScopePolicy, LruCache, TokenBucket,
+};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -228,7 +230,6 @@ pub struct NotificationsEngine {
     cfg: NotificationsModuleConfig,
     db: Database,
     events: EventBus,
-    http: reqwest::Client,
     vault: SecretVault,
     email_adapter: Option<Arc<dyn EmailDeliveryAdapter>>,
     dedup: Arc<StdMutex<LruCache<String, DateTime<Utc>>>>,
@@ -241,22 +242,11 @@ pub struct NotificationsEngine {
 
 impl NotificationsEngine {
     pub fn new(cfg: NotificationsModuleConfig, db: Database, events: EventBus) -> Self {
-        let timeout_secs = cfg.request_timeout_secs.clamp(2, 60);
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(timeout_secs))
-            .pool_max_idle_per_host(2)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Monarr/0.1 (+https://github.com/monarr/monarr)")
-            .build()
-            .unwrap_or_default();
         let (queue_tx, queue_rx) = mpsc::channel(OUTBOUND_QUEUE_CAP);
         Self {
             cfg,
             db,
             events,
-            http,
             vault: SecretVault::ephemeral(),
             email_adapter: None,
             dedup: Arc::new(StdMutex::new(LruCache::new(MAX_DEDUP_KEYS))),
@@ -1130,21 +1120,50 @@ impl NotificationsEngine {
             }
         };
 
-        let mut req = self
-            .http
-            .post(built.url)
-            .header(reqwest::header::CONTENT_TYPE, built.content_type);
-        for (hk, hv) in built.headers {
-            req = req.header(hk, hv);
-        }
-
-        let resp = match req.body(built.body).send().await {
+        let timeout_secs = self.cfg.request_timeout_secs.clamp(2, 60);
+        let policy = if ch.allow_local {
+            IpScopePolicy::AllowPrivateButBlockMetadata
+        } else {
+            IpScopePolicy::PublicOnly
+        };
+        let resp = match send_with_ssrf_redirects_with_policy(
+            HttpClientPool::shared(),
+            reqwest::Method::POST,
+            built.url.as_str(),
+            policy,
+            false,
+            0,
+            |req, _same_origin| {
+                let mut rb = req
+                    .timeout(Duration::from_secs(timeout_secs))
+                    .header(reqwest::header::CONTENT_TYPE, built.content_type);
+                for (hk, hv) in &built.headers {
+                    rb = rb.header(hk, hv);
+                }
+                rb.body(built.body.clone())
+            },
+        )
+        .await
+        {
             Ok(r) => r,
+            Err(MonarrError::Policy(detail)) => {
+                return SendOutcome::PermanentError {
+                    status_code: None,
+                    detail,
+                };
+            }
             Err(e) => {
+                let detail = format!("request error: {e}");
+                if detail.contains("SSRF blocked") {
+                    return SendOutcome::PermanentError {
+                        status_code: None,
+                        detail,
+                    };
+                }
                 return SendOutcome::RetryableError {
                     status_code: None,
                     retry_after: None,
-                    detail: format!("request error: {e}"),
+                    detail,
                 };
             }
         };
@@ -1164,7 +1183,10 @@ impl NotificationsEngine {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
 
-        let body_snippet = resp.text().await.unwrap_or_default();
+        let body_bytes = read_bounded_bytes(resp, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        let body_snippet = String::from_utf8_lossy(&body_bytes);
         let trimmed: String = body_snippet.trim().chars().take(180).collect();
         let detail = if trimmed.is_empty() {
             format!("HTTP {code}")
@@ -2432,103 +2454,17 @@ fn map_delivery_row(
 
 // ---- SSRF Validation ----
 
-fn is_metadata_or_link_local_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast()
-}
-
-fn is_private_or_loopback_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_private()
-        || ip.is_loopback()
-        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64)
-}
-
-fn is_metadata_or_link_local_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_metadata_or_link_local_ipv4(v4);
-    }
-    ip.is_unspecified() || ip.is_multicast() || (ip.segments()[0] & 0xffc0) == 0xfe80
-}
-
-fn is_private_or_loopback_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_private_or_loopback_ipv4(v4);
-    }
-    ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00
-}
-
-fn check_ip_allowed(ip: IpAddr, allow_local: bool) -> std::result::Result<(), String> {
-    match ip {
-        IpAddr::V4(v4) => {
-            if is_metadata_or_link_local_ipv4(v4) {
-                return Err(format!("blocked metadata/link-local IP {v4}"));
-            }
-            if !allow_local && is_private_or_loopback_ipv4(v4) {
-                return Err(format!("blocked private/loopback IP {v4}"));
-            }
-        }
-        IpAddr::V6(v6) => {
-            if is_metadata_or_link_local_ipv6(v6) {
-                return Err(format!("blocked metadata/link-local IP {v6}"));
-            }
-            if !allow_local && is_private_or_loopback_ipv6(v6) {
-                return Err(format!("blocked private/loopback IP {v6}"));
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn validate_webhook_target(raw: &str, allow_local: bool) -> std::result::Result<Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("webhook target URL is empty".to_string());
     }
-    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid webhook URL: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!(
-            "unsupported webhook URL scheme '{}'",
-            parsed.scheme()
-        ));
-    }
-    let host = parsed
-        .host_str()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| "webhook URL missing host".to_string())?;
-    let host_low = host
-        .trim_matches(|c| c == '[' || c == ']')
-        .to_ascii_lowercase();
-    if host_low == "metadata.google.internal"
-        || host_low == "metadata.goog"
-        || host_low == "169.254.169.254"
-    {
-        return Err("blocked cloud metadata endpoint".to_string());
-    }
-    if let Ok(ip) = host_low.parse::<IpAddr>() {
-        check_ip_allowed(ip, allow_local)?;
-        return Ok(parsed);
-    }
-    if !allow_local
-        && (host_low == "localhost"
-            || host_low.ends_with(".localhost")
-            || host_low.ends_with(".local")
-            || host_low.ends_with(".internal"))
-    {
-        return Err(format!("blocked local/internal host '{host}'"));
-    }
-    let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
-    let mut saw_any = false;
-    for sa in addrs {
-        saw_any = true;
-        check_ip_allowed(sa.ip(), allow_local)?;
-    }
-    if !saw_any {
-        return Err(format!("DNS returned no addresses for '{host}'"));
-    }
-    Ok(parsed)
+    let policy = if allow_local {
+        IpScopePolicy::AllowPrivateButBlockMetadata
+    } else {
+        IpScopePolicy::PublicOnly
+    };
+    validate_http_url_with_policy(trimmed, policy).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -3067,5 +3003,145 @@ mod tests {
             &["Run1-Alert".to_string(), "Run2-Alert".to_string()],
             "toggling NotificationsEngine off->on must keep draining queue_rx"
         );
+    }
+
+    #[tokio::test]
+    async fn notifiarr_ssrf_matrix_public_only_vs_allow_local_and_blocks_redirects() {
+        for blocked_public in [
+            "http://127.0.0.1:8080/hook",
+            "http://10.0.0.5:8080/hook",
+            "http://192.168.1.50:8080/hook",
+            "http://100.64.0.1/hook",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.0.0.1/hook",
+            "http://192.0.2.1/hook",
+            "http://198.18.0.1/hook",
+            "http://240.0.0.1/hook",
+            "http://0.0.0.0/hook",
+            "http://[::1]:8080/hook",
+            "http://[fc00::1]:8080/hook",
+            "http://[fe80::1]/hook",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:0:169.254.169.254]/latest/meta-data/",
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+            "http://[2002:a9fe:a9fe::1]/latest/meta-data/",
+            "http://[2001::1]/hook",
+            "http://[100::1]/hook",
+            "http://localhost:8080/hook",
+            "http://ip6-localhost:8080/hook",
+            "http://hook.local/api",
+            "http://svc.internal/api",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata/hook",
+            "https://1.1.1.1:0/hook",
+        ] {
+            assert!(
+                validate_webhook_target(blocked_public, false)
+                    .await
+                    .is_err(),
+                "expected PublicOnly webhook guard to block {blocked_public}"
+            );
+        }
+
+        for allowed_public in [
+            "https://1.1.1.1/hook",
+            "https://[2606:4700:4700::1111]/hook",
+        ] {
+            assert!(
+                validate_webhook_target(allowed_public, false).await.is_ok(),
+                "expected PublicOnly webhook guard to allow {allowed_public}"
+            );
+        }
+
+        for allowed_local in [
+            "http://127.0.0.1:8080/hook",
+            "http://10.0.0.5:8080/hook",
+            "http://192.168.1.50:8080/hook",
+            "http://[fc00::1]:8080/hook",
+        ] {
+            assert!(
+                validate_webhook_target(allowed_local, true).await.is_ok(),
+                "expected AllowPrivateButBlockMetadata webhook guard to allow {allowed_local}"
+            );
+        }
+
+        for blocked_even_local in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://0.0.0.0:8080/hook",
+            "http://255.255.255.255/hook",
+            "http://[::]/hook",
+            "http://[fe80::1]/hook",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:0:169.254.169.254]/latest/meta-data/",
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+            "http://[2002:a9fe:a9fe::1]/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata/hook",
+            "http://127.0.0.1:0/hook",
+        ] {
+            assert!(
+                validate_webhook_target(blocked_even_local, true)
+                    .await
+                    .is_err(),
+                "expected AllowPrivateButBlockMetadata webhook guard to block {blocked_even_local}"
+            );
+        }
+
+        // Verify 302 redirect is never followed and fails permanently on attempt 1 (max_redirects = 0).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let h = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("POST /redirect-trap") {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{redir_addr}/should-not-hit\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let cfg = NotificationsModuleConfig {
+            dry_run: false,
+            dedup_window_secs: 0,
+            max_retries: 2,
+            channels: vec![NotificationChannelConfig {
+                name: "redir".into(),
+                kind: "webhook".into(),
+                target: format!("http://{redir_addr}/redirect-trap"),
+                webhook_secret: None,
+                enabled: true,
+                allow_local: true,
+            }],
+            ..Default::default()
+        };
+        let engine = NotificationsEngine::new(cfg, db, EventBus::default())
+            .with_retry_base_delay(Duration::from_millis(5));
+        let res = engine
+            .dispatch("redir", "test", "Redir", "Body", Some(false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.delivered, Some(false));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        srv.abort();
     }
 }

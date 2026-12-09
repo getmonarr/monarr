@@ -1,5 +1,9 @@
 use chrono::{DateTime, TimeZone, Utc};
 use monarr_core::{MonarrError, Result, SecretString};
+use monarr_kernel::{
+    read_bounded_bytes, read_bounded_json, redact_error, validate_http_url_with_policy,
+    HttpClientPool, IpScopePolicy,
+};
 use monarr_storage::artwork::{validate_image_magic, MAX_ARTWORK_BYTES};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use quick_xml::events::Event as XmlEvent;
@@ -10,11 +14,18 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tracing::warn;
-use url::Url;
 
 pub const PLEX_COLLECTION_PAGE_SIZE: usize = 200;
 pub const PLEX_COLLECTION_BATCH_SIZE: usize = 50;
 pub const OVERLAY_SOURCE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const PLEX_ERROR_SNIPPET_MAX_BYTES: usize = 64 * 1024;
+const PLEX_SMALL_RESPONSE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const PLEX_PAGE_JSON_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_bounded_text(resp: Response, max_bytes: usize) -> Result<String> {
+    let bytes = read_bounded_bytes(resp, max_bytes).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
 const PLEX_QUERY_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
@@ -183,25 +194,18 @@ impl PlexClient {
         if trimmed.is_empty() {
             return Err(MonarrError::Config("plex.url is empty".into()));
         }
-        let parsed = Url::parse(&trimmed)
-            .map_err(|e| MonarrError::Config(format!("invalid plex.url: {e}")))?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        let parsed =
+            validate_http_url_with_policy(&trimmed, IpScopePolicy::AllowPrivateButBlockMetadata)
+                .map_err(|e| MonarrError::Config(format!("invalid plex.url: {e}")))?;
+        if parsed.host_str().is_none() {
             return Err(MonarrError::Config(
                 "plex.url must use http:// or https:// with a valid host".into(),
             ));
         }
 
-        let http = Client::builder()
-            .user_agent("Monarr/0.1.0")
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|e| MonarrError::Network(e.to_string()))?;
-
-        let stream_http = Client::builder()
-            .user_agent("Monarr/0.1.0")
-            .connect_timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|e| MonarrError::Network(e.to_string()))?;
+        let pool = HttpClientPool::shared();
+        let http = pool.no_redirect_lan_safe().clone();
+        let stream_http = pool.streaming_lan_safe().clone();
 
         Ok(Self {
             base_url: trimmed,
@@ -242,7 +246,11 @@ impl PlexClient {
         body: Option<(Vec<u8>, &str)>,
     ) -> Result<Response> {
         let url = format!("{}{}", self.base_url, path);
-        let mut req = self.apply_plex_headers(self.http.request(method.clone(), &url));
+        let mut req = self.apply_plex_headers(
+            self.http
+                .request(method.clone(), &url)
+                .timeout(Duration::from_secs(8)),
+        );
         for (k, v) in extra_headers {
             req = req.header(*k, v);
         }
@@ -251,9 +259,10 @@ impl PlexClient {
         }
         let resp = req.send().await.map_err(|e| {
             MonarrError::Network(format!(
-                "plex {} '{}' failed: {e}",
+                "plex {} '{}' failed: {}",
                 method,
-                self.safe_endpoint_for_log(path)
+                self.safe_endpoint_for_log(path),
+                redact_error(&e)
             ))
         })?;
         let status = resp.status();
@@ -265,8 +274,7 @@ impl PlexClient {
         }
         if !status.is_success() {
             let endpoint = self.safe_endpoint_for_log(path);
-            let snippet = resp
-                .text()
+            let snippet = read_bounded_text(resp, PLEX_ERROR_SNIPPET_MAX_BYTES)
                 .await
                 .ok()
                 .map(|body| {
@@ -310,10 +318,7 @@ impl PlexClient {
         let started = Instant::now();
         let resp = self.send_checked("/identity", &[]).await?;
         let latency_ms = started.elapsed().as_millis() as u64;
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| MonarrError::Network(e.to_string()))?;
+        let text = read_bounded_text(resp, PLEX_SMALL_RESPONSE_MAX_BYTES).await?;
 
         if let Ok(val) = serde_json::from_str::<Value>(&text) {
             let mc = val.get("MediaContainer").unwrap_or(&val);
@@ -338,10 +343,7 @@ impl PlexClient {
 
     pub async fn sections(&self) -> Result<Vec<PlexSection>> {
         let resp = self.send_checked("/library/sections", &[]).await?;
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("invalid plex sections JSON: {e}")))?;
+        let val: Value = read_bounded_json(resp, PLEX_SMALL_RESPONSE_MAX_BYTES).await?;
         let dirs = val
             .pointer("/MediaContainer/Directory")
             .and_then(Value::as_array)
@@ -403,10 +405,7 @@ impl PlexClient {
                 ],
             )
             .await?;
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("invalid plex section items JSON: {e}")))?;
+        let val: Value = read_bounded_json(resp, PLEX_PAGE_JSON_MAX_BYTES).await?;
         let mc = val.get("MediaContainer").unwrap_or(&val);
         let total_size = mc
             .get("totalSize")
@@ -449,10 +448,7 @@ impl PlexClient {
         include_ips: bool,
     ) -> Result<Vec<PlexSessionSummary>> {
         let resp = self.send_checked("/status/sessions", &[]).await?;
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("invalid plex sessions JSON: {e}")))?;
+        let val: Value = read_bounded_json(resp, PLEX_SMALL_RESPONSE_MAX_BYTES).await?;
         let meta = val
             .pointer("/MediaContainer/Metadata")
             .and_then(Value::as_array)
@@ -486,10 +482,7 @@ impl PlexClient {
                 ],
             )
             .await?;
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("invalid plex history JSON: {e}")))?;
+        let val: Value = read_bounded_json(resp, PLEX_PAGE_JSON_MAX_BYTES).await?;
         let meta = val
             .pointer("/MediaContainer/Metadata")
             .and_then(Value::as_array)
@@ -562,7 +555,13 @@ impl PlexClient {
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok((bytes, content_type))
+        let verified_ct = validate_image_magic(&bytes).ok_or_else(|| {
+            MonarrError::Parse(
+                "plex artwork rejected: payload failed JPEG/PNG/WebP magic-byte verification (SVG/HTML blocked)"
+                    .into(),
+            )
+        })?;
+        Ok((bytes, verified_ct.to_string()))
     }
 
     /// Fetch a transcoded poster strictly bounded to `OVERLAY_SOURCE_MAX_BYTES` (4 MiB)
@@ -607,10 +606,7 @@ impl PlexClient {
                     ],
                 )
                 .await?;
-            let val: Value = resp
-                .json()
-                .await
-                .map_err(|e| MonarrError::Parse(format!("invalid plex collections JSON: {e}")))?;
+            let val: Value = read_bounded_json(resp, PLEX_PAGE_JSON_MAX_BYTES).await?;
             let mc = val.get("MediaContainer").unwrap_or(&val);
             let total_size = mc
                 .get("totalSize")
@@ -658,9 +654,7 @@ impl PlexClient {
                     ],
                 )
                 .await?;
-            let val: Value = resp.json().await.map_err(|e| {
-                MonarrError::Parse(format!("invalid plex collection items JSON: {e}"))
-            })?;
+            let val: Value = read_bounded_json(resp, PLEX_PAGE_JSON_MAX_BYTES).await?;
             let mc = val.get("MediaContainer").unwrap_or(&val);
             let total_size = mc
                 .get("totalSize")
@@ -713,10 +707,7 @@ impl PlexClient {
             path.push_str(&format!("&uri={enc_uri}"));
         }
         let resp = self.send_method(Method::POST, &path, &[], None).await?;
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("invalid create_collection JSON: {e}")))?;
+        let val: Value = read_bounded_json(resp, PLEX_SMALL_RESPONSE_MAX_BYTES).await?;
         let mut info = val
             .pointer("/MediaContainer/Metadata/0")
             .and_then(|m| parse_collection_info(m, section_key))
@@ -1005,10 +996,7 @@ impl PlexClient {
                     ],
                 )
                 .await?;
-            let val: Value = resp
-                .json()
-                .await
-                .map_err(|e| MonarrError::Parse(format!("invalid plex playlists JSON: {e}")))?;
+            let val: Value = read_bounded_json(resp, PLEX_PAGE_JSON_MAX_BYTES).await?;
             let mc = val.get("MediaContainer").unwrap_or(&val);
             let total_size = mc
                 .get("totalSize")
@@ -1056,9 +1044,7 @@ impl PlexClient {
                     ],
                 )
                 .await?;
-            let val: Value = resp.json().await.map_err(|e| {
-                MonarrError::Parse(format!("invalid plex playlist items JSON: {e}"))
-            })?;
+            let val: Value = read_bounded_json(resp, PLEX_PAGE_JSON_MAX_BYTES).await?;
             let mc = val.get("MediaContainer").unwrap_or(&val);
             let total_size = mc
                 .get("totalSize")
@@ -1108,10 +1094,7 @@ impl PlexClient {
             path.push_str(&format!("&uri={enc_uri}"));
         }
         let resp = self.send_method(Method::POST, &path, &[], None).await?;
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("invalid create_playlist JSON: {e}")))?;
+        let val: Value = read_bounded_json(resp, PLEX_SMALL_RESPONSE_MAX_BYTES).await?;
         let mut info = val
             .pointer("/MediaContainer/Metadata/0")
             .and_then(parse_playlist_info)
@@ -1166,10 +1149,7 @@ impl PlexClient {
         let enc_rk = utf8_percent_encode(rating_key, NON_ALPHANUMERIC).to_string();
         let path = format!("/library/metadata/{enc_rk}");
         let resp = self.send_checked(&path, &[]).await?;
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("invalid metadata detail JSON: {e}")))?;
+        let val: Value = read_bounded_json(resp, PLEX_SMALL_RESPONSE_MAX_BYTES).await?;
         let m = val.pointer("/MediaContainer/Metadata/0").ok_or_else(|| {
             MonarrError::NotFound(format!("plex metadata '{rating_key}' not found"))
         })?;
@@ -1350,7 +1330,9 @@ impl PlexClient {
         let thumb_query = format!("/library/metadata/{enc_rk}?includeFields=thumb");
         match self.send_checked(&thumb_query, &[]).await {
             Ok(resp) => {
-                let val: Value = resp.json().await.unwrap_or(Value::Null);
+                let val: Value = read_bounded_json(resp, PLEX_SMALL_RESPONSE_MAX_BYTES)
+                    .await
+                    .unwrap_or(Value::Null);
                 let thumb = val
                     .pointer("/MediaContainer/Metadata/0/thumb")
                     .and_then(Value::as_str)
@@ -1366,10 +1348,7 @@ impl PlexClient {
         let enc_rk = utf8_percent_encode(rating_key, NON_ALPHANUMERIC).to_string();
         let path = format!("/library/metadata/{enc_rk}/posters");
         let resp = self.send_checked(&path, &[]).await?;
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("invalid plex posters JSON: {e}")))?;
+        let val: Value = read_bounded_json(resp, PLEX_SMALL_RESPONSE_MAX_BYTES).await?;
         let photos = val
             .pointer("/MediaContainer/Photo")
             .or_else(|| val.pointer("/MediaContainer/Metadata"))
@@ -1425,10 +1404,7 @@ impl PlexClient {
     /// Returns the number of DVRs reloaded, handling 0 configured DVRs gracefully.
     pub async fn reload_dvr_guide(&self) -> Result<usize> {
         let resp = self.send_checked("/livetv/dvrs", &[]).await?;
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| MonarrError::Network(e.to_string()))?;
+        let text = read_bounded_text(resp, PLEX_SMALL_RESPONSE_MAX_BYTES).await?;
 
         let keys = parse_plex_dvr_keys(&text)?;
         if keys.is_empty() {
@@ -2217,6 +2193,7 @@ mod tests {
         let added_keys_ref = Arc::clone(&added_keys);
 
         let app = Router::new()
+            .without_v07_checks()
             .route(
                 "/library/sections/1/collections",
                 get(|| async {
@@ -2315,6 +2292,160 @@ mod tests {
         assert_eq!(
             recorded,
             vec!["101".to_string(), "102".into(), "103".into(), "104".into()]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_transcoded_artwork_rejects_svg_and_html_spoofed_as_image_jpeg() {
+        use axum::{http::header, routing::get, Router};
+        use tokio::net::TcpListener;
+
+        let app = Router::new().without_v07_checks().route(
+            "/photo/:/transcode",
+            get(
+                |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    let target = q.get("url").cloned().unwrap_or_default();
+                    let body: &'static [u8] = if target.contains("svg") {
+                        b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"
+                    } else {
+                        b"<!DOCTYPE html><html><body>not an image</body></html>"
+                    };
+                    ([(header::CONTENT_TYPE, "image/jpeg")], body)
+                },
+            ),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = PlexClient::new(
+            &format!("http://{addr}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+
+        for path in [
+            "/library/metadata/1/thumb/evil-svg",
+            "/library/metadata/2/thumb/evil-html",
+        ] {
+            let err = client
+                .fetch_transcoded_artwork(path, 342, 513)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("magic-byte"),
+                "expected magic-byte rejection for {path}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plex_client_never_follows_redirects_or_leaks_token_to_trap_server() {
+        use axum::{
+            http::{header, HeaderMap, StatusCode},
+            routing::get,
+            Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::net::TcpListener;
+
+        let trap_hits = Arc::new(AtomicUsize::new(0));
+        let trap_hits_srv = Arc::clone(&trap_hits);
+        let trap_app = Router::new().route(
+            "/steal",
+            get(move |headers: HeaderMap| {
+                let trap_hits_srv = Arc::clone(&trap_hits_srv);
+                async move {
+                    if headers.contains_key("X-Plex-Token") {
+                        trap_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    StatusCode::OK
+                }
+            }),
+        );
+        let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_addr = trap_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(trap_listener, trap_app).await;
+        });
+
+        let redir_app = Router::new().route(
+            "/identity",
+            get(move || async move {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, format!("http://{trap_addr}/steal"))],
+                    "",
+                )
+            }),
+        );
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(redir_listener, redir_app).await;
+        });
+
+        let client = PlexClient::new(
+            &format!("http://{redir_addr}"),
+            SecretString::new("super-secret-plex-token"),
+            "cid".into(),
+        )
+        .unwrap();
+
+        let err = client.identity().await.unwrap_err();
+        assert!(err.to_string().contains("302"), "expected 302 abort: {err}");
+        assert_eq!(
+            trap_hits.load(Ordering::SeqCst),
+            0,
+            "302 redirect must never forward X-Plex-Token to trap server"
+        );
+        assert!(
+            PlexClient::new(
+                "http://169.254.169.254/latest",
+                SecretString::new("tok"),
+                "cid".into()
+            )
+            .is_err(),
+            "IMDS metadata address must be blocked even for LAN Plex client"
+        );
+    }
+
+    #[tokio::test]
+    async fn plex_client_rejects_oversized_identity_response() {
+        let app = axum::Router::new().route(
+            "/identity",
+            axum::routing::get(|| async {
+                let big = vec![b'x'; PLEX_SMALL_RESPONSE_MAX_BYTES + 1024];
+                (axum::http::StatusCode::OK, big)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = PlexClient::new(
+            &format!("http://{addr}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+        let err = client
+            .identity()
+            .await
+            .expect_err("oversized /identity response must be rejected");
+        assert!(
+            matches!(err, MonarrError::Policy(_)),
+            "expected Policy byte-cap error, got {err:?}"
         );
     }
 }

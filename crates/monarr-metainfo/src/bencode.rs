@@ -95,7 +95,8 @@ enum DecodeMode {
     Lenient,
     /// Strict canonical BEP-3 mode for `.torrent` metainfo parsing.
     /// Rejects non-canonical ints (`i-0e`, `i01e`, `i+1e`), non-canonical byte lengths
-    /// (`03:abc`, `+3:abc`), duplicate dictionary keys, and non-whitespace trailing bytes.
+    /// (`03:abc`, `+3:abc`), duplicate or out-of-order dictionary keys, and non-whitespace
+    /// trailing bytes.
     Strict,
 }
 
@@ -160,7 +161,8 @@ pub fn decode(input: &[u8]) -> Result<BencodeValue> {
 }
 
 /// Strictly decodes a canonical BEP-3 bencode document (rejecting non-canonical integers,
-/// non-canonical byte-string lengths, duplicate dictionary keys, and trailing non-whitespace bytes).
+/// non-canonical byte-string lengths, duplicate or unsorted dictionary keys, and trailing
+/// non-whitespace bytes).
 pub fn decode_strict(input: &[u8]) -> Result<BencodeValue> {
     let mut nodes = 0usize;
     let (val, consumed) = decode_at(input, 0, 0, &mut nodes, DecodeMode::Strict)?;
@@ -180,6 +182,7 @@ pub fn decode_with_raw_info(input: &[u8]) -> Result<(BencodeValue, Option<&[u8]>
     bump_node_count(&mut nodes)?;
     let mut pos = 1usize;
     let mut map = BTreeMap::new();
+    let mut prev_key: Option<Vec<u8>> = None;
     let mut raw_info = None;
     while pos < input.len() && input[pos] != b'e' {
         let (key_val, next_pos) = decode_bytes(input, pos, DecodeMode::Strict)?;
@@ -188,6 +191,14 @@ pub fn decode_with_raw_info(input: &[u8]) -> Result<(BencodeValue, Option<&[u8]>
                 "duplicate key in root bencode dict".into(),
             ));
         }
+        if let Some(ref prev) = prev_key {
+            if key_val <= *prev {
+                return Err(MonarrError::Parse(
+                    "unsorted keys in root bencode dict (violates BEP-3)".into(),
+                ));
+            }
+        }
+        prev_key = Some(key_val.clone());
         let val_start = next_pos;
         let (val, val_end) = decode_at(input, val_start, 1, &mut nodes, DecodeMode::Strict)?;
         if key_val == b"info" {
@@ -258,10 +269,21 @@ fn decode_at(
             }
             let mut cur = pos + 1;
             let mut map = BTreeMap::new();
+            let mut prev_key: Option<Vec<u8>> = None;
             while cur < input.len() && input[cur] != b'e' {
                 let (k, next_k) = decode_bytes(input, cur, mode)?;
-                if mode == DecodeMode::Strict && map.contains_key(&k) {
-                    return Err(MonarrError::Parse("duplicate key in bencode dict".into()));
+                if mode == DecodeMode::Strict {
+                    if map.contains_key(&k) {
+                        return Err(MonarrError::Parse("duplicate key in bencode dict".into()));
+                    }
+                    if let Some(ref prev) = prev_key {
+                        if k <= *prev {
+                            return Err(MonarrError::Parse(
+                                "unsorted keys in bencode dict (violates BEP-3)".into(),
+                            ));
+                        }
+                    }
+                    prev_key = Some(k.clone());
                 }
                 let (v, next_v) = decode_at(input, next_k, depth + 1, nodes, mode)?;
                 map.insert(k, v);
@@ -467,5 +489,44 @@ mod tests {
         // Trailing ASCII whitespace is permitted.
         let trailing_ws = b"d4:infod1:ai1eee\r\n";
         assert!(decode_with_raw_info(trailing_ws).is_ok());
+    }
+
+    #[test]
+    fn strict_enforces_bep3_ascending_dict_key_order() {
+        // Out-of-order keys in root dict.
+        let unsorted_root = b"d4:infod1:ai1ee8:announce3:abce";
+        let err = decode_strict(unsorted_root).unwrap_err();
+        assert!(err.to_string().contains("unsorted keys"), "got {err}");
+        let err_raw = decode_with_raw_info(unsorted_root).unwrap_err();
+        assert!(
+            err_raw.to_string().contains("unsorted keys"),
+            "got {err_raw}"
+        );
+
+        // Out-of-order keys inside nested `info` dict.
+        let unsorted_nested = b"d4:infod1:bi2e1:ai1eee";
+        let err_nested = decode_strict(unsorted_nested).unwrap_err();
+        assert!(
+            err_nested.to_string().contains("unsorted keys"),
+            "got {err_nested}"
+        );
+        let err_nested_raw = decode_with_raw_info(unsorted_nested).unwrap_err();
+        assert!(
+            err_nested_raw.to_string().contains("unsorted keys"),
+            "got {err_nested_raw}"
+        );
+
+        // Raw byte order comparison: "aa" (0x61, 0x61) > "Z" (0x5A), so "aa" before "Z" is unsorted.
+        let unsorted_case = b"d2:aai1e1:Zi2ee";
+        assert!(decode_strict(unsorted_case).is_err());
+        assert!(decode_with_raw_info(unsorted_case).is_err());
+        // Valid ascending order ("Z" < "aa").
+        let sorted_case = b"d1:Zi2e2:aai1ee";
+        assert!(decode_strict(sorted_case).is_ok());
+        assert!(decode_with_raw_info(sorted_case).is_ok());
+
+        // Lenient tracker decode still accepts unsorted tracker responses.
+        assert!(decode(unsorted_nested).is_ok());
+        assert!(decode(unsorted_root).is_ok());
     }
 }

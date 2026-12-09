@@ -172,6 +172,11 @@ fn re_anime_abs() -> &'static Regex {
     })
 }
 
+fn re_ep_num() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)E(\d{1,3})").expect("valid episode num regex"))
+}
+
 fn re_crc32_hash() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\[([0-9A-Fa-f]{8})\]").unwrap())
@@ -745,8 +750,9 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
     let mut title_cut = raw_title.len();
 
     if let Some(cap) = re_multi_season().captures(raw_title) {
-        let m = cap.get(0).unwrap();
-        title_cut = title_cut.min(m.start());
+        if let Some(m) = cap.get(0) {
+            title_cut = title_cut.min(m.start());
+        }
         let start_s = cap
             .get(1)
             .or_else(|| cap.get(3))
@@ -764,15 +770,17 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
         }
         full_season = true;
     } else if let Some(cap) = re_multi_episode().captures(raw_title) {
-        let m = cap.get(0).unwrap();
-        title_cut = title_cut.min(m.start());
+        let matched = if let Some(m) = cap.get(0) {
+            title_cut = title_cut.min(m.start());
+            m.as_str()
+        } else {
+            ""
+        };
         if let Some(s) = cap.get(1).and_then(|x| x.as_str().parse::<i32>().ok()) {
             season_numbers.push(s);
         }
-        let matched = m.as_str();
         // Extract all E## numbers in the matched token
-        let re_e = Regex::new(r"(?i)E(\d{1,3})").unwrap();
-        let es: Vec<i32> = re_e
+        let es: Vec<i32> = re_ep_num()
             .captures_iter(matched)
             .filter_map(|c| c.get(1)?.as_str().parse::<i32>().ok())
             .collect();
@@ -803,8 +811,9 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
             is_split_episode = true;
         }
     } else if let Some(cap) = re_se_single().captures(raw_title) {
-        let m = cap.get(0).unwrap();
-        title_cut = title_cut.min(m.start());
+        if let Some(m) = cap.get(0) {
+            title_cut = title_cut.min(m.start());
+        }
         if let Some(s) = cap.get(1).and_then(|x| x.as_str().parse::<i32>().ok()) {
             season_numbers.push(s);
         }
@@ -815,8 +824,9 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
             is_split_episode = true;
         }
     } else if let Some(cap) = re_nxnn_multi().captures(raw_title) {
-        let m = cap.get(0).unwrap();
-        title_cut = title_cut.min(m.start());
+        if let Some(m) = cap.get(0) {
+            title_cut = title_cut.min(m.start());
+        }
         if let Some(s) = cap.get(1).and_then(|x| x.as_str().parse::<i32>().ok()) {
             season_numbers.push(s);
         }
@@ -835,8 +845,9 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
             }
         }
     } else if let Some(cap) = re_daily_date().captures(raw_title) {
-        let m = cap.get(0).unwrap();
-        title_cut = title_cut.min(m.start());
+        if let Some(m) = cap.get(0) {
+            title_cut = title_cut.min(m.start());
+        }
         let y = cap.get(1).map(|x| x.as_str()).unwrap_or("");
         let mo = cap.get(2).map(|x| x.as_str()).unwrap_or("");
         let d = cap.get(3).map(|x| x.as_str()).unwrap_or("");
@@ -846,8 +857,9 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
             }
         }
     } else if let Some(cap) = re_season_only().captures(raw_title) {
-        let m = cap.get(0).unwrap();
-        title_cut = title_cut.min(m.start());
+        if let Some(m) = cap.get(0) {
+            title_cut = title_cut.min(m.start());
+        }
         if let Some(s) = cap
             .get(1)
             .or_else(|| cap.get(3))
@@ -861,8 +873,9 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
         }
         full_season = true;
     } else if let Some(cap) = re_anime_range().captures(raw_title) {
-        let m = cap.get(0).unwrap();
-        title_cut = title_cut.min(m.start());
+        if let Some(m) = cap.get(0) {
+            title_cut = title_cut.min(m.start());
+        }
         let e1 = cap
             .get(1)
             .and_then(|x| x.as_str().parse::<i32>().ok())
@@ -880,8 +893,9 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
             && cap.get(2).is_none()
             && cap.get(3).is_none();
         if !is_bare_year {
-            let m = cap.get(0).unwrap();
-            title_cut = title_cut.min(m.start());
+            if let Some(m) = cap.get(0) {
+                title_cut = title_cut.min(m.start());
+            }
             if let (Some(whole), Some(dec)) = (cap.get(1), cap.get(2)) {
                 if let Ok(val) = format!("{}.{}", whole.as_str(), dec.as_str()).parse::<f32>() {
                     special_absolute_episode_numbers.push(val);

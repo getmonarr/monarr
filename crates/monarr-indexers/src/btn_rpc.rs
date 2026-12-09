@@ -1,17 +1,23 @@
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use monarr_core::config::IndexerConfig;
+use monarr_core::irc_locator::{
+    BtnTorrentIdResolver, ResolvedDownloadSpec as IrcResolvedDownloadSpec,
+};
 use monarr_core::{
     redact_url_secrets, IndexerClient, IndexerSearchIntent, MonarrError, ReleaseCandidate,
     ResolvedDownloadSpec, Result, SearchQuery, SecretString,
 };
+use monarr_db::PersistentHourlyQuotaBudget;
+use monarr_kernel::http::SsrfValidatingResolver;
+use reqwest::redirect::Policy;
 use reqwest::Client;
 use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
@@ -61,10 +67,64 @@ pub fn build_no_proxy_http_client(context: &str) -> Result<Client> {
     }
     Client::builder()
         .no_proxy()
+        .redirect(Policy::none())
+        .dns_resolver(Arc::new(
+            SsrfValidatingResolver::allow_private_block_metadata(),
+        ))
         .timeout(Duration::from_secs(20))
         .user_agent("Monarr/0.1.0")
         .build()
         .map_err(|e| MonarrError::Network(format!("no_proxy http client build failed: {e}")))
+}
+
+fn is_btn_host_str(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    clean == "broadcasthe.net"
+        || clean.ends_with(".broadcasthe.net")
+        || clean == "landof.tv"
+        || clean.ends_with(".landof.tv")
+}
+
+/// Strictly verify a BTN download URL to enforce zero-HTML-crawling compliance.
+///
+/// Parses with `url::Url` (rejecting malformed URLs and non-HTTP(S) schemes) and verifies that
+/// BTN hosts (`broadcasthe.net` / `*.broadcasthe.net`, `landof.tv` / `*.landof.tv`) target only
+/// exact path `/torrents.php` with an exact `("action", "download")` query parameter (blocking
+/// `series.php`, `rules.php`, `kb.php`, `user.php`, `?x=action=download`, and conflicting actions).
+pub fn assert_safe_btn_download_url(raw_url: &str) -> Result<()> {
+    let parsed = url::Url::parse(raw_url.trim()).map_err(|_| {
+        MonarrError::Policy("BTN anti-scraping guard: invalid BTN download URL".into())
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(MonarrError::Policy(
+            "BTN anti-scraping guard: refusing non-HTTP(S) BTN URL".into(),
+        ));
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    if is_btn_host_str(host) || parsed.path().eq_ignore_ascii_case("/torrents.php") {
+        let has_valid_path = parsed.path() == "/torrents.php";
+        let mut saw_download = false;
+        let mut conflicting_action = false;
+        for (k, v) in parsed.query_pairs() {
+            if k.eq_ignore_ascii_case("action") {
+                if v.eq_ignore_ascii_case("download") {
+                    saw_download = true;
+                } else {
+                    conflicting_action = true;
+                }
+            }
+        }
+        if !has_valid_path || !saw_download || conflicting_action {
+            return Err(MonarrError::Policy(
+                "BTN anti-scraping guard: refusing non-download BTN HTML URL".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Escape SQL `LIKE` special characters (`\`, `%`, `_`) before sending partial filters
@@ -882,54 +942,6 @@ impl BtnRpcCallError {
 }
 
 #[derive(Clone)]
-struct BtnHourlyBudget {
-    max_per_hour: u32,
-    interactive_reserve: u32,
-    timestamps: Arc<Mutex<VecDeque<Instant>>>,
-}
-
-impl BtnHourlyBudget {
-    fn new(max_per_hour: u32, interactive_reserve: u32) -> Self {
-        let cap = max_per_hour.max(1);
-        let reserve = interactive_reserve.min(cap.saturating_sub(1));
-        Self {
-            max_per_hour: cap,
-            interactive_reserve: reserve,
-            timestamps: Arc::new(Mutex::new(VecDeque::new())),
-        }
-    }
-
-    fn try_acquire(&self, intent: IndexerSearchIntent) -> std::result::Result<(), String> {
-        let now = Instant::now();
-        let window = Duration::from_secs(3600);
-        let mut guard = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
-        while let Some(&front) = guard.front() {
-            if now.duration_since(front) >= window {
-                guard.pop_front();
-            } else {
-                break;
-            }
-        }
-        let used = u32::try_from(guard.len()).unwrap_or(u32::MAX);
-        let remaining = self.max_per_hour.saturating_sub(used);
-        if remaining == 0 {
-            return Err(format!(
-                "BTN API hourly quota exhausted ({used}/{})",
-                self.max_per_hour
-            ));
-        }
-        if intent == IndexerSearchIntent::BacklogHunt && remaining <= self.interactive_reserve {
-            return Err(format!(
-                "BTN backlog_hunt yielded: remaining quota {remaining}/{} <= reserve {}",
-                self.max_per_hour, self.interactive_reserve
-            ));
-        }
-        guard.push_back(now);
-        Ok(())
-    }
-}
-
-#[derive(Clone)]
 pub struct BtnJsonRpcClient {
     indexer_id: String,
     indexer_name: String,
@@ -941,7 +953,7 @@ pub struct BtnJsonRpcClient {
     cache: Arc<RwLock<HashMap<String, (Instant, serde_json::Value)>>>,
     intel_cache: Arc<RwLock<Option<(Instant, BtnIntelSnapshot)>>>,
     intel_lock: Arc<tokio::sync::Mutex<()>>,
-    budget: BtnHourlyBudget,
+    budget: Arc<PersistentHourlyQuotaBudget>,
 }
 
 impl BtnJsonRpcClient {
@@ -951,17 +963,26 @@ impl BtnJsonRpcClient {
     }
 
     pub fn from_parts(cfg: &IndexerConfig, http: Client) -> Self {
+        let cap = cfg
+            .max_queries_per_hour
+            .unwrap_or(BTN_DEFAULT_HOURLY_CAP)
+            .min(BTN_DEFAULT_HOURLY_CAP);
+        let reserve = cfg.interactive_reserve.unwrap_or(BTN_DEFAULT_RESERVE);
+        let budget = Arc::new(PersistentHourlyQuotaBudget::in_memory("btn", cap, reserve));
+        Self::from_parts_with_budget(cfg, http, budget)
+    }
+
+    pub fn from_parts_with_budget(
+        cfg: &IndexerConfig,
+        http: Client,
+        budget: Arc<PersistentHourlyQuotaBudget>,
+    ) -> Self {
         let endpoint = if cfg.url.trim().is_empty() {
             BTN_DEFAULT_API_URL.to_string()
         } else {
             cfg.url.trim().to_string()
         };
         let api_key = cfg.api_key.clone().unwrap_or_else(|| SecretString::new(""));
-        let cap = cfg
-            .max_queries_per_hour
-            .unwrap_or(BTN_DEFAULT_HOURLY_CAP)
-            .min(BTN_DEFAULT_HOURLY_CAP);
-        let reserve = cfg.interactive_reserve.unwrap_or(BTN_DEFAULT_RESERVE);
         Self {
             indexer_id: cfg.id.clone(),
             indexer_name: cfg.name.clone(),
@@ -973,12 +994,16 @@ impl BtnJsonRpcClient {
             cache: Arc::new(RwLock::new(HashMap::new())),
             intel_cache: Arc::new(RwLock::new(None)),
             intel_lock: Arc::new(tokio::sync::Mutex::new(())),
-            budget: BtnHourlyBudget::new(cap, reserve),
+            budget,
         }
     }
 
     pub fn new_with_client(cfg: &IndexerConfig, http: Client) -> Result<Self> {
         Ok(Self::from_parts(cfg, http))
+    }
+
+    pub fn budget(&self) -> &Arc<PersistentHourlyQuotaBudget> {
+        &self.budget
     }
 
     pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
@@ -1017,7 +1042,7 @@ impl BtnJsonRpcClient {
             ))));
         }
 
-        self.budget.try_acquire(intent).map_err(|msg| {
+        self.budget.try_acquire(intent).await.map_err(|msg| {
             BtnRpcCallError::Other(MonarrError::Indexer {
                 indexer: self.indexer_id.clone(),
                 message: msg,
@@ -1063,12 +1088,15 @@ impl BtnJsonRpcClient {
             }));
         }
 
-        let body_bytes = resp.bytes().await.map_err(|e| {
-            BtnRpcCallError::Other(MonarrError::Indexer {
-                indexer: self.indexer_id.clone(),
-                message: format!("failed to read BTN JSON-RPC response: {e}"),
-            })
-        })?;
+        let body_bytes =
+            monarr_kernel::http::read_bounded_bytes(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| {
+                    BtnRpcCallError::Other(MonarrError::Indexer {
+                        indexer: self.indexer_id.clone(),
+                        message: format!("failed to read BTN JSON-RPC response: {e}"),
+                    })
+                })?;
 
         let rpc_resp: JsonRpc10RawResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
             BtnRpcCallError::Other(MonarrError::Indexer {
@@ -1721,6 +1749,27 @@ impl BtnJsonRpcClient {
             extra,
         }
     }
+
+    pub async fn search_with_intent(
+        &self,
+        query: &SearchQuery,
+        intent: IndexerSearchIntent,
+    ) -> Result<Vec<ReleaseCandidate>> {
+        let filter = Self::build_filter_from_query(query);
+        let limit = query.limit.unwrap_or(50).clamp(1, 250);
+        let resp = self.get_torrents(&filter, limit, 0, intent).await?;
+        let mut out: Vec<ReleaseCandidate> = resp
+            .torrents
+            .iter()
+            .map(|(k, t)| self.map_torrent_to_candidate(k, t))
+            .collect();
+        out.sort_by(|a, b| {
+            b.seeders
+                .cmp(&a.seeders)
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        Ok(out)
+    }
 }
 
 #[async_trait]
@@ -1738,22 +1787,8 @@ impl IndexerClient for BtnJsonRpcClient {
     }
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
-        let filter = Self::build_filter_from_query(query);
-        let limit = query.limit.unwrap_or(50).clamp(1, 250);
-        let resp = self
-            .get_torrents(&filter, limit, 0, IndexerSearchIntent::Interactive)
-            .await?;
-        let mut out: Vec<ReleaseCandidate> = resp
-            .torrents
-            .iter()
-            .map(|(k, t)| self.map_torrent_to_candidate(k, t))
-            .collect();
-        out.sort_by(|a, b| {
-            b.seeders
-                .cmp(&a.seeders)
-                .then_with(|| a.title.cmp(&b.title))
-        });
-        Ok(out)
+        self.search_with_intent(query, IndexerSearchIntent::Interactive)
+            .await
     }
 
     async fn test_connection(&self) -> Result<String> {
@@ -1791,10 +1826,26 @@ impl IndexerClient for BtnJsonRpcClient {
             .into_iter()
             .next()
             .ok_or_else(|| MonarrError::NotFound(format!("BTN torrent_id {tid} not found")))?;
+        assert_safe_btn_download_url(torrent.download_url.expose_secret())?;
         Ok(ResolvedDownloadSpec {
             url: torrent.download_url,
             headers: Vec::new(),
             no_proxy: true,
+        })
+    }
+}
+
+#[async_trait]
+impl BtnTorrentIdResolver for BtnJsonRpcClient {
+    async fn resolve_btn_torrent_id(&self, torrent_id: &str) -> Result<IrcResolvedDownloadSpec> {
+        let spec = self.resolve_torrent_download(torrent_id).await?;
+        assert_safe_btn_download_url(spec.url.expose_secret())?;
+        Ok(IrcResolvedDownloadSpec {
+            indexer_id: Some(self.indexer_id.clone()),
+            tracker_key: "btn".to_string(),
+            download_url: spec.url,
+            extra_headers: spec.headers,
+            no_proxy: spec.no_proxy,
         })
     }
 }
@@ -2430,16 +2481,18 @@ mod tests {
             ..test_cfg("http://127.0.0.1:9/".into())
         };
         let client = BtnJsonRpcClient::from_config(&cfg).unwrap();
-        assert_eq!(client.budget.max_per_hour, 150);
+        assert_eq!(client.budget.max_per_hour(), 150);
         for _ in 0..150 {
             assert!(client
                 .budget
                 .try_acquire(IndexerSearchIntent::Interactive)
+                .await
                 .is_ok());
         }
         assert!(client
             .budget
             .try_acquire(IndexerSearchIntent::Interactive)
+            .await
             .is_err());
     }
 
@@ -2537,14 +2590,132 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn btn_search_with_intent_forwards_intent_and_resolver_rejects_html_url() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let c = Arc::clone(&calls_c);
+                async move {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    let tid = body
+                        .pointer("/params/1/id")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1);
+                    let dl = if tid == 666 {
+                        "https://broadcasthe.net/torrents.php?id=666"
+                    } else {
+                        "https://broadcasthe.net/torrents.php?action=download&id=123"
+                    };
+                    Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": {
+                            "results": "1",
+                            "torrents": {
+                                "1": {
+                                    "TorrentID": tid,
+                                    "Series": "Severance",
+                                    "ReleaseName": "Severance.S02E01.1080p",
+                                    "DownloadURL": dl
+                                }
+                            }
+                        },
+                        "error": null
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let shared_budget = Arc::new(PersistentHourlyQuotaBudget::in_memory("btn", 3, 2));
+        let client = BtnJsonRpcClient::from_parts_with_budget(
+            &test_cfg(format!("http://{addr}/")),
+            build_no_proxy_http_client("test-btn").unwrap(),
+            Arc::clone(&shared_budget),
+        );
+
+        // BacklogHunt consumes 1/3 (remaining=2 <= reserve=2).
+        let first = client
+            .search_with_intent(
+                &SearchQuery {
+                    tvdb_id: Some(371980),
+                    ..Default::default()
+                },
+                IndexerSearchIntent::BacklogHunt,
+            )
+            .await;
+        assert!(first.is_ok());
+
+        // Second BacklogHunt yields because intent is forwarded (not hardcoded Interactive).
+        let second = client
+            .search_with_intent(
+                &SearchQuery {
+                    tvdb_id: Some(371981),
+                    ..Default::default()
+                },
+                IndexerSearchIntent::BacklogHunt,
+            )
+            .await;
+        assert!(second.is_err());
+
+        // BtnTorrentIdResolver resolves safe download URLs via RacerAnnounce (ignoring reserve).
+        let spec = client.resolve_btn_torrent_id("123").await.unwrap();
+        assert_eq!(
+            spec.download_url.expose_secret(),
+            "https://broadcasthe.net/torrents.php?action=download&id=123"
+        );
+        assert_eq!(shared_budget.remaining(), 1);
+
+        // Unsafe non-download BTN HTML URL is rejected by assert_safe_btn_download_url.
+        let html_err = client.resolve_btn_torrent_id("666").await.unwrap_err();
+        assert!(matches!(html_err, MonarrError::Policy(_)));
+    }
+
     #[test]
-    fn btn_hourly_budget_recovers_from_poisoned_mutex() {
-        let budget = BtnHourlyBudget::new(10, 2);
-        let ts = Arc::clone(&budget.timestamps);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = ts.lock().unwrap();
-            panic!("poison lock intentionally");
-        }));
-        assert!(budget.try_acquire(IndexerSearchIntent::Interactive).is_ok());
+    fn assert_safe_btn_download_url_blocks_html_pages_and_query_spoofing() {
+        for ok in [
+            "https://broadcasthe.net/torrents.php?action=download&id=12345",
+            "https://broadcasthe.net/torrents.php?id=12345&action=download&authkey=a&torrent_pass=b",
+            "https://www.broadcasthe.net/torrents.php?action=download&id=9",
+            "https://landof.tv/torrents.php?action=download&id=42",
+            "https://sub.landof.tv/torrents.php?action=download&id=42",
+        ] {
+            assert!(
+                assert_safe_btn_download_url(ok).is_ok(),
+                "expected valid BTN download URL to pass: {ok}"
+            );
+        }
+
+        for bad in [
+            "not-a-url",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://broadcasthe.net/",
+            "https://broadcasthe.net/series.php?id=1",
+            "https://broadcasthe.net/rules.php?p=clients",
+            "https://broadcasthe.net/kb.php?id=246",
+            "https://broadcasthe.net/user.php?id=1",
+            "https://broadcasthe.net/torrents.php?id=666",
+            "https://broadcasthe.net/torrents.php?x=action=download&id=666",
+            "https://broadcasthe.net/torrents.php?action=details&id=666",
+            "https://broadcasthe.net/torrents.php?action=download&action=details&id=666",
+            "https://broadcasthe.net/torrents.php/extra?action=download&id=666",
+            "https://broadcasthe.net./series.php?id=1",
+            "https://landof.tv/series.php?id=1",
+            "https://tracker.landof.tv/rules.php",
+        ] {
+            let err = assert_safe_btn_download_url(bad).unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy rejection for {bad}, got {err:?}"
+            );
+        }
     }
 }

@@ -21,15 +21,124 @@ use quick_xml::Reader as XmlReader;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use url::Url;
 use uuid::Uuid;
 
 pub const MAX_CARDIGANN_YAML_BYTES: usize = 256 * 1024;
 pub const MAX_CARDIGANN_YAML_DEPTH: usize = 16;
+pub const MAX_CARDIGANN_YAML_ANCHORS: usize = 32;
+pub const MAX_CARDIGANN_YAML_ALIASES: usize = 64;
+pub const MAX_CARDIGANN_REGEX_CACHE_ENTRIES: usize = 512;
+pub const MAX_CARDIGANN_REGEX_PATTERN_BYTES: usize = 4096;
+pub const MAX_CARDIGANN_REGEX_COMPILED_SIZE_BYTES: usize = 256 * 1024;
+pub const MAX_CARDIGANN_REGEX_BACKTRACK_LIMIT: usize = 10_000;
 const MAX_CARDIGANN_PAGES: usize = 3;
+
+static CARDIGANN_REGEX_BACKTRACK_EXCEEDED: AtomicU64 = AtomicU64::new(0);
+
+/// Return how many times a Cardigann `fancy_regex` filter aborted due to
+/// exceeding [`MAX_CARDIGANN_REGEX_BACKTRACK_LIMIT`].
+pub fn cardigann_regex_backtrack_exceeded_count() -> u64 {
+    CARDIGANN_REGEX_BACKTRACK_EXCEEDED.load(AtomicOrdering::Relaxed)
+}
+
+#[derive(Default)]
+struct BoundedCardigannRegexCache {
+    map: HashMap<String, Option<Arc<Regex>>>,
+    order: VecDeque<String>,
+}
+
+impl BoundedCardigannRegexCache {
+    fn get(&self, pat: &str) -> Option<&Option<Arc<Regex>>> {
+        self.map.get(pat)
+    }
+
+    fn insert(&mut self, pat: String, compiled: Option<Arc<Regex>>) {
+        if !self.map.contains_key(&pat) {
+            while self.map.len() >= MAX_CARDIGANN_REGEX_CACHE_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(pat.clone());
+        }
+        self.map.insert(pat, compiled);
+    }
+}
+
+static CARDIGANN_REGEX_CACHE: LazyLock<Mutex<BoundedCardigannRegexCache>> =
+    LazyLock::new(|| Mutex::new(BoundedCardigannRegexCache::default()));
+
+/// Return the current number of cached Cardigann filter regexes (bounded at 512).
+pub fn cardigann_regex_cache_len() -> usize {
+    CARDIGANN_REGEX_CACHE
+        .lock()
+        .map(|g| g.map.len())
+        .unwrap_or(0)
+}
+
+fn compile_bounded_cardigann_regex(pat: &str) -> Option<Arc<Regex>> {
+    if pat.is_empty() || pat.len() > MAX_CARDIGANN_REGEX_PATTERN_BYTES {
+        return None;
+    }
+    if let Ok(guard) = CARDIGANN_REGEX_CACHE.lock() {
+        if let Some(cached) = guard.get(pat) {
+            return cached.clone();
+        }
+    }
+    let compiled = fancy_regex::RegexBuilder::new(pat)
+        .backtrack_limit(MAX_CARDIGANN_REGEX_BACKTRACK_LIMIT)
+        .delegate_size_limit(MAX_CARDIGANN_REGEX_COMPILED_SIZE_BYTES)
+        .build()
+        .ok()
+        .map(Arc::new);
+    if let Ok(mut guard) = CARDIGANN_REGEX_CACHE.lock() {
+        guard.insert(pat.to_string(), compiled.clone());
+    }
+    compiled
+}
+
+fn bounded_regex_replace_all(re: &Regex, input: &str, replacement: &str) -> String {
+    // Drive captures manually so BacktrackLimitExceeded is detected, counted, and aborts cleanly.
+    let mut out = String::with_capacity(input.len());
+    let mut last_end = 0usize;
+    let mut matched_any = false;
+    for cap_res in re.captures_iter(input) {
+        let caps = match cap_res {
+            Ok(c) => c,
+            Err(fancy_regex::Error::RuntimeError(
+                fancy_regex::RuntimeError::BacktrackLimitExceeded,
+            )) => {
+                CARDIGANN_REGEX_BACKTRACK_EXCEEDED.fetch_add(1, AtomicOrdering::Relaxed);
+                tracing::warn!(
+                    backtrack_limit = MAX_CARDIGANN_REGEX_BACKTRACK_LIMIT,
+                    pattern = re.as_str(),
+                    "monarr-indexers/cardigann: fancy_regex re_replace exceeded backtrack_limit"
+                );
+                return input.to_string();
+            }
+            Err(_) => return input.to_string(),
+        };
+        let Some(m) = caps.get(0) else {
+            break;
+        };
+        matched_any = true;
+        out.push_str(&input[last_end..m.start()]);
+        caps.expand(replacement, &mut out);
+        last_end = m.end();
+    }
+    if !matched_any {
+        return input.to_string();
+    }
+    out.push_str(&input[last_end..]);
+    out
+}
 
 // ---- YAML Schema Models ----
 
@@ -292,8 +401,10 @@ fn yaml_depth(val: &serde_yaml_ng::Value, current: usize) -> usize {
     }
 }
 
-/// Parse a Cardigann YAML definition enforcing 256 KiB size, depth-16, and BTN prohibition.
-pub fn parse_cardigann_yaml(yaml_str: &str) -> Result<CardigannDefinition> {
+/// Pre-parse guard executed strictly BEFORE `serde_yaml_ng::from_str` so YAML alias bombs
+/// ("billion laughs") and deeply nested flow/block trees cannot expand memory or stack inside
+/// the YAML parser.
+fn validate_cardigann_yaml_preparse(yaml_str: &str) -> Result<()> {
     if yaml_str.len() > MAX_CARDIGANN_YAML_BYTES {
         return Err(MonarrError::Policy(format!(
             "Cardigann YAML size ({} bytes) exceeds {} byte limit",
@@ -301,6 +412,151 @@ pub fn parse_cardigann_yaml(yaml_str: &str) -> Result<CardigannDefinition> {
             MAX_CARDIGANN_YAML_BYTES
         )));
     }
+    let mut anchors: usize = 0;
+    let mut aliases: usize = 0;
+    let mut flow_depth: usize = 0;
+    let mut indent_stack: Vec<usize> = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut block_scalar_indent: Option<usize> = None;
+
+    for raw_line in yaml_str.lines() {
+        let trimmed_end = raw_line.trim_end();
+        let leading_spaces = raw_line.bytes().take_while(|&b| b == b' ').count();
+        let rest = &trimmed_end[leading_spaces.min(trimmed_end.len())..];
+
+        if let Some(bs_indent) = block_scalar_indent {
+            if rest.is_empty() || leading_spaces > bs_indent {
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+
+        if rest.is_empty() || rest.starts_with('#') || rest == "---" || rest == "..." {
+            continue;
+        }
+
+        if flow_depth == 0 && !in_single && !in_double {
+            while indent_stack.last().is_some_and(|&top| leading_spaces < top) {
+                indent_stack.pop();
+            }
+            if indent_stack.last().copied() != Some(leading_spaces) {
+                indent_stack.push(leading_spaces);
+                if indent_stack.len() > MAX_CARDIGANN_YAML_DEPTH {
+                    return Err(MonarrError::Policy(format!(
+                        "Cardigann YAML block nesting exceeds depth {MAX_CARDIGANN_YAML_DEPTH}"
+                    )));
+                }
+            }
+        }
+
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        let mut escaped = false;
+        let mut prev_delim = true;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_single {
+                if b == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'#' if prev_delim => break,
+                b'"' => {
+                    in_double = true;
+                    prev_delim = false;
+                }
+                b'\'' => {
+                    in_single = true;
+                    prev_delim = false;
+                }
+                b'[' | b'{' => {
+                    flow_depth += 1;
+                    if flow_depth + indent_stack.len().saturating_sub(1) > MAX_CARDIGANN_YAML_DEPTH
+                    {
+                        return Err(MonarrError::Policy(format!(
+                            "Cardigann YAML flow nesting exceeds depth {MAX_CARDIGANN_YAML_DEPTH}"
+                        )));
+                    }
+                    prev_delim = true;
+                }
+                b']' | b'}' => {
+                    flow_depth = flow_depth.saturating_sub(1);
+                    prev_delim = false;
+                }
+                b'&' if prev_delim
+                    && bytes.get(i + 1).is_some_and(|c| {
+                        !c.is_ascii_whitespace() && !matches!(c, b',' | b']' | b'}')
+                    }) =>
+                {
+                    anchors += 1;
+                    if anchors > MAX_CARDIGANN_YAML_ANCHORS {
+                        return Err(MonarrError::Policy(format!(
+                            "Cardigann YAML anchor count exceeds limit of {MAX_CARDIGANN_YAML_ANCHORS}"
+                        )));
+                    }
+                    prev_delim = false;
+                }
+                b'*' if prev_delim
+                    && bytes.get(i + 1).is_some_and(|c| {
+                        !c.is_ascii_whitespace() && !matches!(c, b',' | b']' | b'}')
+                    }) =>
+                {
+                    aliases += 1;
+                    if aliases > MAX_CARDIGANN_YAML_ALIASES {
+                        return Err(MonarrError::Policy(format!(
+                            "Cardigann YAML alias count exceeds limit of {MAX_CARDIGANN_YAML_ALIASES}"
+                        )));
+                    }
+                    prev_delim = false;
+                }
+                b'|' | b'>' if flow_depth == 0 && prev_delim => {
+                    // Enter YAML block scalar (`|`, `|-`, `|+`, `>`, `>-`, `>+`).
+                    let tail = rest[i + 1..].trim();
+                    let is_header = tail.is_empty()
+                        || tail.starts_with('#')
+                        || matches!(tail.as_bytes().first(), Some(b'-' | b'+' | b'1'..=b'9'));
+                    if is_header {
+                        block_scalar_indent = Some(leading_spaces);
+                        break;
+                    }
+                    prev_delim = false;
+                }
+                b' ' | b'\t' | b':' | b',' | b'-' => {
+                    prev_delim = true;
+                }
+                _ => {
+                    prev_delim = false;
+                }
+            }
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Parse a Cardigann YAML definition enforcing 256 KiB size, pre-parse anchor/alias/nesting
+/// guards, post-parse depth-16 check, and BTN prohibition.
+pub fn parse_cardigann_yaml(yaml_str: &str) -> Result<CardigannDefinition> {
+    validate_cardigann_yaml_preparse(yaml_str)?;
     let raw_val: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml_str)
         .map_err(|e| MonarrError::Config(format!("invalid Cardigann YAML: {e}")))?;
     if yaml_depth(&raw_val, 0) > MAX_CARDIGANN_YAML_DEPTH {
@@ -777,8 +1033,8 @@ pub fn apply_filters(input: &str, filters: &[CardigannFilter], ctx: &TemplateCon
         match f.name.to_ascii_lowercase().as_str() {
             "re_replace" => {
                 if args.len() >= 2 {
-                    if let Ok(re) = Regex::new(&args[0]) {
-                        val = re.replace_all(&val, args[1].as_str()).into_owned();
+                    if let Some(re) = compile_bounded_cardigann_regex(&args[0]) {
+                        val = bounded_regex_replace_all(&re, &val, args[1].as_str());
                     }
                 }
             }
@@ -859,15 +1115,33 @@ pub fn apply_filters(input: &str, filters: &[CardigannFilter], ctx: &TemplateCon
             }
             "regexp" => {
                 if let Some(pat) = args.first() {
-                    if let Ok(re) = Regex::new(pat) {
-                        if let Ok(Some(caps)) = re.captures(&val) {
-                            val = caps
-                                .get(1)
-                                .or_else(|| caps.get(0))
-                                .map(|m| m.as_str().to_string())
-                                .unwrap_or_default();
-                        } else {
-                            val.clear();
+                    if let Some(re) = compile_bounded_cardigann_regex(pat) {
+                        match re.captures(&val) {
+                            Ok(Some(caps)) => {
+                                val = caps
+                                    .get(1)
+                                    .or_else(|| caps.get(0))
+                                    .map(|m| m.as_str().to_string())
+                                    .unwrap_or_default();
+                            }
+                            Ok(None) => {
+                                val.clear();
+                            }
+                            Err(fancy_regex::Error::RuntimeError(
+                                fancy_regex::RuntimeError::BacktrackLimitExceeded,
+                            )) => {
+                                CARDIGANN_REGEX_BACKTRACK_EXCEEDED
+                                    .fetch_add(1, AtomicOrdering::Relaxed);
+                                tracing::warn!(
+                                    backtrack_limit = MAX_CARDIGANN_REGEX_BACKTRACK_LIMIT,
+                                    pattern = pat.as_str(),
+                                    "monarr-indexers/cardigann: fancy_regex regexp exceeded backtrack_limit"
+                                );
+                                val.clear();
+                            }
+                            Err(_) => {
+                                val.clear();
+                            }
                         }
                     }
                 }
@@ -1168,7 +1442,9 @@ fn parse_html_tree(html: &str) -> HtmlNode {
             if let Some(pos) = stack.iter().rposition(|n| n.tag == tag) {
                 if pos > 0 {
                     while stack.len() > pos {
-                        let finished = stack.pop().expect("stack non-empty");
+                        let Some(finished) = stack.pop() else {
+                            break;
+                        };
                         if let Some(parent) = stack.last_mut() {
                             parent.children.push(finished);
                         }
@@ -1212,12 +1488,19 @@ fn parse_html_tree(html: &str) -> HtmlNode {
         }
     }
     while stack.len() > 1 {
-        let finished = stack.pop().expect("stack > 1");
+        let Some(finished) = stack.pop() else {
+            break;
+        };
         if let Some(parent) = stack.last_mut() {
             parent.children.push(finished);
         }
     }
-    stack.pop().unwrap()
+    stack.pop().unwrap_or_else(|| HtmlNode {
+        tag: "root".to_string(),
+        attrs: BTreeMap::new(),
+        text: String::new(),
+        children: Vec::new(),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1685,9 +1968,10 @@ fn parse_xml_nodes(xml: &str) -> Vec<HtmlNode> {
             }
             Ok(XmlEvent::End(_)) => {
                 if stack.len() > 1 {
-                    let node = stack.pop().expect("stack > 1");
-                    if let Some(parent) = stack.last_mut() {
-                        parent.children.push(node);
+                    if let Some(node) = stack.pop() {
+                        if let Some(parent) = stack.last_mut() {
+                            parent.children.push(node);
+                        }
                     }
                 }
             }
@@ -2174,10 +2458,12 @@ impl IndexerClient for CardigannAdapter {
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .map(ToString::to_string);
-            let body = resp.text().await.map_err(|e| MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: e.to_string(),
-            })?;
+            let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: e.to_string(),
+                })?;
 
             let fmt = Self::detect_response_format(path_spec, ct.as_deref(), &body);
             let out = execute_cardigann_response(
@@ -2501,5 +2787,86 @@ search:
         assert_eq!(rep.loaded_count, 1);
         assert_eq!(rep.skipped_count, 0);
         assert!(reg.get("custom-test").is_some());
+    }
+
+    #[test]
+    fn cardigann_yaml_preparse_rejects_alias_bombs_and_deep_nesting() {
+        // Alias bomb exceeding MAX_CARDIGANN_YAML_ALIASES rejected BEFORE serde_yaml_ng::from_str.
+        let mut bomb = String::from("id: bomb\nname: Bomb\na: &a [x, x]\nb:\n");
+        for i in 0..=MAX_CARDIGANN_YAML_ALIASES {
+            bomb.push_str(&format!("  - *a # {i}\n"));
+        }
+        let err = parse_cardigann_yaml(&bomb).unwrap_err();
+        assert!(
+            matches!(err, MonarrError::Policy(_)) && err.to_string().contains("alias"),
+            "expected alias cap error, got {err}"
+        );
+
+        // Anchor flood exceeding MAX_CARDIGANN_YAML_ANCHORS rejected before from_str.
+        let mut anchors = String::from("id: anc\nname: Anc\nitems:\n");
+        for i in 0..=MAX_CARDIGANN_YAML_ANCHORS {
+            anchors.push_str(&format!("  k{i}: &a{i} val\n"));
+        }
+        let err_a = parse_cardigann_yaml(&anchors).unwrap_err();
+        assert!(
+            matches!(err_a, MonarrError::Policy(_)) && err_a.to_string().contains("anchor"),
+            "expected anchor cap error, got {err_a}"
+        );
+
+        // Deep flow nesting rejected before from_str.
+        let deep_flow = format!(
+            "id: deep\nname: Deep\nx: {}{}",
+            "[".repeat(MAX_CARDIGANN_YAML_DEPTH + 2),
+            "]".repeat(MAX_CARDIGANN_YAML_DEPTH + 2)
+        );
+        assert!(matches!(
+            parse_cardigann_yaml(&deep_flow).unwrap_err(),
+            MonarrError::Policy(_)
+        ));
+    }
+
+    #[test]
+    fn cardigann_fancy_regex_evil_backtracking_is_bounded_and_cached() {
+        let before = cardigann_regex_backtrack_exceeded_count();
+        // Lookahead forces fancy_regex VM while nested quantifiers trigger catastrophic
+        // backtracking on an unmatched string.
+        let evil_input = "a".repeat(48);
+        let evil_pat = r"^(a+)+(?=[!])";
+        let filters = vec![CardigannFilter {
+            name: "regexp".into(),
+            args: Some(CardigannFilterArgs::Single(Value::String(evil_pat.into()))),
+        }];
+        let ctx = TemplateContext::default();
+        let started = std::time::Instant::now();
+        let out = apply_filters(&evil_input, &filters, &ctx);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "regexp filter must abort quickly on backtracking bomb"
+        );
+        assert!(out.is_empty());
+        assert!(
+            cardigann_regex_backtrack_exceeded_count() > before,
+            "expected backtrack exceeded counter to increment"
+        );
+
+        // re_replace also aborts cleanly and preserves original input.
+        let before_rep = cardigann_regex_backtrack_exceeded_count();
+        let rep_filters = vec![CardigannFilter {
+            name: "re_replace".into(),
+            args: Some(CardigannFilterArgs::Many(vec![
+                Value::String(evil_pat.into()),
+                Value::String("X".into()),
+            ])),
+        }];
+        let started_rep = std::time::Instant::now();
+        let out_rep = apply_filters(&evil_input, &rep_filters, &ctx);
+        assert!(started_rep.elapsed() < std::time::Duration::from_millis(250));
+        assert_eq!(out_rep, evil_input);
+        assert!(cardigann_regex_backtrack_exceeded_count() > before_rep);
+
+        // Oversized pattern (> 4 KiB) rejected without compilation.
+        let huge_pat = "a".repeat(MAX_CARDIGANN_REGEX_PATTERN_BYTES + 1);
+        assert!(compile_bounded_cardigann_regex(&huge_pat).is_none());
+        assert!(cardigann_regex_cache_len() <= MAX_CARDIGANN_REGEX_CACHE_ENTRIES);
     }
 }

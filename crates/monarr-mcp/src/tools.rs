@@ -2,6 +2,7 @@ use serde_json::{json, Value};
 
 pub fn toolset_for_tool(name: &str) -> &'static str {
     if name.starts_with("monarr_bt_")
+        || name.starts_with("monarr_qbit_")
         || matches!(
             name,
             "monarr_transfer_inspect"
@@ -15,11 +16,12 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
                 | "monarr_transfer_queue_priority"
         )
     {
-        return "bt";
+        return "qbit";
     }
     if matches!(
         name,
         "monarr_transfers_list"
+            | "monarr_transfers_batch"
             | "monarr_transfer_add"
             | "monarr_transfer_control"
             | "monarr_transfer_blocklist"
@@ -134,19 +136,20 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_transition_status"
             | "monarr_transition_discover"
             | "monarr_transition_parity"
-            | "monarr_indexers_sync"
-            | "monarr_library_discover"
             | "monarr_metadata_status"
             | "monarr_metadata_lookup"
             | "monarr_artwork_candidates"
             | "monarr_transfer_inspect"
             | "monarr_transfer_pieces"
-            | "monarr_bt_telemetry"
-            | "monarr_bt_telemetry_windows"
-            | "monarr_bt_diagnose"
-            | "monarr_bt_dials_get"
-            | "monarr_bt_banned_ips"
             | "monarr_bt_categories_tags"
+            | "monarr_qbit_instances"
+            | "monarr_qbit_fleet_ip_audit"
+            | "monarr_qbit_preferences_get"
+            | "monarr_qbit_logs"
+            | "monarr_qbit_verify_paths"
+            | "monarr_qbit_diagnose"
+            | "monarr_qbit_db_health"
+            | "monarr_qbit_managed_status"
             | "monarr_ecosystem_overview"
             | "monarr_item_provenance"
             | "monarr_integrity_scan"
@@ -191,10 +194,15 @@ fn annotations_for_tool(name: &str) -> Value {
         name,
         "monarr_config_patch"
             | "monarr_transfer_control"
+            | "monarr_transfers_batch"
             | "monarr_guardian_prune"
             | "monarr_retention_evaluate"
             | "monarr_transfer_blocklist"
             | "monarr_bt_peers_ban"
+            | "monarr_qbit_preferences_patch"
+            | "monarr_qbit_db_compact"
+            | "monarr_qbit_managed_action"
+            | "monarr_qbit_tuner"
             | "monarr_delete_catalog_item"
             | "monarr_cleanuperr_execute"
             | "monarr_collections_overlay_reset"
@@ -209,10 +217,12 @@ fn annotations_for_tool(name: &str) -> Value {
                 | "monarr_transfer_route"
                 | "monarr_transfer_bind"
                 | "monarr_node_priority"
-                | "monarr_bt_dials_tune"
-                | "monarr_bt_rl_control"
-                | "monarr_bt_strict_mode"
                 | "monarr_bt_peers_ban"
+                | "monarr_qbit_preferences_patch"
+                | "monarr_qbit_session_control"
+                | "monarr_qbit_categories"
+                | "monarr_qbit_tags"
+                | "monarr_qbit_rename"
                 | "monarr_transfer_reannounce"
                 | "monarr_artwork_pin"
                 | "monarr_tv_monitor"
@@ -278,10 +288,21 @@ fn attach_tool_annotations(tools: &mut [Value]) {
     }
 }
 
+/// Canonicalize a `[mcp].toolsets` entry, preserving `"bt"` as a deprecated
+/// additive alias for `"qbit"`.
+pub fn normalize_toolset_name(raw: &str) -> String {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm == "bt" {
+        "qbit".to_string()
+    } else {
+        norm
+    }
+}
+
 pub fn is_tool_allowed_for_sets(name: &str, toolsets: &[String]) -> bool {
     let wanted: Vec<String> = toolsets
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| normalize_toolset_name(s))
         .filter(|s| !s.is_empty())
         .collect();
     if wanted.is_empty() {
@@ -300,9 +321,8 @@ pub fn is_unconditionally_destructive_tool(name: &str) -> bool {
             | "monarr_module_toggle"
             | "monarr_transfer_blocklist"
             | "monarr_bt_peers_ban"
-            | "monarr_bt_strict_mode"
-            | "monarr_bt_dials_tune"
-            | "monarr_bt_dials_canary"
+            | "monarr_qbit_preferences_patch"
+            | "monarr_qbit_rename"
             | "monarr_delete_catalog_item"
             | "monarr_transfer_tune"
             | "monarr_transfer_queue_priority"
@@ -326,8 +346,8 @@ pub fn is_unconditionally_destructive_tool(name: &str) -> bool {
 /// configuration-mutating, or high-impact control-plane state change.
 pub fn is_destructive_tool(name: &str, args: &Value) -> bool {
     match name {
-        "monarr_delete_catalog_item" => {
-            // Live deletion unless explicitly called with dry_run=true.
+        "monarr_delete_catalog_item" | "monarr_qbit_preferences_patch" => {
+            // Live mutation unless explicitly called with dry_run=true.
             args.get("dry_run").and_then(Value::as_bool) != Some(true)
         }
         _ if is_unconditionally_destructive_tool(name) => true,
@@ -336,11 +356,49 @@ pub fn is_destructive_tool(name: &str, args: &Value) -> bool {
             .and_then(Value::as_str)
             .map(str::trim)
             .is_some_and(|a| a.eq_ignore_ascii_case("remove") || a.eq_ignore_ascii_case("delete")),
-        "monarr_bt_rl_control" => args
+        "monarr_transfers_batch" => {
+            if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                return false;
+            }
+            let act_name = args
+                .get("action")
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("action").and_then(Value::as_str))
+                })
+                .map(str::trim);
+            act_name.is_some_and(|a| {
+                a.eq_ignore_ascii_case("remove") || a.eq_ignore_ascii_case("delete")
+            })
+        }
+        "monarr_qbit_categories" => args
             .get("action")
             .and_then(Value::as_str)
             .map(str::trim)
-            .is_some_and(|a| a != "status"),
+            .is_some_and(|a| a.eq_ignore_ascii_case("remove") || a.eq_ignore_ascii_case("delete")),
+        "monarr_qbit_tags" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|a| a.eq_ignore_ascii_case("delete") || a.eq_ignore_ascii_case("remove")),
+        "monarr_qbit_db_compact" => args.get("dry_run").and_then(Value::as_bool) == Some(false),
+        "monarr_qbit_managed_action" => {
+            if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                return false;
+            }
+            args.get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|a| !a.eq_ignore_ascii_case("check_upgrade"))
+        }
+        "monarr_qbit_tuner" => {
+            args.get("dry_run").and_then(Value::as_bool) != Some(true)
+                && args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|a| a.eq_ignore_ascii_case("apply"))
+        }
         "monarr_transfer_limits" => {
             args.get("download_limit_bps").is_some()
                 || args.get("upload_limit_bps").is_some()
@@ -404,7 +462,7 @@ pub fn all_tool_definitions() -> Value {
                 "type": "object",
                 "required": ["module", "enabled"],
                 "properties": {
-                    "module": { "type": "string", "description": "Module slug (e.g. indexers, bt-native, media-tv, crossseed, guardian, mediaserver)" },
+                    "module": { "type": "string", "description": "Module slug (e.g. indexers, bt-external, media-tv, crossseed, guardian, mediaserver)" },
                     "enabled": { "type": "boolean" }
                 }
             }
@@ -455,7 +513,7 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_transfers_list",
-            "description": "List active transfers unified across native BitTorrent, qBittorrent, Transmission, and Usenet with pagination, filtering, and compact projection.",
+            "description": "List active transfers unified across qBittorrent instances, Transmission, and Usenet with pagination, filtering, and compact projection.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -463,7 +521,8 @@ pub fn all_tool_definitions() -> Value {
                     "state": { "type": "string", "description": "Filter by transfer state (e.g. downloading, seeding, paused, queued, checking, fetching_metadata, error) or client_state" },
                     "category": { "type": "string", "description": "Case-insensitive exact category filter" },
                     "tag": { "type": "string", "description": "Case-insensitive tag membership filter" },
-                    "backend": { "type": "string", "enum": ["native_bt", "qbittorrent", "transmission", "usenet"] },
+                    "instance_id": { "type": "string", "description": "Case-insensitive qBittorrent instance_id filter" },
+                    "backend": { "type": "string", "enum": ["qbittorrent", "transmission", "usenet"] },
                     "limit": { "type": "integer", "minimum": 0, "maximum": 250, "default": 50 },
                     "offset": { "type": "integer", "minimum": 0, "default": 0 },
                     "include_files": { "type": "boolean", "default": false, "description": "Include per-transfer files[] array (default false for compact responses)" }
@@ -472,14 +531,19 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_transfer_add",
-            "description": "Add a magnet link or base64-encoded .torrent to the TransferRouter (routed per tracker policy).",
+            "description": "Add a magnet link or base64-encoded .torrent to qBittorrent / TransferRouter (routed per tracker policy or explicit instance_id).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "magnet": { "type": "string" },
                     "torrent_base64": { "type": "string" },
+                    "instance_id": { "type": "string" },
+                    "save_path": { "type": "string" },
                     "category": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
                     "paused": { "type": "boolean" },
+                    "auto_tmm": { "type": "boolean" },
+                    "content_layout": { "type": "string", "enum": ["Original", "Subfolder", "NoSubfolder"] },
                     "tracker_hint": { "type": "string" }
                 }
             }
@@ -563,7 +627,7 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_diagnose_transfer",
-            "description": "Composite read-only diagnostic correlating live transfer state, native_bt per-torrent stall attribution, Guardian HnR/hardlink classification, missing files, and actionable findings.",
+            "description": "Composite read-only diagnostic correlating live qBittorrent/external transfer state, stall attribution, Guardian HnR/hardlink classification, missing files, and actionable findings.",
             "inputSchema": {
                 "type": "object",
                 "required": ["query"],
@@ -848,26 +912,26 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_transfer_route",
-            "description": "View or update per-tracker BitTorrent backend routing (e.g. switch passthepopcorn.me or broadcasthe.net between qbittorrent and native_bt).",
+            "description": "View or update per-tracker BitTorrent backend routing (e.g. route trackers between qBittorrent instances, Transmission, or Usenet).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tracker": { "type": "string" },
-                    "backend": { "type": "string", "enum": ["qbittorrent", "native_bt", "transmission", "usenet"] },
+                    "backend": { "type": "string", "enum": ["qbittorrent", "transmission", "usenet"] },
                     "remove_tracker": { "type": "string" },
-                    "default_backend": { "type": "string", "enum": ["qbittorrent", "native_bt", "transmission", "usenet"] }
+                    "default_backend": { "type": "string", "enum": ["qbittorrent", "transmission", "usenet"] }
                 }
             }
         },
         {
             "name": "monarr_transfer_migrate",
-            "description": "Losslessly migrate transfers between qbittorrent and native_bt (dry-run by default; set dry_run=false to execute).",
+            "description": "Losslessly migrate transfers between download backends (dry-run by default; set dry_run=false to execute).",
             "inputSchema": {
                 "type": "object",
                 "required": ["source_backend", "target_backend"],
                 "properties": {
-                    "source_backend": { "type": "string", "enum": ["qbittorrent", "native_bt", "transmission"] },
-                    "target_backend": { "type": "string", "enum": ["qbittorrent", "native_bt", "transmission"] },
+                    "source_backend": { "type": "string", "enum": ["qbittorrent", "transmission"] },
+                    "target_backend": { "type": "string", "enum": ["qbittorrent", "transmission"] },
                     "tracker_filter": { "type": "string" },
                     "info_hashes": { "type": "array", "items": { "type": "string" } },
                     "dry_run": { "type": "boolean" },
@@ -880,90 +944,265 @@ pub fn all_tool_definitions() -> Value {
             }
         },
         {
-            "name": "monarr_bt_telemetry",
-            "description": "Inspect live telemetry, piece/tracker/wire counters, RSS/disk cache metrics, and runtime BTN/BEP-27 compliance audit for native_bt (paginated/compact by default).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "include_torrents": { "type": "boolean", "default": false, "description": "Include per-torrent telemetry entries (default false to keep responses compact)" },
-                    "hash": { "type": "string", "description": "Filter per-torrent telemetry by info_hash substring (auto-enables include_torrents when set)" },
-                    "state": { "type": "string", "description": "Filter per-torrent telemetry by state" },
-                    "limit": { "type": "integer", "minimum": 0, "maximum": 250, "default": 50 },
-                    "offset": { "type": "integer", "minimum": 0, "default": 0 },
-                    "include_security_events": { "type": "boolean", "default": false, "description": "Include recent_security_events ring buffer (default false)" }
-                }
-            }
-        },
-        {
-            "name": "monarr_bt_telemetry_windows",
-            "description": "Inspect the 60-window causal delta telemetry ring buffer, regime classifications, bottleneck hints, active canary state, and recent dial controller decisions.",
+            "name": "monarr_qbit_instances",
+            "description": "List all configured qBittorrent fleet instances with sync freshness, 4.x/5.x capabilities, server state (free_space_on_disk, speed, cache/IO), VPN kill-switch status, and BTN whitelist verification.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
-            "name": "monarr_bt_diagnose",
-            "description": "Analyze native_bt telemetry, causal windows, dials, and RL state into actionable bottleneck findings (half-open dialing, disk write stalls, in-flight RAM pressure, picker scan cost, duplicate waste, and corrupt/protocol errors).",
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "monarr_bt_dials_get",
-            "description": "Inspect all 54 live atomic native_bt tuning dials (48 RL-tunable + 6 config-leashed operational caps), active LeashEnvelope, Discounted UCB1 contextual bandit RL Q-tables across 4 contexts (large_fast, small_swarm, slow_rare, seeding), reward EMA, and recent decisions. Pass include_specs=true for all 54 DialSpec metadata entries.",
+            "name": "monarr_transfers_batch",
+            "description": "Execute a batched qBittorrent transfer operation across multiple info_hashes in one RPC (pause, resume, recheck, reannounce, remove, set_category, add_tags, remove_tags, set_tags, set_force_start, set_auto_tmm, set_share_limits, set_speed_limits, set_location, queue_priority). Remove requires two-phase confirm_token and previews hardlink-safe cleanup counts.",
             "inputSchema": {
                 "type": "object",
+                "required": ["hashes", "action"],
                 "properties": {
-                    "include_specs": { "type": "boolean", "default": false, "description": "Include all 54 verbose DialSpec metadata descriptors (default false for compact responses)" }
-                }
-            }
-        },
-        {
-            "name": "monarr_bt_dials_tune",
-            "description": "Apply a bounded dial patch under a time-bounded canary lease across the 54 native_bt dials (including seeding upload dials and EFT parameters, while strictly respecting the 6 config-leashed caps) or toggle deterministic + RL bandit auto-tuning.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "patch": {
-                        "type": "object",
-                        "additionalProperties": { "type": "integer", "minimum": 0 },
-                        "description": "Map of dial key -> new integer value within DialSpec bounds and LeashEnvelope."
-                    },
-                    "canary_ttl_secs": { "type": "integer", "minimum": 15, "maximum": 900, "default": 120 },
-                    "reason": { "type": "string" },
-                    "auto_tune_enabled": { "type": "boolean" }
-                }
-            }
-        },
-        {
-            "name": "monarr_bt_dials_canary",
-            "description": "Commit or manually roll back the active native_bt dial canary experiment.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": { "type": "string", "enum": ["commit", "rollback"] }
-                }
-            }
-        },
-        {
-            "name": "monarr_bt_rl_control",
-            "description": "Inspect, toggle, or reset the native_bt 48-dial Discounted UCB1 contextual bandit RL controller (status, set_enabled, reset_context, reset_all) with 0600 persistence.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": { "type": "string", "enum": ["status", "set_enabled", "reset_context", "reset_all"] },
-                    "context": { "type": "string", "enum": ["large_fast", "small_swarm", "slow_rare", "seeding"], "description": "Required when action='reset_context'" },
-                    "enabled": { "type": "boolean", "description": "Required when action='set_enabled'" }
-                }
-            }
-        },
-        {
-            "name": "monarr_bt_strict_mode",
-            "description": "Toggle native_bt strict private-tracker kill-switch (immediately closes DHT UDP socket and drops BEP-10/PEX when enabled).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["enabled"],
-                "properties": {
+                    "hashes": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "instance_id": { "type": "string" },
+                    "action": { "description": "Either a QbitBatchTransferAction tagged object (e.g. {\"action\":\"set_category\",\"category\":\"tv\"}) or action name string when action fields are top-level" },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "delete_policy": { "type": "string", "enum": ["safe_hardlink", "torrent_only", "force_delete"] },
+                    "category": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
                     "enabled": { "type": "boolean" },
-                    "confirm_token": { "type": "string", "description": "Confirmation token returned by the preview call to authorize this action." }
+                    "location": { "type": "string" },
+                    "op": { "type": "string", "enum": ["top", "bottom", "increase", "decrease"] },
+                    "share_limits_mode": { "type": "string", "enum": ["Default", "MatchAny", "MatchAll"] },
+                    "share_limit_action": { "type": "string", "enum": ["Default", "Stop", "Remove", "RemoveWithContent", "EnableSuperSeeding"] },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for destructive batch remove operations" }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_preferences_get",
+            "description": "Read the curated safe-allowlist qBittorrent preferences for an instance (excludes auth/web_ui/autorun keys).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["instance_id"],
+                "properties": {
+                    "instance_id": { "type": "string", "description": "Configured qBittorrent instance_id" }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_preferences_patch",
+            "description": "Patch safe-allowlisted qBittorrent preferences on an instance (strictly blocks web_ui_*, autorun_*, bypass_*, ssl_*, and path traversal). Supports dry_run=true preview and requires two-phase confirm_token for live writes.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["instance_id", "patch"],
+                "properties": {
+                    "instance_id": { "type": "string", "description": "Configured qBittorrent instance_id" },
+                    "patch": { "type": "object", "description": "Allowlisted qBittorrent preference key/value patch" },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for live preferences patch" }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_categories",
+            "description": "List, upsert, or remove qBittorrent categories (with save_path and optional download_path) on an instance. Remove requires two-phase confirm_token.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "upsert", "remove"] },
+                    "instance_id": { "type": "string" },
+                    "name": { "type": "string", "description": "Category name (for upsert or single remove)" },
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "Category names to remove" },
+                    "save_path": { "type": "string" },
+                    "download_path": { "type": "string" },
+                    "download_path_enabled": { "type": "boolean" },
+                    "ratio_limit": { "type": "number", "description": "Optional per-category share ratio limit (WebAPI >= 2.16.2)" },
+                    "seeding_time_limit": { "type": "integer", "description": "Optional per-category seeding time limit in minutes (WebAPI >= 2.16.2)" },
+                    "inactive_seeding_time_limit": { "type": "integer", "description": "Optional per-category inactive seeding time limit in minutes (WebAPI >= 2.16.2)" },
+                    "share_limits_mode": { "type": "string", "enum": ["Default", "MatchAny", "MatchAll"] },
+                    "share_limit_action": { "type": "string", "enum": ["Default", "Stop", "Remove", "RemoveWithContent", "EnableSuperSeeding"] },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for remove" }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_tags",
+            "description": "List, create, or delete qBittorrent tags on an instance. Delete requires two-phase confirm_token.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "create", "delete"] },
+                    "instance_id": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for delete" }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_rename",
+            "description": "Rename a qBittorrent torrent display name, individual file path, or folder path (rejects path traversal).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["info_hash", "kind"],
+                "properties": {
+                    "info_hash": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["torrent", "file", "folder"] },
+                    "new_name": { "type": "string", "description": "New torrent name (when kind='torrent')" },
+                    "old_path": { "type": "string", "description": "Existing relative file/folder path (when kind='file' or 'folder')" },
+                    "new_path": { "type": "string", "description": "Target relative file/folder path (when kind='file' or 'folder')" }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_logs",
+            "description": "Fetch secret-redacted qBittorrent main or peer logs for an instance (fenced as untrusted external data).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["instance_id"],
+                "properties": {
+                    "instance_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["main", "peers"], "default": "main" },
+                    "last_known_id": { "type": "integer", "default": -1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 250, "default": 100 }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_verify_paths",
+            "description": "Verify remote-to-local path mappings, readability/writability, and same-filesystem hardlink (EXDEV) compatibility for a qBittorrent instance.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["instance_id"],
+                "properties": {
+                    "instance_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_diagnose",
+            "description": "Diagnose a qBittorrent instance for VPN kill-switch binding, firewalled/disconnected status, sync staleness, disk pressure, and BTN version whitelist issues.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["instance_id"],
+                "properties": {
+                    "instance_id": { "type": "string" }
+                }
+            }
+        }
+    ]) {
+        base.extend(bt_ops);
+    }
+    if let Value::Array(qbit_531_ops) = json!([
+        {
+            "name": "monarr_qbit_fleet_ip_audit",
+            "description": "Audit distinct external IPv4/IPv6 egress addresses across all qBittorrent instances seeding strict-whitelist trackers (BTN/PTP 3-IP simultaneous seeding limit).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "monarr_qbit_session_control",
+            "description": "Pause or resume the entire libtorrent session on a qBittorrent v5.3+ instance (transfer/pauseSession or resumeSession).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["instance_id", "action"],
+                "properties": {
+                    "instance_id": { "type": "string", "description": "Configured qBittorrent instance_id" },
+                    "action": { "type": "string", "enum": ["pause", "resume"] }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_db_health",
+            "description": "Inspect same-host qBittorrent torrents.db SQLite health read-only (size, WAL/SHM size, page_count, freelist bloat %, meta.version, torrent_count, journal_mode).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["instance_id"],
+                "properties": {
+                    "instance_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_db_backup",
+            "description": "Create a live online hot backup of same-host qBittorrent torrents.db via VACUUM INTO with strict 0600 permissions and PRAGMA quick_check verification.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["instance_id"],
+                "properties": {
+                    "instance_id": { "type": "string" },
+                    "output_path": { "type": "string", "description": "Optional target backup file path (no '..' traversal)" },
+                    "backup_dir": { "type": "string", "description": "Optional target backup directory path (no '..' traversal)" }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_db_compact",
+            "description": "Preview or run offline SQLite VACUUM + wal_checkpoint(TRUNCATE) compaction on torrents.db (refuses while qbittorrent-nox is running or free disk < 2x DB size). Defaults to dry_run=true; live execution requires dry_run=false and confirm_token.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["instance_id"],
+                "properties": {
+                    "instance_id": { "type": "string" },
+                    "dry_run": { "type": "boolean", "default": true },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required when dry_run=false" }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_managed_status",
+            "description": "Inspect bare-metal managed qbittorrent-nox status, pinned v5.3.1 manifest/upgrade guard verdict, PID adoption state, and AutoRun HMAC webhook telemetry.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["instance_id"],
+                "properties": {
+                    "instance_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_managed_action",
+            "description": "Execute a managed qbittorrent-nox lifecycle action (init_config, install, start, stop, check_upgrade, upgrade, rollback). Enforces SHA-256 verification, BTN/PTP upgrade guard, single-SIGTERM drain, and requires two-phase confirm_token on all live mutating ops.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["instance_id", "action"],
+                "properties": {
+                    "instance_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["init_config", "install", "start", "stop", "check_upgrade", "upgrade", "rollback"] },
+                    "target_version": { "type": "string", "description": "Optional target release version for check_upgrade or upgrade" },
+                    "lt_series": { "type": "string", "description": "Optional libtorrent series (e.g. 2.1.3, 2.0.16, 1.2.20)" },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for live mutating actions" }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_tuner",
+            "description": "Inspect or control the optional Discounted-UCB external adaptive speed tuner for a qBittorrent instance (status, enable, disable, set_dry_run, step, apply, rollback). Live apply requires two-phase confirm_token.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["instance_id", "action"],
+                "properties": {
+                    "instance_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["status", "enable", "disable", "set_dry_run", "step", "apply", "rollback"] },
+                    "dry_run": { "type": "boolean", "description": "Optional dry-run toggle for set_dry_run or apply preview" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for live apply" }
+                }
+            }
+        },
+        {
+            "name": "monarr_qbit_create_torrent",
+            "description": "Create a .torrent file either locally via monarr-maker (with optional BTN upload preflight) or remotely via qBittorrent torrentcreator API.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["source_path"],
+                "properties": {
+                    "mode": { "type": "string", "enum": ["local", "remote"], "default": "remote" },
+                    "instance_id": { "type": "string" },
+                    "source_path": { "type": "string", "description": "Source file or directory path (no '..' traversal)" },
+                    "output_path": { "type": "string", "description": "Optional destination .torrent path (no '..' traversal)" },
+                    "trackers": { "type": "array", "items": { "type": "string" } },
+                    "url_seeds": { "type": "array", "items": { "type": "string" } },
+                    "private": { "type": "boolean", "default": true },
+                    "piece_size": { "type": "integer", "minimum": 16384 },
+                    "comment": { "type": "string" },
+                    "source_tag": { "type": "string" },
+                    "format": { "type": "string", "enum": ["v1", "v2", "hybrid"] },
+                    "start_seeding": { "type": "boolean" },
+                    "btn_preflight": { "type": "boolean", "default": false }
                 }
             }
         },
@@ -980,7 +1219,7 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_transfer_pieces",
-            "description": "Inspect run-length-encoded (RLE) piece state runs and summary counts (have, downloading, missing, total) for a native_bt transfer.",
+            "description": "Inspect run-length-encoded (RLE) piece state runs and summary counts (have, downloading, missing, total) for a qBittorrent transfer.",
             "inputSchema": {
                 "type": "object",
                 "required": ["info_hash"],
@@ -1002,24 +1241,19 @@ pub fn all_tool_definitions() -> Value {
             }
         },
         {
-            "name": "monarr_bt_banned_ips",
-            "description": "Read-only view of currently banned peer IP count, operator-banned IPs, and recent ban security events in native_bt.",
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
             "name": "monarr_transfer_queue_priority",
-            "description": "Adjust a native_bt transfer's queue priority position (top, bottom, up, or down).",
+            "description": "Adjust a qBittorrent transfer's queue priority position (top, bottom, increase/up, or decrease/down).",
             "inputSchema": {
                 "type": "object",
                 "required": ["info_hash", "action"],
                 "properties": {
                     "info_hash": { "type": "string" },
-                    "action": { "type": "string", "enum": ["top", "bottom", "up", "down"] }
+                    "action": { "type": "string", "enum": ["top", "bottom", "increase", "decrease", "up", "down"] }
                 }
             }
         }
     ]) {
-        base.extend(bt_ops);
+        base.extend(qbit_531_ops);
     }
     if let Value::Array(eco) = json!([
         {
@@ -1690,8 +1924,13 @@ pub fn all_tool_definitions() -> Value {
         }),
         json!({
             "name": "monarr_bt_categories_tags",
-            "description": "List native BitTorrent / qBittorrent categories (with save/download paths) and tags (read-only).",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "List qBittorrent categories (with save/download paths) and tags (read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "Optional qBittorrent instance_id" }
+                }
+            }
         }),
         json!({
             "name": "monarr_collections_rules",

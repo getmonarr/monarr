@@ -110,10 +110,13 @@ impl BeyondHdAdapter {
             });
         }
 
-        let json: Value = resp.json().await.map_err(|e| MonarrError::Indexer {
-            indexer: "beyond_hd".to_string(),
-            message: scrub_secrets(&format!("BeyondHD JSON parse failed: {e}"), &secrets),
-        })?;
+        let json: Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: "beyond_hd".to_string(),
+                    message: scrub_secrets(&format!("BeyondHD JSON parse failed: {e}"), &secrets),
+                })?;
 
         let status_code = json
             .get("status_code")
@@ -345,10 +348,13 @@ impl IndexerClient for BeyondHdAdapter {
             });
         }
 
-        let json: Value = resp.json().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: scrub_secrets(&format!("BeyondHD JSON parse failed: {e}"), &secrets),
-        })?;
+        let json: Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: scrub_secrets(&format!("BeyondHD JSON parse failed: {e}"), &secrets),
+                })?;
 
         Self::parse_bhd_json(&self.cfg.id, &self.cfg.name, &json, &secrets)
     }

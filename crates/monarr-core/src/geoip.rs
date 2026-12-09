@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -620,39 +620,7 @@ fn decode_data_value(
     }
 }
 
-pub fn is_non_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_non_public_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_non_public_v4(v4);
-            }
-            let seg = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
-                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
-        }
-    }
-}
-
-fn is_non_public_v4(v4: Ipv4Addr) -> bool {
-    let o = v4.octets();
-    v4.is_private()
-        || v4.is_loopback()
-        || v4.is_link_local()
-        || v4.is_broadcast()
-        || v4.is_documentation()
-        || v4.is_unspecified()
-        || v4.is_multicast()
-        || o[0] == 0 // 0.0.0.0/8 "this network"
-        || (o[0] == 100 && (o[1] & 0xC0) == 64) // 100.64.0.0/10 CGNAT
-        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF protocol assignments
-        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking
-        || o[0] >= 240 // reserved
-}
+pub use crate::net::is_non_public_ip;
 
 #[derive(Debug, Default)]
 struct GeoDatabases {
@@ -1273,6 +1241,7 @@ static COUNTRY_CENTROIDS: &[(&str, &str, f32, f32)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     fn encode_len(ty: u8, len: usize, out: &mut Vec<u8>) {
         let mut ctrl_ty = ty;

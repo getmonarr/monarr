@@ -1,15 +1,19 @@
 mod api;
 mod components;
+mod json_lite;
 mod shell;
 mod state;
 mod views;
 
-use api::{api_get, b_field, register_leave_globe, s_field, start_events_ws, window};
-use components::auth_gate::AuthGate;
+use api::{
+    api_get, b_field, fetch_qbit_instances, globe_disconnect, i_field, register_leave_globe,
+    s_field, start_events_ws, stop_events_ws, window,
+};
+use components::auth_gate::auth_gate;
 use leptos::prelude::*;
 use state::{
-    AppState, AuthSession, LibraryTab, LiveTvSubTab, OpsTab, PipelineTab, RequestsTab, Route,
-    SettingsTab,
+    resolve_route_and_canonicalize, AppState, AuthSession, LibraryTab, LiveTvSubTab, OpsTab,
+    PipelineTab, RequestsTab, Route, SettingsTab,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -17,10 +21,7 @@ use wasm_bindgen_futures::spawn_local;
 
 #[component]
 fn App() -> impl IntoView {
-    let loc = window().location();
-    let pathname = loc.pathname().unwrap_or_else(|_| "/".to_string());
-    let hash = loc.hash().unwrap_or_default();
-    let initial = Route::from_location(&pathname, &hash);
+    let initial = resolve_route_and_canonicalize();
     let app = AppState::new(initial);
     provide_context(app);
 
@@ -33,10 +34,7 @@ fn App() -> impl IntoView {
     // Browser back / forward (popstate)
     {
         let on_pop = Closure::<dyn FnMut()>::new(move || {
-            let l = window().location();
-            let p = l.pathname().unwrap_or_else(|_| "/".to_string());
-            let h = l.hash().unwrap_or_default();
-            app.route.set(Route::from_location(&p, &h));
+            app.route.set(resolve_route_and_canonicalize());
         });
         let _ =
             window().add_event_listener_with_callback("popstate", on_pop.as_ref().unchecked_ref());
@@ -63,7 +61,9 @@ fn App() -> impl IntoView {
                     app.delete_target.set(None);
                     app.transfer_remove_target.set(None);
                     app.transfer_add_open.set(false);
-                    app.transfer_dials_open.set(false);
+                    app.torrent_create_open.set(false);
+                    app.qbit_drawer_open.set(false);
+                    app.qbit_cats_open.set(false);
                     app.isearch_target.set(None);
                     app.help_ctx.set(None);
                     app.pr_merge_target.set(None);
@@ -101,7 +101,7 @@ fn App() -> impl IntoView {
                     match key.to_ascii_lowercase().as_str() {
                         "o" => app.navigate(Route::Overview),
                         "l" => app.navigate(Route::Library(LibraryTab::Tv)),
-                        "c" => app.navigate(Route::Schedule),
+                        "c" => app.navigate(Route::Library(LibraryTab::Schedule)),
                         "r" => app.navigate(Route::Requests(RequestsTab::Discover)),
                         "p" => app.navigate(Route::Pipeline(PipelineTab::Transfers)),
                         "g" => app.navigate(Route::Globe),
@@ -132,15 +132,40 @@ fn App() -> impl IntoView {
     // Admin-shell hydration (status, modules, transfers, event stream) hits
     // admin-only endpoints; the requester portal loads its own data.
     let start_runtime = move || {
-        if !app.auth.get_untracked().is_admin {
+        if !app.auth.get_untracked().unlocked || !app.auth.get_untracked().is_admin {
             return;
         }
         shell::hydrate_shell(app);
-        start_events_ws(app.ws_state, move |ev_val| {
+        start_events_ws(app, move |ev_val| {
             let kind = s_field(&ev_val, &["type", "event_type", "kind"]);
             if kind == "live_tv_telemetry_tick" {
                 app.livetv_telemetry.set(ev_val);
                 return;
+            }
+            if kind == "transfer_delta" {
+                if let Some(ss) = ev_val.get("server_state") {
+                    if !ss.is_null() {
+                        let dl = i_field(ss, &["dl_info_speed"]).max(0) as u64;
+                        let ul = i_field(ss, &["up_info_speed"]).max(0) as u64;
+                        app.dl_rate_bps.set(dl);
+                        app.ul_rate_bps.set(ul);
+                        if ss.get("use_alt_speed_limits").is_some() {
+                            app.qbit_alt_speed
+                                .set(b_field(ss, &["use_alt_speed_limits"]));
+                        }
+                        if ss.get("session_paused").is_some() || ss.get("session_state").is_some() {
+                            app.qbit_session_paused
+                                .set(b_field(ss, &["session_paused", "session_state"]));
+                        }
+                    }
+                }
+                app.last_transfer_delta.set(ev_val);
+                app.transfer_delta_tick.update(|n| *n += 1);
+                return;
+            }
+            if kind == "client_health_changed" {
+                fetch_qbit_instances(app);
+                app.transfer_delta_tick.update(|n| *n += 1);
             }
             if kind.starts_with("live_tv_") {
                 app.livetv_event_tick.update(|n| *n += 1);
@@ -153,6 +178,13 @@ fn App() -> impl IntoView {
             });
         });
     };
+
+    Effect::new(move |_| {
+        if !app.auth.get().unlocked {
+            stop_events_ws(app);
+            globe_disconnect();
+        }
+    });
 
     Effect::new(move |_| {
         spawn_local(async move {
@@ -211,21 +243,20 @@ fn App() -> impl IntoView {
     let route_body = move || {
         let r = app.route.get();
         match r {
-            Route::Overview => view! { <views::overview::OverviewView /> }.into_any(),
+            Route::Overview => views::overview::overview_view(),
             Route::Library(t) => {
                 let sig = Signal::derive(move || match app.route.get() {
                     Route::Library(cur) => cur,
                     _ => t,
                 });
-                view! { <views::library::LibraryView tab=sig /> }.into_any()
+                views::library::library_view(sig)
             }
-            Route::Schedule => view! { <views::schedule::ScheduleView /> }.into_any(),
             Route::Requests(t) => {
                 let sig = Signal::derive(move || match app.route.get() {
                     Route::Requests(cur) => cur,
                     _ => t,
                 });
-                view! { <views::requests::RequestsView tab=sig /> }.into_any()
+                views::requests::requests_view(sig)
             }
             Route::Pipeline(t) => {
                 let sig = Signal::derive(move || match app.route.get() {
@@ -234,7 +265,7 @@ fn App() -> impl IntoView {
                 });
                 view! { <views::pipeline::PipelineView tab=sig /> }.into_any()
             }
-            Route::Globe => view! { <views::globe::GlobeView /> }.into_any(),
+            Route::Globe => views::globe::globe_view(),
             Route::Ops(t) => {
                 let sig = Signal::derive(move || match app.route.get() {
                     Route::Ops(cur) => cur,
@@ -247,7 +278,7 @@ fn App() -> impl IntoView {
                     Route::Settings(cur) => cur,
                     _ => t,
                 });
-                view! { <views::settings::SettingsView tab=sig /> }.into_any()
+                views::settings::settings_view(sig)
             }
         }
     };
@@ -258,7 +289,7 @@ fn App() -> impl IntoView {
             if !auth.checked {
                 return view! {
                     <div class="auth-gate">
-                        <div class="auth-card" style="max-width:340px;text-align:center;">
+                        <div class="auth-card boot-splash-card">
                             <div class="brand-title">"MONARR"</div>
                             <div class="field-hint">"Verifying session..."</div>
                         </div>
@@ -266,29 +297,24 @@ fn App() -> impl IntoView {
                 }.into_any();
             }
             if !auth.unlocked {
-                return view! { <AuthGate on_unlocked=Callback::new(move |_| start_runtime()) /> }.into_any();
+                return auth_gate(std::sync::Arc::new(start_runtime));
             }
             if !auth.is_admin {
                 let req_sig = Signal::derive(move || match app.route.get() {
                     Route::Requests(cur) => cur,
                     _ => RequestsTab::Discover,
                 });
-                return view! {
-                    <shell::PortalShell>
-                        <views::requests::RequestsView tab=req_sig />
-                    </shell::PortalShell>
-                }.into_any();
+                return shell::portal_shell(
+                    views::requests::requests_view(req_sig),
+                );
             }
-            view! {
-                <shell::AdminShell>
-                    {route_body}
-                </shell::AdminShell>
-            }.into_any()
+            shell::admin_shell(route_body())
         }}
     }
 }
 
 fn main() {
+    #[cfg(debug_assertions)]
     console_error_panic_hook::set_once();
     let app_el = window()
         .document()

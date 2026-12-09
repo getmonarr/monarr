@@ -6,11 +6,14 @@ use monarr_core::{EventBus, MonarrError, MonarrEvent, Result};
 use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+
+/// Maximum age of `PlexLiveState::last_sessions_at` before active streams are treated as stale
+/// and no longer defer background maintenance.
+pub const PLEX_SESSIONS_STALE_SECS: i64 = 300;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -71,11 +74,25 @@ pub async fn refresh_sessions_once(
 ) -> Result<Vec<PlexSessionSummary>> {
     let mut sessions = client.sessions(mask_usernames, include_ips).await?;
     if !sessions.is_empty() {
-        let plex_items = db.list_plex_items(None).await.unwrap_or_default();
-        let cat_by_rk: HashMap<String, String> = plex_items
-            .into_iter()
-            .filter_map(|p| p.catalog_item_id.map(|cid| (p.rating_key, cid)))
-            .collect();
+        let mut rating_keys: Vec<String> = Vec::with_capacity(sessions.len() * 2);
+        for s in &sessions {
+            if !s.rating_key.trim().is_empty() {
+                rating_keys.push(s.rating_key.clone());
+            }
+            if let Some(pk) = s
+                .parent_rating_key
+                .as_ref()
+                .filter(|k| !k.trim().is_empty())
+            {
+                rating_keys.push(pk.clone());
+            }
+        }
+        rating_keys.sort();
+        rating_keys.dedup();
+        let cat_by_rk = db
+            .resolve_plex_catalog_ids_by_rating_keys(&rating_keys)
+            .await
+            .unwrap_or_default();
         for s in &mut sessions {
             s.catalog_item_id = cat_by_rk
                 .get(&s.rating_key)
@@ -147,6 +164,7 @@ pub fn mark_client_error(live: &Arc<RwLock<PlexLiveState>>, err: &MonarrError) -
                 last_error: err.to_string(),
                 next_retry_at: Some(next_at),
             };
+            g.active_sessions.clear();
             wait_secs
         }
     }
@@ -372,5 +390,50 @@ mod tests {
         .unwrap();
         let err = pump_plex_sse(&c_big, &cancel, |_| {}).await.unwrap_err();
         assert!(err.to_string().contains("256 KiB"));
+    }
+
+    #[test]
+    fn mark_client_error_clears_active_sessions_on_degraded_outage() {
+        let live = Arc::new(RwLock::new(PlexLiveState {
+            health: PlexHealth::Connected {
+                machine_id: "m1".into(),
+                version: None,
+                friendly_name: None,
+                latency_ms: 5,
+            },
+            active_sessions: vec![PlexSessionSummary {
+                session_key: "s1".into(),
+                rating_key: "r1".into(),
+                parent_rating_key: None,
+                title: "Movie".into(),
+                parent_title: None,
+                grandparent_title: None,
+                item_type: "movie".into(),
+                user: "alice".into(),
+                player: "Web".into(),
+                platform: None,
+                state: "playing".into(),
+                decision: "direct play".into(),
+                is_transcode: false,
+                transcode_detail: None,
+                bitrate_kbps: None,
+                view_offset_ms: 1000,
+                duration_ms: 10000,
+                progress_pct: 10.0,
+                thumb_path: None,
+                catalog_item_id: None,
+                player_ip: None,
+            }],
+            last_sync: None,
+            last_sessions_at: Some(Utc::now()),
+        }));
+        let wait = mark_client_error(&live, &MonarrError::Network("timeout".into()));
+        assert_eq!(wait, 5);
+        let g = live.read().unwrap();
+        assert!(matches!(g.health, PlexHealth::Degraded { .. }));
+        assert!(
+            g.active_sessions.is_empty(),
+            "stale active_sessions must be cleared on Degraded network outage"
+        );
     }
 }

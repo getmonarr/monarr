@@ -43,7 +43,7 @@ pub(crate) fn sanitize_path_segment(name: &str) -> String {
         .to_string()
 }
 
-/// Canonical registry describing all 24 modular `*arr` capabilities across all 6 archetypes,
+/// Canonical registry describing all 23 modular `*arr` capabilities across all 6 archetypes,
 /// documenting each module's shared foundation and dissimilar engineering axes.
 pub struct ArrEcosystemRegistry;
 
@@ -160,25 +160,6 @@ impl ArrEcosystemRegistry {
                 },
             },
             // ---- Archetype C: Transport & Seed Lifecycle ----
-            ArrModuleMeta {
-                id: ModuleId::BtNative,
-                archetype: ArrArchetype::TransportAndLifecycle,
-                upstream_projects: vec!["Native Rust BitTorrent"],
-                display_name: "Native BitTorrent Engine",
-                shared_foundation: "TransferBackend trait + TransferBinding + POSIX StorageEngine",
-                dissimilar_axes: vec![
-                    "Pure Rust BEP-3/BEP-27 wire & tracker client",
-                    "Strict DHT/PEX/LSD disable on private=1",
-                ],
-                supported_kinds: vec![],
-                default_categories: vec![],
-                ui_surface: UiSurfaceSpec {
-                    primary_tab: "transfers",
-                    supports_provenance: true,
-                    supports_dry_run: false,
-                    safety_badges: vec!["bep27_private"],
-                },
-            },
             ArrModuleMeta {
                 id: ModuleId::BtExternal,
                 archetype: ArrArchetype::TransportAndLifecycle,
@@ -609,7 +590,7 @@ mod tests {
     #[test]
     fn registry_covers_every_module_id_across_all_six_archetypes() {
         let meta = ArrEcosystemRegistry::all_metadata();
-        assert_eq!(meta.len(), 24);
+        assert_eq!(meta.len(), 23);
         assert_eq!(meta.len(), ModuleId::ALL.len());
         let ids: HashSet<ModuleId> = meta.iter().map(|m| m.id).collect();
         for &id in ModuleId::ALL {

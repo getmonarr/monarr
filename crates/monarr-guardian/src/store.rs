@@ -1118,6 +1118,62 @@ impl GuardianStore {
             .await
     }
 
+    pub async fn load_cleanuperr_strikes(&self) -> Result<crate::cleanuperr::StrikeCounter> {
+        self.db
+            .with_conn(move |conn| {
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT value_json FROM kv_settings WHERE key = ?1",
+                        params!["guardian.cleanuperr_strikes"],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut counter = raw
+                    .and_then(|s| {
+                        match serde_json::from_str::<crate::cleanuperr::StrikeCounter>(&s) {
+                            Ok(c) => Some(c),
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "failed to decode guardian.cleanuperr_strikes; resetting"
+                                );
+                                None
+                            }
+                        }
+                    })
+                    .unwrap_or_default();
+                counter.enforce_entry_cap();
+                Ok(counter)
+            })
+            .await
+    }
+
+    pub async fn save_cleanuperr_strikes(
+        &self,
+        strikes: &crate::cleanuperr::StrikeCounter,
+    ) -> Result<()> {
+        let mut bounded = strikes.clone();
+        bounded.enforce_entry_cap();
+        let encoded = serde_json::to_string(&bounded)
+            .map_err(|e| MonarrError::Internal(format!("serialize cleanuperr strikes: {e}")))?;
+        let now_s = Utc::now().to_rfc3339();
+        self.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO kv_settings (key, value_json, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at",
+                    params!["guardian.cleanuperr_strikes", encoded, now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+    }
+
     fn query_tracker_rules(
         conn: &monarr_db::rusqlite::Connection,
     ) -> Result<Vec<TrackerRuleRecord>> {

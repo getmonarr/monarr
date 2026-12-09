@@ -1,5 +1,7 @@
 use monarr_core::{MonarrError, Result};
 use monarr_kernel::validate_hls_segment_name;
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -56,6 +58,30 @@ impl LiveHlsDir {
     pub fn enforce_quota(&self) -> usize {
         enforce_hls_dir_quota(&self.dir, MAX_CHANNEL_HLS_BYTES)
     }
+
+    /// Snapshot current `.ts`/`.m4s` segment file sizes inside this directory for 1 Hz delta telemetry.
+    pub fn sample_segment_sizes(&self) -> HashMap<OsString, u64> {
+        sample_hls_dir_sizes(&self.dir)
+    }
+}
+
+pub fn sample_hls_dir_sizes(dir: &Path) -> HashMap<OsString, u64> {
+    let mut map = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return map;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e, "ts" | "m4s"))
+        {
+            if let Ok(m) = ent.metadata() {
+                map.insert(ent.file_name(), m.len());
+            }
+        }
+    }
+    map
 }
 
 impl Drop for LiveHlsDir {
@@ -119,7 +145,7 @@ pub fn cleanup_orphan_hls_dirs(data_dir: &Path, active_channel_ids: &[String]) -
     removed
 }
 
-fn enforce_hls_dir_quota(dir: &Path, max_bytes: u64) -> usize {
+pub fn enforce_hls_dir_quota(dir: &Path, max_bytes: u64) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };

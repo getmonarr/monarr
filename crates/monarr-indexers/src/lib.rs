@@ -27,27 +27,41 @@ use futures::future::join_all;
 use monarr_core::config::{
     ArrAppKind, ArrSourceConfig, IndexerConfig, IndexerKind, IndexersProxyConfig,
 };
+use monarr_core::net::{is_ip_blocked, is_restricted_hostname, IpScopePolicy};
 use monarr_core::{
     candidate_extra, redact_url_secrets, EventBus, ExternalIdScheme, GrabHistoryRecord,
     IndexerCapabilities, IndexerClient, IndexerSearchIntent, MediaKind, Module, ModuleId,
     MonarrError, MonarrEvent, ReleaseCandidate, ResolvedDownloadSpec, Result, SearchQuery,
     SecretString,
 };
-use monarr_db::Database;
+use monarr_db::{Database, PersistentHourlyQuotaBudget};
+use monarr_kernel::http::{validate_http_url_with_policy, HttpClientPool, SsrfValidatingResolver};
 use monarr_kernel::{CircuitBreaker, TokenBucket};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader;
+use reqwest::redirect::Policy;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
+
+/// Maximum streaming HTTP response body size accepted from indexer APIs / RSS / HTML pages (8 MiB).
+pub(crate) const MAX_INDEXER_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum number of cached per-proxy `reqwest::Client` instances held by `IndexerHub`.
+pub(crate) const MAX_CACHED_PROXY_CLIENTS: usize = 16;
+
+pub(crate) async fn read_bounded_text(resp: reqwest::Response, max_bytes: usize) -> Result<String> {
+    let bytes = monarr_kernel::http::read_bounded_bytes(resp, max_bytes).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
 
 /// Circuit-breaker backoff applied immediately when an indexer returns a
 /// permanent authentication/credential rejection (e.g. HTTP 400 malformed
@@ -73,83 +87,13 @@ pub fn is_permanent_auth_error(msg: &str) -> bool {
         || lower.contains("requires a non-empty api_")
 }
 
-fn is_disallowed_ssrf_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast()
-}
-
-fn is_disallowed_ssrf_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_disallowed_ssrf_ipv4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_disallowed_ssrf_ipv4(mapped);
-            }
-            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
-            v6.is_unspecified() || v6.is_multicast() || is_link_local
-        }
-    }
-}
-
-fn validate_url_host(parsed: &url::Url, label: &str) -> std::result::Result<(), String> {
-    let Some(host) = parsed.host() else {
-        return Err(format!("{label} URL missing host"));
-    };
-    match host {
-        url::Host::Ipv4(v4) => {
-            if is_disallowed_ssrf_ip(IpAddr::V4(v4)) {
-                return Err(format!(
-                    "{label} target IP '{v4}' is disallowed (SSRF guard)"
-                ));
-            }
-        }
-        url::Host::Ipv6(v6) => {
-            if is_disallowed_ssrf_ip(IpAddr::V6(v6)) {
-                return Err(format!(
-                    "{label} target IP '{v6}' is disallowed (SSRF guard)"
-                ));
-            }
-        }
-        url::Host::Domain(dom) => {
-            let low = dom.trim_end_matches('.').to_ascii_lowercase();
-            if low.is_empty()
-                || low == "metadata.google.internal"
-                || low == "metadata.goog"
-                || low == "metadata"
-            {
-                return Err(format!("{label} host '{dom}' is disallowed (SSRF guard)"));
-            }
-            if let Ok(ip) = low.parse::<IpAddr>() {
-                if is_disallowed_ssrf_ip(ip) {
-                    return Err(format!(
-                        "{label} target IP '{ip}' is disallowed (SSRF guard)"
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 pub fn validate_indexer_url(raw: &str, indexer_id: &str) -> Result<url::Url> {
-    let trimmed = raw.trim();
-    let parsed = url::Url::parse(trimmed).map_err(|e| MonarrError::Indexer {
-        indexer: indexer_id.to_string(),
-        message: format!("invalid indexer url: {e}"),
-    })?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(MonarrError::Indexer {
+    validate_http_url_with_policy(raw, IpScopePolicy::AllowPrivateButBlockMetadata).map_err(|e| {
+        MonarrError::Indexer {
             indexer: indexer_id.to_string(),
-            message: format!(
-                "unsupported indexer url scheme '{}': only http/https allowed",
-                parsed.scheme()
-            ),
-        });
-    }
-    validate_url_host(&parsed, "indexer").map_err(|msg| MonarrError::Indexer {
-        indexer: indexer_id.to_string(),
-        message: msg,
-    })?;
-    Ok(parsed)
+            message: e.to_string(),
+        }
+    })
 }
 
 pub fn validate_proxy_url(raw: &str) -> std::result::Result<url::Url, String> {
@@ -164,7 +108,27 @@ pub fn validate_proxy_url(raw: &str) -> std::result::Result<url::Url, String> {
             parsed.scheme()
         ));
     }
-    validate_url_host(&parsed, "proxy_url")?;
+    if parsed.port() == Some(0) {
+        return Err("proxy_url port 0 is disallowed".to_string());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("proxy_url URL missing host".to_string());
+    };
+    let clean_host = host.trim_matches(['[', ']']).trim_end_matches('.');
+    if clean_host.is_empty()
+        || is_restricted_hostname(clean_host, IpScopePolicy::AllowPrivateButBlockMetadata)
+    {
+        return Err(format!(
+            "proxy_url host '{host}' is disallowed (SSRF guard)"
+        ));
+    }
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        if is_ip_blocked(ip, IpScopePolicy::AllowPrivateButBlockMetadata) {
+            return Err(format!(
+                "proxy_url target IP '{ip}' is disallowed (SSRF guard)"
+            ));
+        }
+    }
     Ok(parsed)
 }
 
@@ -740,10 +704,12 @@ impl IndexerClient for TorznabAdapter {
                 message: format!("HTTP {} from {}", resp.status(), redact_url_secrets(&url)),
             });
         }
-        let body = resp.text().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: e.to_string(),
-        })?;
+        let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+            .await
+            .map_err(|e| MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: e.to_string(),
+            })?;
         let proto = if self.cfg.kind == IndexerKind::Newznab {
             "usenet"
         } else {
@@ -778,10 +744,12 @@ impl IndexerClient for TorznabAdapter {
                 message: format!("HTTP {status}"),
             });
         }
-        let body = resp.text().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: format!("caps body read failed: {e}"),
-        })?;
+        let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+            .await
+            .map_err(|e| MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("caps body read failed: {e}"),
+            })?;
         if let Some((code, desc)) = Self::extract_torznab_error(&body) {
             return Err(MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
@@ -1055,10 +1023,13 @@ impl IndexerClient for Unit3dAdapter {
                 message: format!("HTTP {}", resp.status()),
             });
         }
-        let json: serde_json::Value = resp.json().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: e.to_string(),
-        })?;
+        let json: serde_json::Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: e.to_string(),
+                })?;
         Ok(Self::parse_unit3d_json_with_extra(
             &self.cfg.id,
             &self.cfg.name,
@@ -1326,10 +1297,13 @@ impl IndexerClient for GazelleAdapter {
                 message: format!("HTTP {}", resp.status()),
             });
         }
-        let json: serde_json::Value = resp.json().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: e.to_string(),
-        })?;
+        let json: serde_json::Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: e.to_string(),
+                })?;
         Ok(Self::parse_gazelle_json_with_categories(
             &self.cfg.id,
             &self.cfg.name,
@@ -1365,111 +1339,52 @@ impl IndexerClient for GazelleAdapter {
 
 // ---- Indexer Hub (Per-Indexer Budget + Circuit Breaker + Fault-Isolated Fan-Out) ----
 
-/// Sliding 1-hour query budget per indexer with an interactive reserve so background
-/// BacklogHunt / CrossSeed yields before exhausting tracker hourly limits (e.g. BTN 150/hr).
-#[derive(Clone)]
-pub(crate) struct HourlyQuotaBudget {
-    max_per_hour: u32,
-    interactive_reserve: u32,
-    timestamps: Arc<Mutex<VecDeque<Instant>>>,
+fn hourly_quota_view(budget: &PersistentHourlyQuotaBudget) -> telemetry::HourlyQuotaView {
+    let (used, cap, interactive_reserve, reset_in_secs) = budget.snapshot();
+    telemetry::HourlyQuotaView {
+        used,
+        cap,
+        interactive_reserve,
+        reset_in_secs,
+    }
 }
 
-impl HourlyQuotaBudget {
-    fn new(max_per_hour: u32, interactive_reserve: u32) -> Self {
-        let cap = max_per_hour.max(1);
-        let reserve = interactive_reserve.min(cap.saturating_sub(1));
-        Self {
-            max_per_hour: cap,
-            interactive_reserve: reserve,
-            timestamps: Arc::new(Mutex::new(VecDeque::new())),
-        }
-    }
+fn is_btn_indexer_config(cfg: &IndexerConfig, meta_impl: Option<&str>) -> bool {
+    let url_low = cfg.url.to_ascii_lowercase();
+    let name_low = cfg.name.to_ascii_lowercase();
+    let impl_low = meta_impl.map(str::to_ascii_lowercase).unwrap_or_default();
+    cfg.kind == IndexerKind::BtnJsonRpc
+        || name_low.contains("broadcasthenet")
+        || name_low.contains("btn")
+        || impl_low.contains("broadcasthenet")
+        || impl_low.contains("btn")
+        || url_low.contains("broadcasthe.net")
+        || url_low.contains("landof.tv")
+}
 
-    pub(crate) fn try_acquire(
-        &self,
-        intent: IndexerSearchIntent,
-    ) -> std::result::Result<u32, String> {
-        let now = Instant::now();
-        let window = Duration::from_secs(3600);
-        let mut guard = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
-        while let Some(&front) = guard.front() {
-            if now.duration_since(front) >= window {
-                guard.pop_front();
-            } else {
-                break;
-            }
-        }
-        let used = u32::try_from(guard.len()).unwrap_or(u32::MAX);
-        let remaining = self.max_per_hour.saturating_sub(used);
-        if remaining == 0 {
-            return Err(format!(
-                "hourly quota exhausted ({used}/{})",
-                self.max_per_hour
-            ));
-        }
-        if matches!(
-            intent,
-            IndexerSearchIntent::BacklogHunt | IndexerSearchIntent::CrossSeed
-        ) && remaining <= self.interactive_reserve
-        {
-            return Err(format!(
-                "{} yielded: remaining hourly quota ({remaining}/{}) <= interactive_reserve ({})",
-                intent.as_str(),
-                self.max_per_hour,
-                self.interactive_reserve
-            ));
-        }
-        guard.push_back(now);
-        Ok(remaining.saturating_sub(1))
-    }
+fn btn_cap_and_reserve(cfg: &IndexerConfig) -> (u32, u32) {
+    let cap = cfg.max_queries_per_hour.unwrap_or(150).clamp(1, 150);
+    let reserve = cfg
+        .interactive_reserve
+        .unwrap_or(30)
+        .min(cap.saturating_sub(1));
+    (cap, reserve)
+}
 
-    fn remaining(&self) -> u32 {
-        let now = Instant::now();
-        let window = Duration::from_secs(3600);
-        let mut guard = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
-        while let Some(&front) = guard.front() {
-            if now.duration_since(front) >= window {
-                guard.pop_front();
-            } else {
-                break;
-            }
-        }
-        let used = u32::try_from(guard.len()).unwrap_or(u32::MAX);
-        self.max_per_hour.saturating_sub(used)
-    }
-
-    fn quota_view(&self) -> telemetry::HourlyQuotaView {
-        let now = Instant::now();
-        let window = Duration::from_secs(3600);
-        let mut guard = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
-        while let Some(&front) = guard.front() {
-            if now.duration_since(front) >= window {
-                guard.pop_front();
-            } else {
-                break;
-            }
-        }
-        let used = u32::try_from(guard.len()).unwrap_or(u32::MAX);
-        let reset_in_secs = guard
-            .front()
-            .map(|&oldest| window.saturating_sub(now.duration_since(oldest)).as_secs())
-            .unwrap_or(0);
-        telemetry::HourlyQuotaView {
-            used,
-            cap: self.max_per_hour,
-            interactive_reserve: self.interactive_reserve,
-            reset_in_secs,
-        }
-    }
+#[derive(Default)]
+struct BtnBudgetState {
+    budget: Option<Arc<PersistentHourlyQuotaBudget>>,
+    loaded_from_db: bool,
 }
 
 pub(crate) struct ManagedIndexer {
     pub(crate) cfg: IndexerConfig,
     pub(crate) client: Arc<dyn IndexerClient>,
     pub(crate) btn_rpc: Option<Arc<btn_rpc::BtnJsonRpcClient>>,
+    pub(crate) client_enforces_quota: bool,
     pub(crate) bucket: TokenBucket,
     pub(crate) breaker: CircuitBreaker,
-    pub(crate) quota: HourlyQuotaBudget,
+    pub(crate) quota: Arc<PersistentHourlyQuotaBudget>,
     pub(crate) latency: telemetry::LatencyWindow,
     pub(crate) capabilities: IndexerCapabilities,
     pub(crate) source_app: String,
@@ -1640,14 +1555,17 @@ pub struct IndexerHub {
     arr_sources: Arc<RwLock<Vec<ArrSourceConfig>>>,
     http: Client,
     http_no_proxy: Client,
-    pub(crate) download_clients: download::DownloadClientPool,
+    pub(crate) http_pool: HttpClientPool,
     pub(crate) download_semaphore: Arc<Semaphore>,
     pub(crate) rss_ring: rss::RssRingCache,
     pub(crate) torznab_tokens: torznab::TorznabDownloadTokenCache,
     pub(crate) flaresolverr: Arc<RwLock<Option<flaresolverr::FlareSolverrClient>>>,
     pub(crate) proxy_router: Arc<RwLock<flaresolverr::IndexerProxyRouter>>,
+    pub(crate) proxy_clients: Arc<RwLock<HashMap<String, Client>>>,
     pub(crate) cardigann: cardigann::CardigannRegistry,
     btn_client: Arc<std::sync::RwLock<Option<Arc<btn_rpc::BtnJsonRpcClient>>>>,
+    btn_budget_state: Arc<tokio::sync::Mutex<BtnBudgetState>>,
+    btn_static_needs_db_hydrate: Arc<AtomicBool>,
     enable_torznab_proxy: Arc<AtomicBool>,
     runtime_configs: Arc<RwLock<HashMap<String, RuntimeIndexerEntry>>>,
     pub(crate) indexers: Arc<RwLock<Vec<ManagedIndexer>>>,
@@ -1689,12 +1607,29 @@ impl IndexerHub {
         let http = Client::builder()
             .timeout(Duration::from_secs(20))
             .user_agent("Monarr/0.1.0")
+            .redirect(Policy::none())
+            .dns_resolver(Arc::new(
+                SsrfValidatingResolver::allow_private_block_metadata(),
+            ))
             .build()
             .map_err(|e| MonarrError::Network(format!("http client build failed: {e}")))?;
         let http_no_proxy = btn_rpc::build_no_proxy_http_client("indexer_hub")?;
-        let download_clients = download::DownloadClientPool::new()?;
+        let http_pool = HttpClientPool::shared().clone();
 
-        let mut list = Self::build_static_managed(&http, &http_no_proxy, configs);
+        let static_btn_budget = configs
+            .iter()
+            .find(|c| is_btn_indexer_config(c, None))
+            .map(|c| {
+                let (cap, reserve) = btn_cap_and_reserve(c);
+                Arc::new(PersistentHourlyQuotaBudget::in_memory("btn", cap, reserve))
+            });
+        let has_static_btn = static_btn_budget.is_some();
+        let mut list = Self::build_static_managed_with_budget(
+            &http,
+            &http_no_proxy,
+            configs,
+            static_btn_budget.clone(),
+        );
         Self::sort_managed(&mut list);
         let initial_btn = list.iter().find_map(|m| m.btn_rpc.clone());
         let fs_client = proxy_cfg
@@ -1708,14 +1643,20 @@ impl IndexerHub {
             arr_sources: Arc::new(RwLock::new(arr_sources.to_vec())),
             http,
             http_no_proxy,
-            download_clients,
+            http_pool,
             download_semaphore: Arc::new(Semaphore::new(download::MAX_CONCURRENT_DOWNLOADS)),
             rss_ring: rss::RssRingCache::new(),
             torznab_tokens: torznab::TorznabDownloadTokenCache::new(),
             flaresolverr: Arc::new(RwLock::new(fs_client)),
             proxy_router: Arc::new(RwLock::new(flaresolverr::IndexerProxyRouter::default())),
+            proxy_clients: Arc::new(RwLock::new(HashMap::new())),
             cardigann: cardigann::CardigannRegistry::new(),
             btn_client: Arc::new(std::sync::RwLock::new(initial_btn)),
+            btn_budget_state: Arc::new(tokio::sync::Mutex::new(BtnBudgetState {
+                budget: static_btn_budget,
+                loaded_from_db: false,
+            })),
+            btn_static_needs_db_hydrate: Arc::new(AtomicBool::new(has_static_btn)),
             enable_torznab_proxy: Arc::new(AtomicBool::new(enable_torznab_proxy)),
             runtime_configs: Arc::new(RwLock::new(HashMap::new())),
             indexers: Arc::new(RwLock::new(list)),
@@ -1723,6 +1664,152 @@ impl IndexerHub {
             last_sync_sources: Arc::new(RwLock::new(Vec::new())),
             db,
             events,
+        })
+    }
+
+    async fn ensure_btn_budget(&self, cap: u32, reserve: u32) -> Arc<PersistentHourlyQuotaBudget> {
+        let norm_cap = cap.clamp(1, 150);
+        let norm_reserve = reserve.min(norm_cap.saturating_sub(1));
+        let mut state = self.btn_budget_state.lock().await;
+        if state.loaded_from_db {
+            if let Some(ref existing) = state.budget {
+                if existing.max_per_hour() == norm_cap
+                    && existing.interactive_reserve() == norm_reserve
+                {
+                    return Arc::clone(existing);
+                }
+            }
+        }
+        let budget = match PersistentHourlyQuotaBudget::load_from_db(
+            self.db.clone(),
+            "btn",
+            norm_cap,
+            norm_reserve,
+        )
+        .await
+        {
+            Ok(b) => Arc::new(b),
+            Err(e) => {
+                warn!(error = %e, "failed loading persistent BTN hourly quota; using in-memory fallback");
+                Arc::new(PersistentHourlyQuotaBudget::in_memory(
+                    "btn",
+                    norm_cap,
+                    norm_reserve,
+                ))
+            }
+        };
+        state.budget = Some(Arc::clone(&budget));
+        state.loaded_from_db = true;
+        self.btn_static_needs_db_hydrate
+            .store(false, AtomicOrdering::Release);
+        budget
+    }
+
+    pub(crate) async fn hydrate_btn_budget_from_db_if_needed(&self) {
+        if !self
+            .btn_static_needs_db_hydrate
+            .load(AtomicOrdering::Acquire)
+        {
+            return;
+        }
+        let target_params = {
+            let guard = self.indexers.read().await;
+            guard
+                .iter()
+                .find(|m| is_btn_indexer_config(&m.cfg, m.implementation.as_deref()))
+                .map(|m| btn_cap_and_reserve(&m.cfg))
+        };
+        let Some((cap, reserve)) = target_params else {
+            self.btn_static_needs_db_hydrate
+                .store(false, AtomicOrdering::Release);
+            return;
+        };
+        let db_budget = self.ensure_btn_budget(cap, reserve).await;
+        let mut guard = self.indexers.write().await;
+        let mut rebuilt_btn_slot = false;
+        for m in guard.iter_mut() {
+            if is_btn_indexer_config(&m.cfg, m.implementation.as_deref()) {
+                m.quota = Arc::clone(&db_budget);
+                if m.cfg.kind == IndexerKind::BtnJsonRpc && m.btn_rpc.is_some() {
+                    let active_http = self.active_http_for_config(&m.cfg);
+                    let c = Arc::new(btn_rpc::BtnJsonRpcClient::from_parts_with_budget(
+                        &m.cfg,
+                        active_http,
+                        Arc::clone(&db_budget),
+                    ));
+                    m.btn_rpc = Some(Arc::clone(&c));
+                    m.client = c as Arc<dyn IndexerClient>;
+                    rebuilt_btn_slot = true;
+                }
+            }
+        }
+        if rebuilt_btn_slot {
+            self.refresh_btn_client_slot(&guard);
+        }
+    }
+
+    /// Return the shared DB-backed BTN hourly quota ledger, if configured or loaded.
+    pub async fn btn_quota_budget(&self) -> Option<Arc<PersistentHourlyQuotaBudget>> {
+        self.hydrate_btn_budget_from_db_if_needed().await;
+        self.btn_budget_state.lock().await.budget.clone()
+    }
+
+    fn active_http_for_config(&self, cfg: &IndexerConfig) -> Client {
+        let is_btn = is_btn_indexer_config(cfg, None);
+        let is_native_private = matches!(
+            cfg.kind,
+            IndexerKind::BtnJsonRpc
+                | IndexerKind::Ptp
+                | IndexerKind::Hdbits
+                | IndexerKind::BeyondHd
+                | IndexerKind::FileList
+                | IndexerKind::Avistaz
+        );
+        let url_low = cfg.url.to_ascii_lowercase();
+        let is_private = is_btn
+            || is_native_private
+            || cfg.ignore_env_proxy == Some(true)
+            || url_low.contains("passthepopcorn.me")
+            || url_low.contains("hdbits.org")
+            || url_low.contains("beyond-hd.me")
+            || url_low.contains("filelist.io")
+            || url_low.contains("avistaz.to")
+            || url_low.contains("cinemaz.to")
+            || url_low.contains("privatehd.to")
+            || url_low.contains("exoticaz.to")
+            || url_low.contains("animez.to");
+        let use_no_proxy = is_private && cfg.ignore_env_proxy != Some(false);
+        Self::custom_proxy_client(cfg).unwrap_or_else(|| {
+            if use_no_proxy {
+                self.http_no_proxy.clone()
+            } else {
+                self.http.clone()
+            }
+        })
+    }
+
+    fn custom_proxy_client(cfg: &IndexerConfig) -> Option<Client> {
+        cfg.proxy_url.as_deref().and_then(|purl| {
+            let trimmed = purl.trim();
+            if trimmed.is_empty() {
+                None
+            } else if let Err(reason) = validate_proxy_url(trimmed) {
+                warn!(indexer = %cfg.id, error = %reason, "rejected unsafe indexer proxy_url");
+                None
+            } else {
+                reqwest::Proxy::all(trimmed).ok().and_then(|p| {
+                    Client::builder()
+                        .proxy(p)
+                        .redirect(Policy::none())
+                        .dns_resolver(Arc::new(
+                            SsrfValidatingResolver::allow_private_block_metadata(),
+                        ))
+                        .timeout(Duration::from_secs(20))
+                        .user_agent("Monarr/0.1.0")
+                        .build()
+                        .ok()
+                })
+            }
         })
     }
 
@@ -1770,20 +1857,10 @@ impl IndexerHub {
         http_no_proxy: &Client,
         cfg: IndexerConfig,
         meta: IndexerMeta,
+        shared_btn_budget: Option<Arc<PersistentHourlyQuotaBudget>>,
     ) -> ManagedIndexer {
         let url_low = cfg.url.to_ascii_lowercase();
-        let name_low = cfg.name.to_ascii_lowercase();
-        let impl_low = meta
-            .implementation
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
-        let is_btn = cfg.kind == IndexerKind::BtnJsonRpc
-            || name_low.contains("broadcasthenet")
-            || name_low.contains("btn")
-            || impl_low.contains("broadcasthenet")
-            || impl_low.contains("btn")
-            || url_low.contains("broadcasthe.net");
+        let is_btn = is_btn_indexer_config(&cfg, meta.implementation.as_deref());
         let is_native_private = matches!(
             cfg.kind,
             IndexerKind::BtnJsonRpc
@@ -1810,24 +1887,7 @@ impl IndexerHub {
             || url_low.contains("exoticaz.to")
             || url_low.contains("animez.to");
         let use_no_proxy = is_private && cfg.ignore_env_proxy != Some(false);
-        let custom_proxy_http = cfg.proxy_url.as_deref().and_then(|purl| {
-            let trimmed = purl.trim();
-            if trimmed.is_empty() {
-                None
-            } else if let Err(reason) = validate_proxy_url(trimmed) {
-                warn!(indexer = %cfg.id, error = %reason, "rejected unsafe indexer proxy_url");
-                None
-            } else {
-                reqwest::Proxy::all(trimmed).ok().and_then(|p| {
-                    Client::builder()
-                        .proxy(p)
-                        .timeout(Duration::from_secs(20))
-                        .user_agent("Monarr/0.1.0")
-                        .build()
-                        .ok()
-                })
-            }
-        });
+        let custom_proxy_http = Self::custom_proxy_client(&cfg);
         let active_http =
             custom_proxy_http
                 .as_ref()
@@ -1842,7 +1902,30 @@ impl IndexerHub {
                 );
             }
         }
+        let (max_qph, reserve) = if is_btn {
+            btn_cap_and_reserve(&cfg)
+        } else {
+            let cap = cfg.max_queries_per_hour.unwrap_or(300).max(1);
+            let res = cfg
+                .interactive_reserve
+                .unwrap_or(30)
+                .min(cap.saturating_sub(1));
+            (cap, res)
+        };
+        let quota = if is_btn {
+            shared_btn_budget.unwrap_or_else(|| {
+                Arc::new(PersistentHourlyQuotaBudget::in_memory(
+                    "btn", max_qph, reserve,
+                ))
+            })
+        } else {
+            Arc::new(PersistentHourlyQuotaBudget::in_memory(
+                &cfg.id, max_qph, reserve,
+            ))
+        };
+
         let mut btn_rpc: Option<Arc<btn_rpc::BtnJsonRpcClient>> = None;
+        let mut client_enforces_quota = false;
         let client: Arc<dyn IndexerClient> = if let Some(yaml) =
             cfg.extra_params.get("cardigann_yaml")
         {
@@ -1869,11 +1952,13 @@ impl IndexerHub {
                     Arc::new(GazelleAdapter::new(cfg.clone(), active_http.clone()))
                 }
                 IndexerKind::BtnJsonRpc => {
-                    let c = Arc::new(btn_rpc::BtnJsonRpcClient::from_parts(
+                    let c = Arc::new(btn_rpc::BtnJsonRpcClient::from_parts_with_budget(
                         &cfg,
                         active_http.clone(),
+                        Arc::clone(&quota),
                     ));
                     btn_rpc = Some(Arc::clone(&c));
+                    client_enforces_quota = true;
                     c
                 }
                 IndexerKind::Ptp => {
@@ -1902,10 +1987,6 @@ impl IndexerHub {
                 }
             }
         };
-        let max_qph = cfg
-            .max_queries_per_hour
-            .unwrap_or(if is_btn { 150 } else { 300 });
-        let reserve = cfg.interactive_reserve.unwrap_or(30);
         let supported_kinds = infer_supported_kinds(&cfg.categories);
         let supported_id_schemes = if meta.supported_id_schemes.is_empty() {
             match cfg.kind {
@@ -1949,12 +2030,13 @@ impl IndexerHub {
         ManagedIndexer {
             bucket: TokenBucket::new(cfg.requests_per_minute, cfg.burst),
             breaker: CircuitBreaker::new(3, 30, 3600),
-            quota: HourlyQuotaBudget::new(max_qph, reserve),
+            quota,
             latency: telemetry::LatencyWindow::new(),
             capabilities,
             cfg,
             client,
             btn_rpc,
+            client_enforces_quota,
             source_app: meta.source_app,
             protocol: meta.protocol,
             privacy: meta.privacy,
@@ -1966,10 +2048,11 @@ impl IndexerHub {
         }
     }
 
-    fn build_static_managed(
+    fn build_static_managed_with_budget(
         http: &Client,
         http_no_proxy: &Client,
         configs: &[IndexerConfig],
+        shared_btn_budget: Option<Arc<PersistentHourlyQuotaBudget>>,
     ) -> Vec<ManagedIndexer> {
         configs
             .iter()
@@ -1980,6 +2063,11 @@ impl IndexerHub {
                     "torrent".to_string()
                 };
                 let categories_count = cfg.categories.len();
+                let btn_budget_arg = if is_btn_indexer_config(cfg, None) {
+                    shared_btn_budget.clone()
+                } else {
+                    None
+                };
                 Self::build_managed_indexer(
                     http,
                     http_no_proxy,
@@ -1995,6 +2083,7 @@ impl IndexerHub {
                         searchable: true,
                         supported_id_schemes: Vec::new(),
                     },
+                    btn_budget_arg,
                 )
             })
             .collect()
@@ -2004,6 +2093,7 @@ impl IndexerHub {
         http: &Client,
         http_no_proxy: &Client,
         entry: RuntimeIndexerEntry,
+        shared_btn_budget: Option<Arc<PersistentHourlyQuotaBudget>>,
     ) -> ManagedIndexer {
         let cfg = entry.cfg;
         let protocol = if cfg.kind == IndexerKind::Newznab {
@@ -2035,6 +2125,12 @@ impl IndexerHub {
             _ => None,
         };
         let categories_count = cfg.categories.len();
+        let impl_opt = entry.implementation.or(default_impl);
+        let btn_budget_arg = if is_btn_indexer_config(&cfg, impl_opt.as_deref()) {
+            shared_btn_budget
+        } else {
+            None
+        };
         Self::build_managed_indexer(
             http,
             http_no_proxy,
@@ -2043,13 +2139,14 @@ impl IndexerHub {
                 source_app: entry.source_app,
                 protocol,
                 privacy: entry.privacy.or(default_privacy),
-                implementation: entry.implementation.or(default_impl),
+                implementation: impl_opt,
                 preset_id: entry.preset_id,
                 categories_count,
                 stats: None,
                 searchable: true,
                 supported_id_schemes: Vec::new(),
             },
+            btn_budget_arg,
         )
     }
 
@@ -2519,6 +2616,7 @@ impl IndexerHub {
                     searchable: true,
                     supported_id_schemes,
                 },
+                None,
             ));
         }
 
@@ -2644,6 +2742,7 @@ impl IndexerHub {
                     searchable: false,
                     supported_id_schemes: Vec::new(),
                 },
+                None,
             ));
         }
 
@@ -2655,6 +2754,7 @@ impl IndexerHub {
     }
 
     pub async fn sync_from_arr(&self) -> Result<IndexerSyncReport> {
+        self.hydrate_btn_budget_from_db_if_needed().await;
         #[allow(clippy::type_complexity)]
         let prev_state: HashMap<
             String,
@@ -2662,7 +2762,7 @@ impl IndexerHub {
                 IndexerConfig,
                 TokenBucket,
                 CircuitBreaker,
-                HourlyQuotaBudget,
+                Arc<PersistentHourlyQuotaBudget>,
                 telemetry::LatencyWindow,
                 Option<Arc<btn_rpc::BtnJsonRpcClient>>,
             ),
@@ -2677,7 +2777,7 @@ impl IndexerHub {
                             m.cfg.clone(),
                             m.bucket.clone(),
                             m.breaker.clone(),
-                            m.quota.clone(),
+                            Arc::clone(&m.quota),
                             m.latency.clone(),
                             m.btn_rpc.clone(),
                         ),
@@ -2685,8 +2785,22 @@ impl IndexerHub {
                 })
                 .collect()
         };
-        let mut new_list =
-            Self::build_static_managed(&self.http, &self.http_no_proxy, &self.static_configs);
+        let static_btn_budget = if let Some(c) = self
+            .static_configs
+            .iter()
+            .find(|c| is_btn_indexer_config(c, None))
+        {
+            let (cap, reserve) = btn_cap_and_reserve(c);
+            Some(self.ensure_btn_budget(cap, reserve).await)
+        } else {
+            None
+        };
+        let mut new_list = Self::build_static_managed_with_budget(
+            &self.http,
+            &self.http_no_proxy,
+            &self.static_configs,
+            static_btn_budget,
+        );
         let mut sources = Vec::new();
         let mut errors = BTreeMap::new();
         let mut synced_count = 0usize;
@@ -2746,15 +2860,34 @@ impl IndexerHub {
             }
         }
 
-        for rt_entry in self.runtime_configs.read().await.values() {
+        let rt_entries: Vec<RuntimeIndexerEntry> = self
+            .runtime_configs
+            .read()
+            .await
+            .values()
+            .cloned()
+            .collect();
+        for rt_entry in rt_entries {
+            let shared_btn =
+                if is_btn_indexer_config(&rt_entry.cfg, rt_entry.implementation.as_deref()) {
+                    let (cap, reserve) = btn_cap_and_reserve(&rt_entry.cfg);
+                    Some(self.ensure_btn_budget(cap, reserve).await)
+                } else {
+                    None
+                };
             new_list.push(Self::build_runtime_managed(
                 &self.http,
                 &self.http_no_proxy,
-                rt_entry.clone(),
+                rt_entry,
+                shared_btn,
             ));
         }
         Self::retain_active_indexers(&mut new_list);
         for m in &mut new_list {
+            if is_btn_indexer_config(&m.cfg, m.implementation.as_deref()) && m.btn_rpc.is_none() {
+                let (cap, reserve) = btn_cap_and_reserve(&m.cfg);
+                m.quota = self.ensure_btn_budget(cap, reserve).await;
+            }
             if let Some((old_cfg, old_bucket, old_breaker, old_quota, old_latency, old_btn)) =
                 prev_state.get(&m.cfg.id)
             {
@@ -2768,12 +2901,19 @@ impl IndexerHub {
                 if old_cfg.max_queries_per_hour == m.cfg.max_queries_per_hour
                     && old_cfg.interactive_reserve == m.cfg.interactive_reserve
                 {
-                    m.quota = old_quota.clone();
+                    m.quota = Arc::clone(old_quota);
                 }
-                if m.cfg.kind == IndexerKind::BtnJsonRpc && old_cfg.api_key == m.cfg.api_key {
+                if m.cfg.kind == IndexerKind::BtnJsonRpc
+                    && old_cfg.api_key == m.cfg.api_key
+                    && old_cfg.max_queries_per_hour == m.cfg.max_queries_per_hour
+                    && old_cfg.interactive_reserve == m.cfg.interactive_reserve
+                {
                     if let Some(ref btn_arc) = old_btn {
-                        m.btn_rpc = Some(Arc::clone(btn_arc));
-                        m.client = Arc::clone(btn_arc) as Arc<dyn IndexerClient>;
+                        if Arc::ptr_eq(btn_arc.budget(), &m.quota) {
+                            m.btn_rpc = Some(Arc::clone(btn_arc));
+                            m.client = Arc::clone(btn_arc) as Arc<dyn IndexerClient>;
+                            m.client_enforces_quota = true;
+                        }
                     }
                 }
             }
@@ -2816,6 +2956,7 @@ impl IndexerHub {
     /// Hydrate circuit breakers from persisted `indexer_health.backoff_until` and `0029`
     /// `native_indexers` seeding/flaresolverr columns on startup or runtime reload.
     pub async fn hydrate_from_db(&self) -> Result<()> {
+        self.hydrate_btn_budget_from_db_if_needed().await;
         let health_rows = telemetry::list_indexer_health_telemetry(&self.db).await?;
         let health_map: HashMap<String, telemetry::IndexerHealthTelemetry> = health_rows
             .into_iter()
@@ -2894,7 +3035,15 @@ impl IndexerHub {
             .write()
             .await
             .insert(id.clone(), entry.clone());
-        let mut managed = Self::build_runtime_managed(&self.http, &self.http_no_proxy, entry);
+        let shared_btn_budget =
+            if is_btn_indexer_config(&entry.cfg, entry.implementation.as_deref()) {
+                let (cap, reserve) = btn_cap_and_reserve(&entry.cfg);
+                Some(self.ensure_btn_budget(cap, reserve).await)
+            } else {
+                None
+            };
+        let mut managed =
+            Self::build_runtime_managed(&self.http, &self.http_no_proxy, entry, shared_btn_budget);
 
         if let Ok(rows) = telemetry::list_indexer_health_telemetry(&self.db).await {
             if let Some(h) = rows.iter().find(|r| r.indexer_id == id) {
@@ -2904,13 +3053,18 @@ impl IndexerHub {
 
         let mut guard = self.indexers.write().await;
         if let Some(prev) = guard.iter().find(|m| m.cfg.id == id) {
-            if prev.cfg.kind == IndexerKind::BtnJsonRpc && prev.cfg.api_key == managed.cfg.api_key {
+            if prev.cfg.max_queries_per_hour == managed.cfg.max_queries_per_hour
+                && prev.cfg.interactive_reserve == managed.cfg.interactive_reserve
+                && Arc::ptr_eq(&prev.quota, &managed.quota)
+                && prev.cfg.kind == IndexerKind::BtnJsonRpc
+                && prev.cfg.api_key == managed.cfg.api_key
+            {
                 if let Some(ref btn_arc) = prev.btn_rpc {
                     managed.btn_rpc = Some(Arc::clone(btn_arc));
                     managed.client = Arc::clone(btn_arc) as Arc<dyn IndexerClient>;
+                    managed.client_enforces_quota = true;
                 }
             }
-            managed.quota = prev.quota.clone();
             managed.latency = prev.latency.clone();
         }
         guard.retain(|m| m.cfg.id != id);
@@ -3137,6 +3291,7 @@ impl IndexerHub {
     }
 
     pub async fn list_status(&self) -> Vec<IndexerStatusView> {
+        self.hydrate_btn_budget_from_db_if_needed().await;
         let health_map: HashMap<String, telemetry::IndexerHealthTelemetry> =
             telemetry::list_indexer_health_telemetry(&self.db)
                 .await
@@ -3234,7 +3389,7 @@ impl IndexerHub {
                     domain: download::extract_domain(&m.cfg.url),
                     hunt_enabled: m.capabilities.hunt_enabled,
                     supported_id_schemes,
-                    hourly_quota: Some(m.quota.quota_view()),
+                    hourly_quota: Some(hourly_quota_view(&m.quota)),
                     seed_ratio: m.cfg.seed_ratio.or_else(|| nt.and_then(|n| n.seed_ratio)),
                     seed_time_mins: m
                         .cfg
@@ -3429,12 +3584,13 @@ impl IndexerHub {
 
     /// Deep Prowlarr-style intent-aware fan-out search.
     /// Enforces per-indexer `TokenBucket`, `CircuitBreaker`, capability kind/category matching,
-    /// and `HourlyQuotaBudget` interactive reserve so `BacklogHunt` yields before starving interactive searches.
+    /// and `PersistentHourlyQuotaBudget` interactive reserve so `BacklogHunt` yields before starving interactive searches.
     pub async fn search_with_intent(
         &self,
         query: &SearchQuery,
         intent: IndexerSearchIntent,
     ) -> FanoutSearchReport {
+        self.hydrate_btn_budget_from_db_if_needed().await;
         enum IndexerTaskOutcome {
             Ok(Vec<ReleaseCandidate>),
             Failed(String),
@@ -3446,9 +3602,11 @@ impl IndexerHub {
             url: String,
             proxy_url: Option<String>,
             client: Arc<dyn IndexerClient>,
+            btn_rpc: Option<Arc<btn_rpc::BtnJsonRpcClient>>,
+            client_enforces_quota: bool,
             bucket: TokenBucket,
             breaker: CircuitBreaker,
-            quota: HourlyQuotaBudget,
+            quota: Arc<PersistentHourlyQuotaBudget>,
             latency: telemetry::LatencyWindow,
         }
 
@@ -3488,9 +3646,11 @@ impl IndexerHub {
                     url: m.cfg.url.clone(),
                     proxy_url: m.cfg.proxy_url.clone(),
                     client: Arc::clone(&m.client),
+                    btn_rpc: m.btn_rpc.clone(),
+                    client_enforces_quota: m.client_enforces_quota,
                     bucket: m.bucket.clone(),
                     breaker: m.breaker.clone(),
-                    quota: m.quota.clone(),
+                    quota: Arc::clone(&m.quota),
                     latency: m.latency.clone(),
                 });
             }
@@ -3503,6 +3663,8 @@ impl IndexerHub {
             let target_url = target.url;
             let target_proxy = target.proxy_url;
             let client = target.client;
+            let btn_rpc = target.btn_rpc;
+            let client_enforces_quota = target.client_enforces_quota;
             let bucket = target.bucket;
             let breaker = target.breaker;
             let quota = target.quota;
@@ -3542,13 +3704,22 @@ impl IndexerHub {
                         )),
                     );
                 }
-                if let Err(msg) = quota.try_acquire(intent) {
-                    return (id, IndexerTaskOutcome::Failed(msg));
+                if !client_enforces_quota {
+                    if let Err(msg) = quota.try_acquire(intent).await {
+                        return (id, IndexerTaskOutcome::Failed(msg));
+                    }
                 }
 
                 let started = Instant::now();
-                let outcome =
-                    tokio::time::timeout(Duration::from_secs(15), client.search(&q)).await;
+                let outcome = if let Some(ref btn) = btn_rpc {
+                    tokio::time::timeout(
+                        Duration::from_secs(15),
+                        btn.search_with_intent(&q, intent),
+                    )
+                    .await
+                } else {
+                    tokio::time::timeout(Duration::from_secs(15), client.search(&q)).await
+                };
                 let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
                 latency.record(elapsed_ms);
 
@@ -3714,6 +3885,7 @@ impl IndexerHub {
     }
 
     pub async fn remaining_hourly_quota(&self, indexer_id: &str) -> Option<u32> {
+        self.hydrate_btn_budget_from_db_if_needed().await;
         let guard = self.indexers.read().await;
         guard
             .iter()
@@ -5071,17 +5243,37 @@ mod tests {
         assert_eq!(parsed[0].size_bytes, 4_294_967_296);
     }
 
-    #[test]
-    fn hourly_quota_budget_recovers_from_poisoned_mutex() {
-        let budget = HourlyQuotaBudget::new(10, 2);
-        let ts = Arc::clone(&budget.timestamps);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = ts.lock().unwrap();
-            panic!("poison hourly quota lock");
-        }));
+    #[tokio::test]
+    async fn persistent_hourly_quota_budget_persists_across_hub_and_rejects_unconfigured_or_bad_ssrf_urls(
+    ) {
+        let db = Database::open_in_memory().unwrap();
+        let hub = IndexerHub::from_configs(&[], db.clone(), EventBus::default()).unwrap();
+        hub.upsert_runtime_indexer(IndexerConfig {
+            id: "btn-rpc".into(),
+            name: "BTN".into(),
+            kind: IndexerKind::BtnJsonRpc,
+            url: "https://api.broadcasthe.net/".into(),
+            api_key: Some(SecretString::new("btn_secret_key")),
+            max_queries_per_hour: Some(10),
+            interactive_reserve: Some(2),
+            ..Default::default()
+        })
+        .await;
+        let budget = hub.btn_quota_budget().await.unwrap();
         assert_eq!(budget.remaining(), 10);
-        assert!(budget.try_acquire(IndexerSearchIntent::Interactive).is_ok());
-        assert_eq!(budget.remaining(), 9);
+        assert_eq!(
+            budget
+                .try_acquire(IndexerSearchIntent::Interactive)
+                .await
+                .unwrap(),
+            9
+        );
+        assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(9));
+
+        // SSRF guard rejects IPv4-mapped metadata and port 0.
+        assert!(validate_indexer_url("http://[::ffff:169.254.169.254]/", "s1").is_err());
+        assert!(validate_indexer_url("http://127.0.0.1:0/", "s2").is_err());
+        assert!(validate_proxy_url("socks5://[::ffff:169.254.169.254]:1080").is_err());
     }
 
     #[tokio::test]
@@ -5992,5 +6184,308 @@ mod tests {
             snap.cfg.extra_params.get("pid").map(String::as_str),
             Some("raw-avz-pid-secret")
         );
+    }
+
+    #[tokio::test]
+    async fn btn_quota_shared_across_hub_direct_and_racer_no_double_count_and_no_jsonrpc2() {
+        use axum::{
+            http::StatusCode,
+            routing::{get, post},
+            Json, Router,
+        };
+        use monarr_core::BtnTorrentIdResolver;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
+        let rpc_calls_c = Arc::clone(&rpc_calls);
+        let saw_jsonrpc2 = Arc::new(AtomicBool::new(false));
+        let saw_jsonrpc2_c = Arc::clone(&saw_jsonrpc2);
+
+        let sample_torrent = b"d8:announce19:http://tr.test/ann4:infod4:name4:btnee".to_vec();
+        let sample_torrent_c = sample_torrent.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dl_url = format!("http://{addr}/torrents.php?action=download&id=9116");
+
+        let app = Router::new()
+            .route(
+                "/",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let calls = Arc::clone(&rpc_calls_c);
+                    let saw2 = Arc::clone(&saw_jsonrpc2_c);
+                    let dl = dl_url.clone();
+                    async move {
+                        calls.fetch_add(1, AtomicOrdering::SeqCst);
+                        if body.get("jsonrpc").is_some() {
+                            saw2.store(true, AtomicOrdering::SeqCst);
+                        }
+                        assert!(body.get("jsonrpc").is_none());
+                        assert!(body
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty()));
+                        Json(serde_json::json!({
+                            "id": body["id"],
+                            "result": {
+                                "results": "1",
+                                "torrents": {
+                                    "9116": {
+                                        "TorrentID": 9116,
+                                        "GroupID": 100,
+                                        "Series": "Severance",
+                                        "ReleaseName": "Severance.S02E01.1080p",
+                                        "DownloadURL": dl,
+                                        "Size": 2_000_000_000u64,
+                                        "Seeders": 50,
+                                        "Leechers": 2
+                                    }
+                                }
+                            },
+                            "error": null
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/torrents.php",
+                get(move || {
+                    let b = sample_torrent_c.clone();
+                    async move { (StatusCode::OK, b) }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db_path = std::env::temp_dir().join(format!("monarr-btn-quota-{}.db", Uuid::new_v4()));
+        struct DbFileCleanup(std::path::PathBuf);
+        impl Drop for DbFileCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+                let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+            }
+        }
+        let _cleanup = DbFileCleanup(db_path.clone());
+
+        let btn_cfg = IndexerConfig {
+            id: "btn-rpc".into(),
+            name: "BroadcastheNet".into(),
+            kind: IndexerKind::BtnJsonRpc,
+            url: format!("http://{addr}/"),
+            api_key: Some(SecretString::new("btn_secret_key_012345")),
+            enabled: true,
+            requests_per_minute: 600,
+            burst: 50,
+            priority: 1,
+            categories: vec![5000],
+            max_queries_per_hour: Some(5),
+            interactive_reserve: Some(2),
+            hunt_enabled: true,
+            ignore_env_proxy: Some(true),
+            ..Default::default()
+        };
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            let hub = IndexerHub::from_configs(&[], db, EventBus::default()).unwrap();
+            hub.upsert_runtime_indexer(btn_cfg.clone()).await;
+
+            // 1. Hub interactive search: consumes 1 slot (not 2!).
+            let r1 = hub
+                .search_with_intent(
+                    &SearchQuery {
+                        tvdb_id: Some(371980),
+                        season: Some(2),
+                        episode: Some(1),
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::Interactive,
+                )
+                .await;
+            assert_eq!(r1.results.len(), 1);
+            assert_eq!(rpc_calls.load(AtomicOrdering::SeqCst), 1);
+            assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(4));
+
+            // 2. Hub BacklogHunt forwards BacklogHunt intent (consumes 2nd and 3rd slots, then yields at reserve=2).
+            let r2 = hub
+                .search_with_intent(
+                    &SearchQuery {
+                        tvdb_id: Some(371981),
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::BacklogHunt,
+                )
+                .await;
+            assert_eq!(r2.results.len(), 1);
+            assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(3));
+
+            let r3 = hub
+                .search_with_intent(
+                    &SearchQuery {
+                        tvdb_id: Some(371982),
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::BacklogHunt,
+                )
+                .await;
+            assert_eq!(r3.results.len(), 1);
+            assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(2));
+
+            let r4_yielded = hub
+                .search_with_intent(
+                    &SearchQuery {
+                        tvdb_id: Some(371983),
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::BacklogHunt,
+                )
+                .await;
+            assert!(r4_yielded.results.is_empty());
+            assert!(r4_yielded
+                .errors
+                .get("btn-rpc")
+                .is_some_and(|e| e.contains("yielded")));
+            assert_eq!(rpc_calls.load(AtomicOrdering::SeqCst), 3);
+
+            // 3. Direct BtnJsonRpcClient call (Guardian/Horizon/CrossSeed style) shares same ledger!
+            let btn_client = hub.btn_rpc_client().unwrap();
+            btn_client
+                .get_torrents(
+                    &btn_rpc::BtnSearchFilter {
+                        series: Some("DirectShow".into()),
+                        ..Default::default()
+                    },
+                    1,
+                    0,
+                    IndexerSearchIntent::Interactive,
+                )
+                .await
+                .unwrap();
+            assert_eq!(rpc_calls.load(AtomicOrdering::SeqCst), 4);
+            assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(1));
+
+            // 4. RacerAnnounce via BtnTorrentIdResolver (Racer style) + torrent fetch uses 1 slot total (no double-count!).
+            use monarr_core::AnnounceDownloadResolver;
+            let fetched = hub
+                .fetch_announced_torrent_bytes("irc://btn/torrent/9116", DEFAULT_MAX_TORRENT_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(fetched.bytes, sample_torrent);
+            assert_eq!(rpc_calls.load(AtomicOrdering::SeqCst), 5);
+            assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(0));
+
+            let statuses = hub.list_status().await;
+            let qv = statuses[0].hourly_quota.as_ref().unwrap();
+            assert_eq!((qv.used, qv.cap, qv.interactive_reserve), (5, 5, 2));
+
+            // 5. Exhausted quota blocks subsequent RacerAnnounce via BtnTorrentIdResolver (uncached id).
+            let exhausted_err = btn_client.resolve_btn_torrent_id("9117").await.unwrap_err();
+            assert!(exhausted_err.to_string().contains("exhausted"));
+            assert_eq!(rpc_calls.load(AtomicOrdering::SeqCst), 5);
+        }
+
+        // 6. Restart with same DB path preserves 5/5 exhausted BTN quota across static or runtime hub reload.
+        {
+            let db2 = Database::open(&db_path).unwrap();
+            let hub2 = IndexerHub::from_configs(&[btn_cfg], db2, EventBus::default()).unwrap();
+            assert_eq!(hub2.remaining_hourly_quota("btn-rpc").await, Some(0));
+            let statuses2 = hub2.list_status().await;
+            assert_eq!(statuses2[0].hourly_quota.as_ref().unwrap().used, 5);
+            let r_after_restart = hub2
+                .search_with_intent(
+                    &SearchQuery {
+                        tvdb_id: Some(371984),
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::Interactive,
+                )
+                .await;
+            assert!(r_after_restart.results.is_empty());
+            assert_eq!(rpc_calls.load(AtomicOrdering::SeqCst), 5);
+        }
+        assert!(!saw_jsonrpc2.load(AtomicOrdering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn ssrf_redirect_and_unresolvable_dns_fail_closed_in_download_pipeline() {
+        use axum::{response::Redirect, routing::get, Router};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/redir_imds",
+                get(|| async { Redirect::temporary("http://169.254.169.254/latest/meta-data") }),
+            )
+            .route(
+                "/redir_mapped_imds",
+                get(|| async { Redirect::temporary("http://[::ffff:169.254.169.254]/latest") }),
+            )
+            .route(
+                "/redir_alibaba_imds",
+                get(|| async { Redirect::temporary("http://100.100.100.200/latest/meta-data") }),
+            )
+            .route(
+                "/redir_localhost",
+                get(|| async { Redirect::temporary("http://localhost:9999/secret.torrent") }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfgs = vec![IndexerConfig {
+            id: "lan-src".into(),
+            name: "LAN Source".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}"),
+            enabled: true,
+            ..Default::default()
+        }];
+        let hub = IndexerHub::from_configs(
+            &cfgs,
+            Database::open_in_memory().unwrap(),
+            EventBus::default(),
+        )
+        .unwrap();
+
+        for path in [
+            "/redir_imds",
+            "/redir_mapped_imds",
+            "/redir_alibaba_imds",
+            "/redir_localhost",
+        ] {
+            let err = hub
+                .download_torrent_bytes(
+                    Some("lan-src"),
+                    &format!("http://{addr}{path}"),
+                    DEFAULT_MAX_TORRENT_BYTES,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected SSRF policy rejection for {path}, got {err:?}"
+            );
+        }
+
+        // Direct non-configured targets (including cloud metadata, localhost, and unresolvable DNS) fail closed.
+        for bad_url in [
+            "http://127.0.0.1:9999/unregistered.torrent",
+            "http://localhost:9999/unregistered.torrent",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://[::ffff:169.254.169.254]/latest",
+            "http://nonexistent.invalid/missing.torrent",
+        ] {
+            assert!(
+                hub.download_torrent_bytes(None, bad_url, DEFAULT_MAX_TORRENT_BYTES)
+                    .await
+                    .is_err(),
+                "expected fail-closed error for {bad_url}"
+            );
+        }
     }
 }

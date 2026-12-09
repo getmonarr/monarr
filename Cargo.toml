@@ -7,7 +7,6 @@ members = [
     "crates/monarr-kernel",
     "crates/monarr-indexers",
     "crates/monarr-metainfo",
-    "crates/monarr-bt",
     "crates/monarr-clients",
     "crates/monarr-usenet",
     "crates/monarr-scoring",
@@ -23,26 +22,23 @@ members = [
     "crates/monarr-livetv",
     "crates/monarr-plex",
     "crates/monarr-transition",
-    "crates/monarr-qbit-compat",
     "crates/monarr-web",
     "crates/monarr-mcp",
-    "crates/monarr-capmail",
     "bin/monarr",
-    "bin/monarr-bt",
 ]
 exclude = ["crates/monarr-ui"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 authors = ["Monarr Contributors"]
 repository = "https://github.com/getmonarr/monarr"
 homepage = "https://github.com/getmonarr/monarr"
 documentation = "https://github.com/getmonarr/monarr#documentation-map"
 readme = "README.md"
-description = "Single-binary modular Rust *arr, BitTorrent, media server, and MCP control plane"
+description = "Single-binary modular Rust *arr, deep qBittorrent fleet, media server, and MCP control plane"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -58,7 +54,6 @@ monarr-storage = { path = "crates/monarr-storage" }
 monarr-kernel = { path = "crates/monarr-kernel" }
 monarr-indexers = { path = "crates/monarr-indexers" }
 monarr-metainfo = { path = "crates/monarr-metainfo" }
-monarr-bt = { path = "crates/monarr-bt", default-features = false }
 monarr-clients = { path = "crates/monarr-clients" }
 monarr-usenet = { path = "crates/monarr-usenet" }
 monarr-scoring = { path = "crates/monarr-scoring" }
@@ -74,10 +69,8 @@ monarr-mediaserver = { path = "crates/monarr-mediaserver" }
 monarr-livetv = { path = "crates/monarr-livetv" }
 monarr-plex = { path = "crates/monarr-plex" }
 monarr-transition = { path = "crates/monarr-transition" }
-monarr-qbit-compat = { path = "crates/monarr-qbit-compat" }
 monarr-web = { path = "crates/monarr-web" }
 monarr-mcp = { path = "crates/monarr-mcp" }
-monarr-capmail = { path = "crates/monarr-capmail" }
 
 # Async runtime & networking
 tokio = { version = "1", features = ["full"] }
@@ -108,7 +101,7 @@ fancy-regex = "0.14"
 encoding_rs = "0.8"
 
 # Database & storage
-rusqlite = { version = "0.32", features = ["bundled", "chrono", "serde_json"] }
+rusqlite = { version = "0.32", features = ["bundled", "chrono", "serde_json", "backup"] }
 rustix = { version = "1", features = ["fs"] }
 reflink-copy = "0.1"
 walkdir = "2"
@@ -148,9 +141,6 @@ opt-level = "s"
 lto = "thin"
 strip = "symbols"
 panic = "abort"
-
-[profile.release.package.monarr-bt]
-opt-level = 3
 
 [profile.release.package.sha1]
 opt-level = 3

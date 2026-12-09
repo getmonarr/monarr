@@ -303,7 +303,7 @@ pub fn analyze_topology(discovery: &DiscoveryReport) -> TopologyReport {
                 strict_whitelist: true,
                 forced_backend,
                 reason: format!(
-                    "Strict-whitelist private tracker '{dom}' automatically pinned to external {forced_backend} (native_bt blocked by default)"
+                    "Strict-whitelist private tracker '{dom}' automatically pinned to verified external {forced_backend}"
                 ),
             });
         }

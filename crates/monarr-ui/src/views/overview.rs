@@ -1,17 +1,17 @@
 use crate::api::{
-    api_get, arr_field, b_field, f_field, fmt_speed, format_event_summary, get_stored, i_field,
-    s_field, schedule_date_str, schedule_detail_str, set_stored, url_encode,
+    api_get, arr_field, b_field, f_field, fmt_fixed1, fmt_speed, format_event_summary, get_stored,
+    i_field, s_field, schedule_date_str, schedule_detail_str, set_stored, url_encode,
 };
+use crate::components::dom::*;
 use crate::components::icons::IconKind;
 use crate::components::modals::{incident_has_pr, is_reviewable_pr};
-use crate::state::{AppState, OpsTab, PipelineTab, Route, SettingsTab};
-use crate::views::schedule::kit::*;
+use crate::json_lite::{json, Value};
+use crate::state::{AppState, LibraryTab, OpsTab, PipelineTab, Route, SettingsTab};
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
 
-#[component]
-pub fn OverviewView() -> impl IntoView {
+#[inline(never)]
+pub fn overview_view() -> AnyView {
     let app = expect_context::<AppState>();
     let readiness = RwSignal::new(Value::Null);
     let transition_status = RwSignal::new(Value::Null);
@@ -142,14 +142,14 @@ pub fn OverviewView() -> impl IntoView {
             return;
         }
         spawn_local(async move {
-            match api_get(&format!(
-                "/api/v1/scoring/explain?title={}",
-                url_encode(&raw)
+            match api_get(&crate::api::fmt_pre(
+                "/api/v1/scoring/explain?title=",
+                &(url_encode(&raw)),
             ))
             .await
             {
                 Ok(v) => scorer_out.set(v),
-                Err(e) => app.toast("danger", format!("Scorer error: {e}")),
+                Err(e) => app.toast("danger", crate::api::fmt_pre("Scorer error: ", &(e))),
             }
         });
     };
@@ -195,7 +195,7 @@ pub fn OverviewView() -> impl IntoView {
                 )
             } else {
                 let lbl = if tx_score > 0 {
-                    format!("{} · {}% parity", tx_phase.replace('_', " "), tx_score)
+                    crate::api::sbuf!(tx_phase.replace('_', " "), " · ", tx_score, "% parity")
                 } else {
                     tx_phase.replace('_', " ")
                 };
@@ -262,8 +262,9 @@ pub fn OverviewView() -> impl IntoView {
                             span_kids(
                                 "",
                                 vec![
-                                    strong_t(format!(
-                                        "{pending_prunes} Guardian prune proposal(s)"
+                                    strong_t(crate::api::fmt_suf(
+                                        &(pending_prunes),
+                                        " Guardian prune proposal(s)",
                                     )),
                                     text(" awaiting manual approval."),
                                 ],
@@ -292,27 +293,31 @@ pub fn OverviewView() -> impl IntoView {
                 kpi_card(
                     "Catalog Library",
                     lib_total.to_string(),
-                    format!("{tv_cnt} series · {mv_cnt} movies"),
+                    crate::api::sbuf!(tv_cnt, " series · ", mv_cnt, " movies"),
                 ),
                 kpi_card(
                     "Active Pipeline",
                     xfer_total.to_string(),
-                    format!(
-                        "↓ {} · ↑ {} · {xfer_active} active",
+                    crate::api::sbuf!(
+                        "↓ ",
                         fmt_speed(dl),
-                        fmt_speed(ul)
+                        " · ↑ ",
+                        fmt_speed(ul),
+                        " · ",
+                        xfer_active,
+                        " active"
                     ),
                 ),
                 kpi_card(
                     "HnR Protected",
                     prot_total.to_string(),
-                    format!("{hnr} HnR · {bonus} bonus · {tag} tag"),
+                    crate::api::sbuf!(hnr, " HnR · ", bonus, " bonus · ", tag, " tag"),
                 ),
                 kpi_card(
                     "Indexers & Footprint",
-                    format!("{idx_ok}/{idx_tot}"),
+                    crate::api::sbuf!(idx_ok, "/", idx_tot),
                     if rss_mib > 0.0 {
-                        format!("RSS {rss_mib:.1} MiB")
+                        crate::api::fmt_wrap("RSS ", &(fmt_fixed1(rss_mib)), " MiB")
                     } else {
                         "All probes nominal".to_string()
                     },
@@ -340,7 +345,7 @@ pub fn OverviewView() -> impl IntoView {
             dyn_v(move || {
                 let rd = readiness.get();
                 if rd.is_null() {
-                    return el_s("skeleton", "height:48px;", vec![]);
+                    return el("skeleton h-48", vec![]);
                 }
                 let checks = arr_field(&rd, &["checks", "items"]).to_vec();
                 let is_check_ok = |c: &Value| {
@@ -361,16 +366,16 @@ pub fn OverviewView() -> impl IntoView {
                     "info"
                 };
                 let overall_lbl = if total_cnt > 0 && ok_cnt == total_cnt {
-                    format!("Ready ({ok_cnt}/{total_cnt})")
+                    crate::api::sbuf!("Ready (", ok_cnt, "/", total_cnt, ")")
                 } else if total_cnt > 0 {
-                    format!("{ok_cnt}/{total_cnt} Passing")
+                    crate::api::sbuf!(ok_cnt, "/", total_cnt, " Passing")
                 } else {
                     "Checking".to_string()
                 };
                 let summary_txt = if !mode_str.is_empty() && rss_mib > 0.0 {
-                    format!("Mode: {mode_str} · RSS {rss_mib:.1} MiB")
+                    crate::api::sbuf!("Mode: ", mode_str, " · RSS ", fmt_fixed1(rss_mib), " MiB")
                 } else if !mode_str.is_empty() {
-                    format!("Mode: {mode_str}")
+                    crate::api::fmt_pre("Mode: ", &(mode_str))
                 } else {
                     s_field(&rd, &["summary"]).to_string()
                 };
@@ -398,7 +403,7 @@ pub fn OverviewView() -> impl IntoView {
                         };
                         let detail = s_field(&c, &["detail", "message"]).to_string();
                         subbox_row(
-                            div_ts("", "font-weight:600;font-size:13px;", name),
+                            div_t("fw-600 fs-13", name),
                             detail,
                             status_badge(tone, badge_lbl.to_string()),
                         )
@@ -432,12 +437,14 @@ pub fn OverviewView() -> impl IntoView {
                 let title = s_field(&s, &["title", "grandparent_title"]).to_string();
                 let user = s_field(&s, &["user", "username"]).to_string();
                 let state = s_field(&s, &["state", "player_state"]).to_string();
-                el_s(
-                    "subbox",
-                    "min-width:220px;",
+                el(
+                    "subbox mw-220",
                     vec![
-                        div_ts("sensitive-text", "font-weight:600;", title),
-                        div_t("field-hint sensitive-text", format!("{user} · {state}")),
+                        div_t("sensitive-text fw-600", title),
+                        div_t(
+                            "field-hint sensitive-text",
+                            crate::api::sbuf!(user, " · ", state),
+                        ),
                     ],
                 )
             })
@@ -466,7 +473,7 @@ pub fn OverviewView() -> impl IntoView {
                 "Upcoming Airs & Releases",
                 "Next monitored episodes and movie milestones",
                 vec![btn("btn sm", "Open Schedule", move || {
-                    app.navigate(Route::Schedule)
+                    app.navigate(Route::Library(LibraryTab::Schedule))
                 })],
             ),
             dyn_v(move || {
@@ -484,7 +491,7 @@ pub fn OverviewView() -> impl IntoView {
                         let sub = schedule_detail_str(&it);
                         let date = schedule_date_str(&it);
                         subbox_row(
-                            div_ts("trunc sensitive-text", "font-weight:600;", title),
+                            div_t("trunc sensitive-text fw-600", title),
                             sub,
                             span_t("badge mono", date),
                         )
@@ -498,7 +505,7 @@ pub fn OverviewView() -> impl IntoView {
     let scorer_input = view! {
         <input
             type="text"
-            style="flex:1;"
+            class="f-1"
             placeholder="Severance.S02E01.2160p.WEB-DL.DDP5.1.Atmos.DV-NTb"
             prop:value=move || scorer_in.get()
             on:input=move |ev| scorer_in.set(event_target_value(&ev))
@@ -541,10 +548,19 @@ pub fn OverviewView() -> impl IntoView {
                             div_t("card-title", "Active Stack & Live Events".to_string()),
                             dyn_v(move || {
                                 let ws = app.ws_state.get();
-                                status_badge(
-                                    if ws == "live" { "ok" } else { "warn" },
-                                    format!("WS: {ws}"),
-                                )
+                                if ws.is_live() {
+                                    status_badge(ws.badge_tone(), ws.label())
+                                } else {
+                                    el(
+                                        "flex g-4",
+                                        vec![
+                                            status_badge(ws.badge_tone(), ws.label()),
+                                            btn("btn xs", "Reconnect", move || {
+                                                crate::api::reconnect_events_ws(app)
+                                            }),
+                                        ],
+                                    )
+                                }
                             }),
                         ],
                     ),
@@ -614,7 +630,7 @@ pub fn OverviewView() -> impl IntoView {
                         let status_txt = if status == "pr_merged" {
                             "Merged · awaiting deploy".to_string()
                         } else {
-                            format!("Status: {status}")
+                            crate::api::fmt_pre("Status: ", &(status))
                         };
                         let mut info_kids = vec![strong_t(title)];
                         if !detail.is_empty() {
@@ -630,7 +646,7 @@ pub fn OverviewView() -> impl IntoView {
                         el(
                             banner_cls,
                             vec![
-                                el_s("", "min-width:0;flex:1;", info_kids),
+                                el("mw-0 f-1", info_kids),
                                 el(
                                     "flex",
                                     vec![
@@ -672,7 +688,9 @@ pub fn OverviewView() -> impl IntoView {
                             if filt == "all" {
                                 return true;
                             }
-                            let raw = serde_json::to_string(e).unwrap_or_default().to_lowercase();
+                            let raw = crate::json_lite::to_string(e)
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
                             raw.contains(&filt)
                         })
                         .take(80)
@@ -694,9 +712,8 @@ pub fn OverviewView() -> impl IntoView {
                             el(
                                 "event-row",
                                 vec![
-                                    el_s(
-                                        "flex",
-                                        "min-width:0;flex:1;",
+                                    el(
+                                        "flex mw-0 f-1",
                                         vec![
                                             span_t("badge", kind),
                                             span_t("trunc sensitive-text", summary),

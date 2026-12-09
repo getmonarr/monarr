@@ -27,6 +27,7 @@ use tracing::{debug, error, info, warn};
 pub const IRC_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const IRC_PING_INTERVAL: Duration = Duration::from_secs(60);
 pub const IRC_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+pub const MAX_IRC_LINE_BYTES: usize = 16 * 1024;
 pub const MAX_CHANNEL_HISTORY_KEYS: usize = 256;
 pub const MAX_CHANNEL_HISTORY_LINES: usize = 50;
 const IRC_POST_AUTH_JOIN_DELAY: Duration = Duration::from_secs(1);
@@ -1114,6 +1115,96 @@ where
     result
 }
 
+struct BoundedIrcLineReader<R> {
+    reader: BufReader<R>,
+    buf: Vec<u8>,
+    max_bytes: usize,
+    discarding_oversized: bool,
+}
+
+impl<R: AsyncRead + Unpin> BoundedIrcLineReader<R> {
+    fn new(read_half: R, max_bytes: usize) -> Self {
+        let cap = max_bytes.max(1);
+        Self {
+            reader: BufReader::new(read_half),
+            buf: Vec::with_capacity(cap.min(1024)),
+            max_bytes: cap,
+            discarding_oversized: false,
+        }
+    }
+
+    /// Cancel-safe bounded IRC line reader: enforces `max_bytes` per line (draining any
+    /// oversized line through the next `\n` without unbounded buffering) and decodes with
+    /// `String::from_utf8_lossy` so Latin-1/CP1252 bytes never disconnect the IRC session.
+    async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        loop {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                if self.discarding_oversized {
+                    self.discarding_oversized = false;
+                    self.buf.clear();
+                    return Ok(None);
+                }
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(decode_irc_line_lossy(&mut self.buf)));
+            }
+
+            if let Some(nl_idx) = available.iter().position(|&b| b == b'\n') {
+                let to_consume = nl_idx + 1;
+                if self.discarding_oversized {
+                    self.reader.consume(to_consume);
+                    self.discarding_oversized = false;
+                    self.buf.clear();
+                    continue;
+                }
+                let line_chunk = &available[..nl_idx];
+                let effective_chunk = line_chunk.strip_suffix(b"\r").unwrap_or(line_chunk);
+                if self.buf.len().saturating_add(effective_chunk.len()) > self.max_bytes {
+                    self.reader.consume(to_consume);
+                    self.buf.clear();
+                    warn!(
+                        max_bytes = self.max_bytes,
+                        "discarded oversized IRC line exceeding byte cap"
+                    );
+                    continue;
+                }
+                self.buf.extend_from_slice(effective_chunk);
+                self.reader.consume(to_consume);
+                return Ok(Some(decode_irc_line_lossy(&mut self.buf)));
+            }
+
+            let chunk_len = available.len();
+            if self.discarding_oversized {
+                self.reader.consume(chunk_len);
+                continue;
+            }
+            if self.buf.len().saturating_add(chunk_len) > self.max_bytes {
+                self.reader.consume(chunk_len);
+                self.buf.clear();
+                self.discarding_oversized = true;
+                warn!(
+                    max_bytes = self.max_bytes,
+                    "IRC line exceeded byte cap; draining bytes until newline"
+                );
+                continue;
+            }
+            self.buf.extend_from_slice(available);
+            self.reader.consume(chunk_len);
+        }
+    }
+}
+
+fn decode_irc_line_lossy(buf: &mut Vec<u8>) -> String {
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let decoded = String::from_utf8_lossy(buf).into_owned();
+    buf.clear();
+    decoded
+}
+
 async fn send_channel_join<W: AsyncWrite + Unpin>(
     write_half: &mut W,
     raw_chan: &str,
@@ -1151,7 +1242,7 @@ where
     let safe_nick = sanitize_irc_field(net.nick.trim());
 
     let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut lines = BufReader::new(read_half).lines();
+    let mut lines = BoundedIrcLineReader::new(read_half, MAX_IRC_LINE_BYTES);
 
     let effective_sasl = match spec.sasl_mechanism {
         SaslMechanism::Plain if net.sasl_username.is_some() && net.sasl_password.is_some() => {
@@ -1782,5 +1873,40 @@ where
                 channel_history.push(hist_key, hist_entry);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_irc_line_reader_handles_latin1_and_discards_oversized_lines() {
+        let mut wire = Vec::new();
+        // Line 1: valid Latin-1 / CP1252 non-UTF-8 bytes (0xE9 = 'é', 0xA9 = '©') with CRLF.
+        wire.extend_from_slice(b":bot!b@h PRIVMSG #ann :Caf\xe9 \xa9 2026\r\n");
+        // Line 2: oversized line (> 64 bytes cap) must be discarded cleanly without OOM.
+        wire.extend(std::iter::repeat_n(b'A', 128));
+        wire.extend_from_slice(b"\r\n");
+        // Line 3: normal line immediately following oversized line must be preserved.
+        wire.extend_from_slice(b"PING :keepalive-ok\r\n");
+        // Line 4: trailing line without final LF at EOF.
+        wire.extend_from_slice(b"NOTICE * :eof-line");
+
+        let mut reader = BoundedIrcLineReader::new(wire.as_slice(), 64);
+
+        let l1 = reader.next_line().await.unwrap().unwrap();
+        assert!(
+            l1.contains("Caf\u{FFFD}") && l1.contains("2026"),
+            "got {l1}"
+        );
+
+        let l2 = reader.next_line().await.unwrap().unwrap();
+        assert_eq!(l2, "PING :keepalive-ok");
+
+        let l3 = reader.next_line().await.unwrap().unwrap();
+        assert_eq!(l3, "NOTICE * :eof-line");
+
+        assert!(reader.next_line().await.unwrap().is_none());
     }
 }

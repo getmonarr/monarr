@@ -1,15 +1,16 @@
 use crate::api::{
     api_delete, api_get, api_post, api_put, arr_field, b_field, copy_to_clipboard, f_field,
-    format_event_summary, i_field, s_field, short_iso_time, url_encode, window,
+    fmt_fixed0, fmt_fixed2, fmt_trimmed2, format_event_summary, i_field, s_field, short_iso_time,
+    url_encode, window,
 };
 use crate::components::icons::IconKind;
 use crate::components::modals::ui_kit as k;
 use crate::components::primitives::{calc_virtual_window, on_virtual_scroll};
+use crate::json_lite::{json, Value};
 use crate::state::{AppState, DangerConfirmReq, LiveTvSubTab, OpsTab, Route, SettingsTab};
 use crate::views::schedule::kit as sk;
 use crate::views::settings_setup::set_kit as hk;
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use wasm_bindgen::closure::Closure;
@@ -298,7 +299,7 @@ mod lt {
         let cls = if extra_cls.is_empty() {
             "vlist-viewport".to_string()
         } else {
-            format!("vlist-viewport {extra_cls}")
+            crate::api::fmt_pre("vlist-viewport ", &(extra_cls))
         };
         let r = (!role.is_empty()).then_some(role);
         let a = (!aria.is_empty()).then_some(aria);
@@ -371,7 +372,7 @@ mod lt {
         view! {
             <div
                 class=cls
-                style=format!("height:{row_h:.0}px;")
+                style=crate::api::fmt_wrap("height:", &(fmt_fixed0(row_h)), "px;")
                 role="option"
                 aria-selected=if active { "true" } else { "false" }
                 on:click=move |_| on_click()
@@ -524,7 +525,7 @@ fn run_api(
                     app.trigger_refresh();
                 }
             }
-            Err(e) => app.toast("danger", format!("{err_prefix}: {e}")),
+            Err(e) => app.toast("danger", crate::api::sbuf!(err_prefix, ": ", e)),
         }
         if let Some(fin) = on_finally {
             fin();
@@ -603,11 +604,11 @@ fn fmt_bitrate(bps: u64) -> String {
         return "0 kbps".to_string();
     }
     if bps >= 1_000_000 {
-        format!("{:.2} Mbps", (bps as f64) / 1_000_000.0)
+        crate::api::fmt_suf(&(fmt_fixed2((bps as f64) / 1_000_000.0)), " Mbps")
     } else if bps >= 1_000 {
-        format!("{:.0} kbps", (bps as f64) / 1_000.0)
+        crate::api::fmt_suf(&(fmt_fixed0((bps as f64) / 1_000.0)), " kbps")
     } else {
-        format!("{bps} bps")
+        crate::api::fmt_suf(&(bps), " bps")
     }
 }
 
@@ -617,7 +618,11 @@ fn now_epoch_secs() -> i64 {
 
 fn fmt_epoch_hm(epoch: i64) -> String {
     let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64((epoch as f64) * 1000.0));
-    format!("{:02}:{:02}", d.get_hours(), d.get_minutes())
+    crate::api::sbuf!(
+        crate::api::PadVal(&(d.get_hours()), 2),
+        ":",
+        crate::api::PadVal(&(d.get_minutes()), 2)
+    )
 }
 
 fn fmt_epoch_date(epoch: i64) -> String {
@@ -625,11 +630,12 @@ fn fmt_epoch_date(epoch: i64) -> String {
         return "—".to_string();
     }
     let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64((epoch as f64) * 1000.0));
-    format!(
-        "{:04}-{:02}-{:02}",
-        d.get_full_year(),
-        d.get_month() + 1,
-        d.get_date()
+    crate::api::sbuf!(
+        crate::api::PadVal(&(d.get_full_year()), 4),
+        "-",
+        crate::api::PadVal(&(d.get_month() + 1), 2),
+        "-",
+        crate::api::PadVal(&(d.get_date()), 2)
     )
 }
 
@@ -639,12 +645,18 @@ fn expiry_badge(exp_epoch: i64) -> (&'static str, String) {
     }
     let diff = exp_epoch - now_epoch_secs();
     if diff <= 0 {
-        ("danger", format!("Expired {}", fmt_epoch_date(exp_epoch)))
+        (
+            "danger",
+            crate::api::fmt_pre("Expired ", &(fmt_epoch_date(exp_epoch))),
+        )
     } else if diff <= 7 * 86400 {
         let days = (diff / 86400).max(1);
-        ("warn", format!("Expires in {days}d"))
+        ("warn", crate::api::fmt_wrap("Expires in ", &(days), "d"))
     } else {
-        ("ok", format!("Exp {}", fmt_epoch_date(exp_epoch)))
+        (
+            "ok",
+            crate::api::fmt_pre("Exp ", &(fmt_epoch_date(exp_epoch))),
+        )
     }
 }
 
@@ -745,7 +757,10 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
                                 let active = i_field(&live, &["active_channels"]);
                                 let viewers = i_field(&live, &["active_clients"]);
                                 let tone = if active > 0 { "ok" } else { "info" };
-                                sk::status_badge(tone, format!("{active} live · {viewers} viewers"))
+                                sk::status_badge(
+                                    tone,
+                                    crate::api::sbuf!(active, " live · ", viewers, " viewers"),
+                                )
                             })),
                             sk::btn_icon("btn sm", IconKind::Refresh, 14, "Refresh", move || {
                                 app.trigger_refresh();
@@ -871,14 +886,14 @@ fn live_tv_dashboard(app: AppState) -> AnyView {
             vec![
                 hk::kpi_tone(
                     "Active Channels",
-                    format!("{ach}"),
-                    format!("Cap: {mch} concurrent channels"),
+                    crate::api::fmt_one(&(ach)),
+                    crate::api::fmt_wrap("Cap: ", &(mch), " concurrent channels"),
                     ch_tone,
                 ),
                 sk::kpi_card(
                     "Connected Viewers",
-                    format!("{acl}"),
-                    format!("Cap: {mcl} total client sessions"),
+                    crate::api::fmt_one(&(acl)),
+                    crate::api::fmt_wrap("Cap: ", &(mcl), " total client sessions"),
                 ),
                 sk::kpi_card(
                     "Aggregate Bitrate",
@@ -887,7 +902,7 @@ fn live_tv_dashboard(app: AppState) -> AnyView {
                 ),
                 hk::kpi_tone(
                     "Provider Slots",
-                    format!("{uslots} / {tslots}"),
+                    crate::api::sbuf!(uslots, " / ", tslots),
                     "Shared upstream provider semaphore".to_string(),
                     slot_tone,
                 ),
@@ -1076,12 +1091,13 @@ fn render_provider_health_card(
     };
 
     let slot_txt = if up_max > 0 {
-        format!("{used} / {max_conn} (upstream {up_max})")
+        crate::api::sbuf!(used, " / ", max_conn, " (upstream ", up_max, ")")
     } else {
-        format!("{used} / {max_conn}")
+        crate::api::sbuf!(used, " / ", max_conn)
     };
-    let sync_txt = format!(
-        "{streams} streams · synced {}",
+    let sync_txt = crate::api::sbuf!(
+        streams,
+        " streams · synced ",
         if last_sync.is_empty() {
             "never"
         } else {
@@ -1145,7 +1161,11 @@ fn render_provider_health_card(
                         run_api(
                             app,
                             "POST",
-                            format!("/api/v1/livetv/sources/{}/sync", url_encode(&sid)),
+                            crate::api::fmt_wrap(
+                                "/api/v1/livetv/sources/",
+                                &(url_encode(&sid)),
+                                "/sync",
+                            ),
                             json!({}),
                             "Source sync complete",
                             "Sync failed",
@@ -1205,7 +1225,7 @@ fn render_session_row(app: AppState, sess: Value) -> AnyView {
                 let cip = s_field(&cl, &["client_ip", "ip", "remote_ip"]).to_string();
                 let cname = s_field(&cl, &["client_name", "username", "token_prefix"]).to_string();
                 let lbl = if !cname.is_empty() && !cip.is_empty() {
-                    format!("{cname} ({cip})")
+                    crate::api::sbuf!(cname, " (", cip, ")")
                 } else if !cname.is_empty() {
                     cname
                 } else if !cip.is_empty() {
@@ -1224,11 +1244,17 @@ fn render_session_row(app: AppState, sess: Value) -> AnyView {
                             app,
                             "Kick Live TV Client",
                             lbl_kick.clone(),
-                            format!(
-                                "Immediately disconnects client session {cid_kick} without stopping other viewers."
+                            crate::api::fmt_wrap(
+                                "Immediately disconnects client session ",
+                                &(cid_kick),
+                                " without stopping other viewers.",
                             ),
                             "Kick Client",
-                            format!("/api/v1/livetv/sessions/{}/kick", url_encode(&cid_kick)),
+                            crate::api::fmt_wrap(
+                                "/api/v1/livetv/sessions/",
+                                &(url_encode(&cid_kick)),
+                                "/kick",
+                            ),
                             "POST",
                             json!({}),
                             "Client session kicked",
@@ -1262,7 +1288,7 @@ fn render_session_row(app: AppState, sess: Value) -> AnyView {
         ),
         sk::td_t("mono", viewers.to_string()),
         sk::td_t("mono", fmt_bitrate(bps)),
-        sk::td_t("mono", format!("{buf_pct:.0}%")),
+        sk::td_t("mono", crate::api::fmt_suf(&(fmt_fixed0(buf_pct)), "%")),
         sk::td_t("mono", failovers.to_string()),
         sk::td_v(
             "",
@@ -1276,9 +1302,10 @@ fn render_session_row(app: AppState, sess: Value) -> AnyView {
                             run_api(
                                 app,
                                 "POST",
-                                format!(
-                                    "/api/v1/livetv/channels/{}/failover",
-                                    url_encode(&ch_failover)
+                                crate::api::fmt_wrap(
+                                    "/api/v1/livetv/channels/",
+                                    &(url_encode(&ch_failover)),
+                                    "/failover",
                                 ),
                                 json!({}),
                                 "Triggered upstream stream failover",
@@ -1296,9 +1323,10 @@ fn render_session_row(app: AppState, sess: Value) -> AnyView {
                             run_api(
                                 app,
                                 "POST",
-                                format!(
-                                    "/api/v1/livetv/channels/{}/reconnect",
-                                    url_encode(&ch_reconnect)
+                                crate::api::fmt_wrap(
+                                    "/api/v1/livetv/channels/",
+                                    &(url_encode(&ch_reconnect)),
+                                    "/reconnect",
                                 ),
                                 json!({}),
                                 "Upstream reconnect initiated",
@@ -1317,13 +1345,16 @@ fn render_session_row(app: AppState, sess: Value) -> AnyView {
                                 app,
                                 "Kick / Kill Live Session",
                                 kick_name.clone(),
-                                format!(
-                                    "Terminates session {kick_target} and disconnects active viewer(s) on this channel."
+                                crate::api::fmt_wrap(
+                                    "Terminates session ",
+                                    &(kick_target),
+                                    " and disconnects active viewer(s) on this channel.",
                                 ),
                                 "Kill Session",
-                                format!(
-                                    "/api/v1/livetv/sessions/{}/kick",
-                                    url_encode(&kick_target)
+                                crate::api::fmt_wrap(
+                                    "/api/v1/livetv/sessions/",
+                                    &(url_encode(&kick_target)),
+                                    "/kick",
                                 ),
                                 "POST",
                                 json!({}),
@@ -1428,7 +1459,11 @@ impl StudioState {
     fn load_channel_streams(&self, ch_id: String) {
         let bound = self.bound_streams;
         fetch_json(
-            format!("/api/v1/livetv/channels/{}/streams", url_encode(&ch_id)),
+            crate::api::fmt_wrap(
+                "/api/v1/livetv/channels/",
+                &(url_encode(&ch_id)),
+                "/streams",
+            ),
             Box::new(move |v| bound.set(arr_field(&v, &["streams", "items"]).to_vec())),
             Some(Box::new(move |_| bound.set(Vec::new()))),
         );
@@ -1439,7 +1474,7 @@ impl StudioState {
         self.ed_name.set(s_field(&ch, &["name"]).to_string());
         let num = f_field(&ch, &["channel_number"]);
         self.ed_number.set(if num > 0.0 {
-            format!("{num}")
+            crate::api::fmt_one(&(num))
         } else {
             String::new()
         });
@@ -1497,7 +1532,11 @@ impl StudioState {
         run_api(
             app,
             "PUT",
-            format!("/api/v1/livetv/channels/{}/streams", url_encode(&ch_id)),
+            crate::api::fmt_wrap(
+                "/api/v1/livetv/channels/",
+                &(url_encode(&ch_id)),
+                "/streams",
+            ),
             json!({ "streams": items, "stream_ids": stream_ids }),
             "Saved stream failover priority",
             "Failed to save stream priority",
@@ -1516,7 +1555,11 @@ fn live_tv_studio(app: AppState) -> AnyView {
         let _tick = app.refresh_tick.get();
         let inc_adult = if app.incognito.get() { "false" } else { "true" };
         fetch_list(
-            format!("/api/v1/livetv/groups?include_adult={inc_adult}&include_hidden=true"),
+            crate::api::fmt_wrap(
+                "/api/v1/livetv/groups?include_adult=",
+                &(inc_adult),
+                "&include_hidden=true",
+            ),
             &["groups", "items"],
             st.groups,
         );
@@ -1544,14 +1587,17 @@ fn live_tv_studio(app: AppState) -> AnyView {
         let gid = st.filter_group.get();
         let off = st.ch_offset.get();
         let inc_adult = if app.incognito.get() { "false" } else { "true" };
-        let mut url = format!(
-            "/api/v1/livetv/channels/page?limit=250&offset={off}&include_adult={inc_adult}"
+        let mut url = crate::api::sbuf!(
+            "/api/v1/livetv/channels/page?limit=250&offset=",
+            off,
+            "&include_adult=",
+            inc_adult
         );
         if !q.trim().is_empty() {
-            url.push_str(&format!("&q={}", url_encode(q.trim())));
+            url.push_str(&crate::api::fmt_pre("&q=", &(url_encode(q.trim()))));
         }
         if !gid.is_empty() {
-            url.push_str(&format!("&group_id={}", url_encode(&gid)));
+            url.push_str(&crate::api::fmt_pre("&group_id=", &(url_encode(&gid))));
         }
         fetch_json(
             url,
@@ -1578,12 +1624,12 @@ fn live_tv_studio(app: AppState) -> AnyView {
         let q = st.search.get();
         let sid = st.filter_source.get();
         let off = st.st_offset.get();
-        let mut url = format!("/api/v1/livetv/streams?limit=250&offset={off}");
+        let mut url = crate::api::fmt_pre("/api/v1/livetv/streams?limit=250&offset=", &(off));
         if !q.trim().is_empty() {
-            url.push_str(&format!("&q={}", url_encode(q.trim())));
+            url.push_str(&crate::api::fmt_pre("&q=", &(url_encode(q.trim()))));
         }
         if !sid.is_empty() {
-            url.push_str(&format!("&source_id={}", url_encode(&sid)));
+            url.push_str(&crate::api::fmt_pre("&source_id=", &(url_encode(&sid))));
         }
         fetch_json(
             url,
@@ -1664,10 +1710,11 @@ fn live_tv_studio(app: AppState) -> AnyView {
                         vec![k::dyn_v(Box::new(move || {
                             k::span(
                                 "badge mono",
-                                format!(
-                                    "{} ch · {} raw streams",
+                                crate::api::sbuf!(
                                     st.channels_total.get(),
-                                    st.streams_total.get()
+                                    " ch · ",
+                                    st.streams_total.get(),
+                                    " raw streams"
                                 ),
                             )
                         }))],
@@ -1809,11 +1856,7 @@ fn studio_rules_view(app: AppState, st: StudioState) -> AnyView {
                                     ),
                                     k::div_text(
                                         "field-hint mono trunc",
-                                        format!(
-                                            "group: {} · name: {}",
-                                            if gre.is_empty() { "*" } else { &gre },
-                                            if nre.is_empty() { "*" } else { &nre }
-                                        ),
+                                        crate::api::sbuf!("group: ", if gre.is_empty() { "*" } else { &gre }, " · name: ", if nre.is_empty() { "*" } else { &nre }),
                                     ),
                                 ],
                             ),
@@ -1824,7 +1867,7 @@ fn studio_rules_view(app: AppState, st: StudioState) -> AnyView {
                                     run_api(
                                         app,
                                         "DELETE",
-                                        format!("/api/v1/livetv/rules/{}", url_encode(&rid)),
+                                        crate::api::fmt_pre("/api/v1/livetv/rules/", &(url_encode(&rid))),
                                         Value::Null,
                                         "Rule deleted",
                                         "Delete failed",
@@ -1880,9 +1923,15 @@ fn studio_rules_view(app: AppState, st: StudioState) -> AnyView {
                             ask_danger(
                                 app,
                                 "Apply Bulk Curation Rules",
-                                format!("Plan hash: {h}"),
-                                format!(
-                                    "Will apply +{add_n} creates, ~{upd_n} updates, -{rem_n} removals against Live TV channels."
+                                crate::api::fmt_pre("Plan hash: ", &(h)),
+                                crate::api::sbuf!(
+                                    "Will apply +",
+                                    add_n,
+                                    " creates, ~",
+                                    upd_n,
+                                    " updates, -",
+                                    rem_n,
+                                    " removals against Live TV channels."
                                 ),
                                 "Apply Curation Plan",
                                 "/api/v1/livetv/rules/apply".to_string(),
@@ -1909,7 +1958,7 @@ fn studio_rules_view(app: AppState, st: StudioState) -> AnyView {
                 kids.push(k::div(
                     "banner info",
                     vec![
-                        k::span("mono", format!("plan_hash: {hash}")),
+                        k::span("mono", crate::api::fmt_pre("plan_hash: ", &(hash))),
                         sk::status_badge("ok", "Ready for 2-phase apply".to_string()),
                     ],
                 ));
@@ -2102,7 +2151,7 @@ fn studio_catalog_view(app: AppState, st: StudioState, is_streams: bool) -> AnyV
             let mut list_kids = Vec::with_capacity(win.end - win.start + 2);
             list_kids.push(lt::div_ds(
                 "",
-                format!("height:{:.0}px;", win.top_pad_px),
+                crate::api::fmt_wrap("height:", &(fmt_fixed0(win.top_pad_px)), "px;"),
                 vec![],
             ));
             for item in rows[win.start..win.end].iter().cloned() {
@@ -2114,7 +2163,7 @@ fn studio_catalog_view(app: AppState, st: StudioState, is_streams: bool) -> AnyV
             }
             list_kids.push(lt::div_ds(
                 "",
-                format!("height:{:.0}px;", win.bottom_pad_px),
+                crate::api::fmt_wrap("height:", &(fmt_fixed0(win.bottom_pad_px)), "px;"),
                 vec![],
             ));
             k::div("", list_kids)
@@ -2152,12 +2201,15 @@ fn render_raw_stream_row(app: AppState, st: StudioState, item: Value, row_h: f64
         left.push(sk::status_badge("warn", "Stale".to_string()));
     }
     if fails > 0 {
-        left.push(sk::status_badge("danger", format!("{fails} fail")));
+        left.push(sk::status_badge(
+            "danger",
+            crate::api::fmt_suf(&(fails), " fail"),
+        ));
     }
 
     lt::div_ds(
         "vlist-row",
-        format!("height:{row_h:.0}px;"),
+        crate::api::fmt_wrap("height:", &(fmt_fixed0(row_h)), "px;"),
         vec![
             sk::el_s("flex", "min-width:0;flex:1;", left),
             k::div(
@@ -2238,7 +2290,7 @@ fn render_channel_row(st: StudioState, item: Value, sel_id: &str, row_h: f64) ->
                     k::span(
                         "mono badge",
                         if cnum > 0.0 {
-                            format!("{cnum}")
+                            fmt_trimmed2(cnum)
                         } else {
                             "—".to_string()
                         },
@@ -2317,7 +2369,10 @@ fn render_channel_inspector(app: AppState, st: StudioState) -> AnyView {
                                     run_api(
                                         app,
                                         "PUT",
-                                        format!("/api/v1/livetv/channels/{}", url_encode(&id)),
+                                        crate::api::fmt_pre(
+                                            "/api/v1/livetv/channels/",
+                                            &(url_encode(&id)),
+                                        ),
                                         json!({
                                             "id": id,
                                             "name": st.ed_name.get_untracked(),
@@ -2343,13 +2398,15 @@ fn render_channel_inspector(app: AppState, st: StudioState) -> AnyView {
                                         app,
                                         "Delete Live TV Channel",
                                         ch_title_del.clone(),
-                                        format!(
-                                            "Removes curated channel {ch_id_del} and its stream priority bindings."
+                                        crate::api::fmt_wrap(
+                                            "Removes curated channel ",
+                                            &(ch_id_del),
+                                            " and its stream priority bindings.",
                                         ),
                                         "Delete Channel",
-                                        format!(
-                                            "/api/v1/livetv/channels/{}",
-                                            url_encode(&ch_id_del)
+                                        crate::api::fmt_pre(
+                                            "/api/v1/livetv/channels/",
+                                            &(url_encode(&ch_id_del)),
                                         ),
                                         "DELETE",
                                         json!({}),
@@ -2430,9 +2487,12 @@ fn render_channel_inspector(app: AppState, st: StudioState) -> AnyView {
                             .map(|(idx, row)| {
                                 let sr = row.get("stream").unwrap_or(&row);
                                 let sname = s_field(sr, &["name", "stream_id", "id"]).to_string();
-                                let aria_lbl = format!(
-                                    "Priority {} stream {sname}. Press Alt+Up or Alt+Down to reorder.",
-                                    idx + 1
+                                let aria_lbl = crate::api::sbuf!(
+                                    "Priority ",
+                                    idx + 1,
+                                    " stream ",
+                                    sname,
+                                    ". Press Alt+Up or Alt+Down to reorder."
                                 );
                                 let hint = s_field(sr, &["url_display_hint"]).to_string();
                                 let fails = i_field(sr, &["consecutive_failures"]);
@@ -2444,11 +2504,14 @@ fn render_channel_inspector(app: AppState, st: StudioState) -> AnyView {
                                     ));
                                 }
                                 let mut left = vec![
-                                    k::span("badge mono", format!("#{}", idx + 1)),
+                                    k::span("badge mono", crate::api::fmt_pre("#", &(idx + 1))),
                                     sk::el_s("", "min-width:0;", name_col),
                                 ];
                                 if fails > 0 {
-                                    left.push(sk::status_badge("warn", format!("{fails} err")));
+                                    left.push(sk::status_badge(
+                                        "warn",
+                                        crate::api::fmt_suf(&(fails), " err"),
+                                    ));
                                 }
                                 lt::priority_row(
                                     idx,
@@ -2550,7 +2613,11 @@ fn live_tv_guide(app: AppState) -> AnyView {
         let _tick = app.refresh_tick.get();
         let inc_adult = if app.incognito.get() { "false" } else { "true" };
         fetch_list(
-            format!("/api/v1/livetv/groups?include_adult={inc_adult}&include_hidden=true"),
+            crate::api::fmt_wrap(
+                "/api/v1/livetv/groups?include_adult=",
+                &(inc_adult),
+                "&include_hidden=true",
+            ),
             &["groups", "items"],
             groups,
         );
@@ -2562,11 +2629,16 @@ fn live_tv_guide(app: AppState) -> AnyView {
         let hrs = window_hours.get();
         let gid = filter_group.get();
         let inc_adult = if app.incognito.get() { "false" } else { "true" };
-        let mut url = format!(
-            "/api/v1/livetv/epg/guide?start={s}&hours={hrs}&limit=250&include_adult={inc_adult}"
+        let mut url = crate::api::sbuf!(
+            "/api/v1/livetv/epg/guide?start=",
+            s,
+            "&hours=",
+            hrs,
+            "&limit=250&include_adult=",
+            inc_adult
         );
         if !gid.is_empty() {
-            url.push_str(&format!("&group_id={}", url_encode(&gid)));
+            url.push_str(&crate::api::fmt_pre("&group_id=", &(url_encode(&gid))));
         }
         fetch_list(url, &["channels", "items", "guide"], guide_rows);
     });
@@ -2583,7 +2655,7 @@ fn live_tv_guide(app: AppState) -> AnyView {
                     }
                 },
                 || false,
-                move || format!("{h}h"),
+                move || crate::api::fmt_suf(&(h), "h"),
                 move || window_hours.set(h),
             )
         })
@@ -2703,7 +2775,7 @@ fn live_tv_guide(app: AppState) -> AnyView {
                     let e = s + window_hours.get() * 3600;
                     k::span(
                         "mono field-hint",
-                        format!("{} – {}", fmt_epoch_hm(s), fmt_epoch_hm(e)),
+                        crate::api::sbuf!(fmt_epoch_hm(s), " – ", fmt_epoch_hm(e)),
                     )
                 })),
             ],
@@ -2767,7 +2839,7 @@ fn live_tv_guide(app: AppState) -> AnyView {
                             let mut vp_kids = Vec::with_capacity(win.end - win.start + 2);
                             vp_kids.push(lt::div_ds(
                                 "",
-                                format!("height:{:.0}px;", win.top_pad_px),
+                                crate::api::fmt_wrap("height:", &(fmt_fixed0(win.top_pad_px)), "px;"),
                                 vec![],
                             ));
                             for row in rows[win.start..win.end].iter() {
@@ -2804,7 +2876,7 @@ fn live_tv_guide(app: AppState) -> AnyView {
                                         k::span(
                                             "mono field-hint",
                                             if cnum > 0.0 {
-                                                format!("{cnum}")
+                                                fmt_trimmed2(cnum)
                                             } else {
                                                 "·".to_string()
                                             },
@@ -2817,7 +2889,7 @@ fn live_tv_guide(app: AppState) -> AnyView {
                                 if let Some(np) = now_pct {
                                     track_kids.push(lt::div_ds(
                                         "epg-now-line",
-                                        format!("left:{np:.2}%;"),
+                                        crate::api::fmt_wrap("left:", &(fmt_fixed2(np)), "%;"),
                                         vec![],
                                     ));
                                 }
@@ -2834,7 +2906,7 @@ fn live_tv_guide(app: AppState) -> AnyView {
                                     let title_attr = title.clone();
                                     track_kids.push(lt::btn_kids_ds(
                                         "epg-prog",
-                                        format!("left:{left_pct:.2}%;width:{width_pct:.2}%;"),
+                                        crate::api::sbuf!("left:", fmt_fixed2(left_pct), "%;width:", fmt_fixed2(width_pct), "%;"),
                                         title_attr,
                                         Box::new(move || selected_prog.set(Some(p.clone()))),
                                         vec![k::span("sensitive-text trunc", title)],
@@ -2843,13 +2915,13 @@ fn live_tv_guide(app: AppState) -> AnyView {
 
                                 vp_kids.push(lt::div_ds(
                                     "epg-row",
-                                    format!("height:{:.0}px;", win.row_h),
+                                    crate::api::fmt_wrap("height:", &(fmt_fixed0(win.row_h)), "px;"),
                                     vec![ch_btn, k::div("epg-track", track_kids)],
                                 ));
                             }
                             vp_kids.push(lt::div_ds(
                                 "",
-                                format!("height:{:.0}px;", win.bottom_pad_px),
+                                crate::api::fmt_wrap("height:", &(fmt_fixed0(win.bottom_pad_px)), "px;"),
                                 vec![],
                             ));
                             k::div("", vp_kids)
@@ -2871,7 +2943,7 @@ fn live_tv_guide(app: AppState) -> AnyView {
 
             let mut head_left = vec![
                 lt::strong_v(lt::sens(title)),
-                k::span("badge mono", format!("{t0} – {t1}")),
+                k::span("badge mono", crate::api::sbuf!(t0, " – ", t1)),
             ];
             if !cat.is_empty() {
                 head_left.push(k::span("badge info", cat));
@@ -2965,7 +3037,10 @@ fn live_tv_guide(app: AppState) -> AnyView {
                                 run_api(
                                     app,
                                     "PUT",
-                                    format!("/api/v1/livetv/channels/{}", url_encode(&id)),
+                                    crate::api::fmt_pre(
+                                        "/api/v1/livetv/channels/",
+                                        &(url_encode(&id)),
+                                    ),
                                     json!({
                                         "id": id,
                                         "epg_match_mode": edit_epg_mode.get_untracked(),
@@ -2999,7 +3074,7 @@ fn live_tv_guide(app: AppState) -> AnyView {
                 let count = approved_ids.get().len();
                 lt::btn_d(
                     "btn sm primary",
-                    format!("Apply Approved ({count})"),
+                    crate::api::fmt_wrap("Apply Approved (", &(count), ")"),
                     Box::new(move || count == 0),
                     Box::new(move || {
                         let ids: Vec<String> = approved_ids.get_untracked().into_iter().collect();
@@ -3047,10 +3122,10 @@ fn live_tv_guide(app: AppState) -> AnyView {
             let mut kids = vec![k::div(
                 "flex wrap",
                 vec![
-                    sk::status_badge("ok", format!("Exact: {exact}")),
-                    sk::status_badge("accent", format!("Normalized: {norm}")),
-                    sk::status_badge("warn", format!("Fuzzy: {fuzzy}")),
-                    sk::status_badge("info", format!("Unmatched: {unm}")),
+                    sk::status_badge("ok", crate::api::fmt_pre("Exact: ", &(exact))),
+                    sk::status_badge("accent", crate::api::fmt_pre("Normalized: ", &(norm))),
+                    sk::status_badge("warn", crate::api::fmt_pre("Fuzzy: ", &(fuzzy))),
+                    sk::status_badge("info", crate::api::fmt_pre("Unmatched: ", &(unm))),
                 ],
             )];
             if !props.is_empty() {
@@ -3099,9 +3174,11 @@ fn live_tv_guide(app: AppState) -> AnyView {
                                 "",
                                 sk::status_badge(
                                     tone,
-                                    format!(
-                                        "{} ({conf:.2})",
-                                        if tier.is_empty() { "match" } else { &tier }
+                                    crate::api::sbuf!(
+                                        if tier.is_empty() { "match" } else { &tier },
+                                        " (",
+                                        fmt_fixed2(conf),
+                                        ")"
                                     ),
                                 ),
                             ),
@@ -3256,12 +3333,12 @@ fn live_tv_endpoints(app: AppState) -> AnyView {
         let _tick = app.refresh_tick.get();
         let cid = ep.selected_client_id.get();
         let origin = current_origin();
-        let mut url = format!(
-            "/api/v1/livetv/endpoints/preview?base_url={}",
-            url_encode(&origin)
+        let mut url = crate::api::fmt_pre(
+            "/api/v1/livetv/endpoints/preview?base_url=",
+            &(url_encode(&origin)),
         );
         if !cid.is_empty() {
-            url.push_str(&format!("&client_id={}", url_encode(&cid)));
+            url.push_str(&crate::api::fmt_pre("&client_id=", &(url_encode(&cid))));
         }
         fetch_json(url, Box::new(move |v| ep.endpoints_preview.set(v)), None);
     });
@@ -3318,7 +3395,10 @@ fn live_tv_endpoints(app: AppState) -> AnyView {
                         k::div(
                             "row",
                             vec![
-                                k::span("field-label", format!("Xtream Codes Password ({xc_u})")),
+                                k::span(
+                                    "field-label",
+                                    crate::api::fmt_wrap("Xtream Codes Password (", &(xc_u), ")"),
+                                ),
                                 k::btn(
                                     "btn xs primary",
                                     "Copy XC Password",
@@ -3374,11 +3454,7 @@ fn endpoints_preview_card(app: AppState, ep: EndpointsState) -> AnyView {
                         for c in ep.clients.get() {
                             opts.push((
                                 s_field(&c, &["id"]).to_string(),
-                                format!(
-                                    "{} ({}...)",
-                                    s_field(&c, &["name"]),
-                                    s_field(&c, &["token_prefix"])
-                                ),
+                                crate::api::sbuf!(s_field(&c, &["name"]), " (", s_field(&c, &["token_prefix"]), "...)"),
                             ));
                         }
                         opts
@@ -3399,19 +3475,19 @@ fn endpoints_preview_card(app: AppState, ep: EndpointsState) -> AnyView {
             };
             let hdhr_url = pick(
                 &["hdhr_url", "hdhr_base_url", "hdhr"],
-                format!("{origin}/hdhr/<CLIENT_TOKEN>"),
+                crate::api::fmt_suf(&(origin), "/hdhr/<CLIENT_TOKEN>"),
             );
             let m3u_url = pick(
                 &["m3u_url", "playlist_url", "m3u"],
-                format!("{origin}/livetv/m3u/<CLIENT_TOKEN>"),
+                crate::api::fmt_suf(&(origin), "/livetv/m3u/<CLIENT_TOKEN>"),
             );
             let xmltv_url = pick(
                 &["epg_url", "xmltv_url", "epg"],
-                format!("{origin}/livetv/epg/<CLIENT_TOKEN>.xml"),
+                crate::api::fmt_suf(&(origin), "/livetv/epg/<CLIENT_TOKEN>.xml"),
             );
             let xc_url = pick(
                 &["xc_url", "xtream_url", "xc_server_url", "xc"],
-                format!("{origin}/xc"),
+                crate::api::fmt_suf(&(origin), "/xc"),
             );
             let dev_id = s_field(&prev, &["hdhr_device_id", "device_id"]).to_string();
 
@@ -3445,7 +3521,7 @@ fn endpoints_preview_card(app: AppState, ep: EndpointsState) -> AnyView {
                                         copy_to_clipboard(
                                             app,
                                             &url_copy,
-                                            format!("Copied {title} URL"),
+                                            crate::api::fmt_wrap("Copied ", &(title), " URL"),
                                         );
                                     }),
                                 ),
@@ -3461,7 +3537,7 @@ fn endpoints_preview_card(app: AppState, ep: EndpointsState) -> AnyView {
             if !dev_id.is_empty() {
                 kids.push(k::div(
                     "flex wrap",
-                    vec![k::span("badge mono", format!("HDHR DeviceID: {dev_id}"))],
+                    vec![k::span("badge mono", crate::api::fmt_pre("HDHR DeviceID: ", &(dev_id)))],
                 ));
             }
             kids.push(k::div("auto-grid", cards));
@@ -3664,9 +3740,10 @@ fn endpoints_providers_card(app: AppState, ep: EndpointsState) -> AnyView {
                                             run_api(
                                                 app,
                                                 "POST",
-                                                format!(
-                                                    "/api/v1/livetv/sources/{}/sync",
-                                                    url_encode(&id_sync)
+                                                crate::api::fmt_wrap(
+                                                    "/api/v1/livetv/sources/",
+                                                    &(url_encode(&id_sync)),
+                                                    "/sync",
                                                 ),
                                                 json!({}),
                                                 "Source sync complete",
@@ -3685,13 +3762,15 @@ fn endpoints_providers_card(app: AppState, ep: EndpointsState) -> AnyView {
                                                 app,
                                                 "Delete IPTV Source",
                                                 name_del.clone(),
-                                                format!(
-                                                    "Deletes source {id_del} and its vaulted credentials."
+                                                crate::api::fmt_wrap(
+                                                    "Deletes source ",
+                                                    &(id_del),
+                                                    " and its vaulted credentials.",
                                                 ),
                                                 "Delete Source",
-                                                format!(
-                                                    "/api/v1/livetv/sources/{}",
-                                                    url_encode(&id_del)
+                                                crate::api::fmt_pre(
+                                                    "/api/v1/livetv/sources/",
+                                                    &(url_encode(&id_del)),
                                                 ),
                                                 "DELETE",
                                                 json!({}),
@@ -3818,7 +3897,10 @@ fn endpoints_epg_sources_card(app: AppState, ep: EndpointsState) -> AnyView {
                     let priv_ip = b_field(&es, &["allow_private_ip"]);
                     let mut badges = vec![
                         k::strong(name),
-                        k::span("badge mono", format!("{chs} ch · {progs} progs")),
+                        k::span(
+                            "badge mono",
+                            crate::api::sbuf!(chs, " ch · ", progs, " progs"),
+                        ),
                     ];
                     if priv_ip {
                         badges.push(sk::status_badge("warn", "LAN IP".to_string()));
@@ -3844,9 +3926,10 @@ fn endpoints_epg_sources_card(app: AppState, ep: EndpointsState) -> AnyView {
                                             run_api(
                                                 app,
                                                 "POST",
-                                                format!(
-                                                    "/api/v1/livetv/epg/sources/{}/sync",
-                                                    url_encode(&id_sync)
+                                                crate::api::fmt_wrap(
+                                                    "/api/v1/livetv/epg/sources/",
+                                                    &(url_encode(&id_sync)),
+                                                    "/sync",
                                                 ),
                                                 json!({}),
                                                 "EPG sync complete",
@@ -3864,9 +3947,9 @@ fn endpoints_epg_sources_card(app: AppState, ep: EndpointsState) -> AnyView {
                                             run_api(
                                                 app,
                                                 "DELETE",
-                                                format!(
-                                                    "/api/v1/livetv/epg/sources/{}",
-                                                    url_encode(&id_del)
+                                                crate::api::fmt_pre(
+                                                    "/api/v1/livetv/epg/sources/",
+                                                    &(url_encode(&id_del)),
                                                 ),
                                                 Value::Null,
                                                 "EPG source deleted",
@@ -3946,10 +4029,11 @@ fn endpoints_profiles_card(app: AppState, ep: EndpointsState) -> AnyView {
                                 for sp in ep.stream_profiles.get() {
                                     opts.push((
                                         s_field(&sp, &["id"]).to_string(),
-                                        format!(
-                                            "{} ({})",
+                                        crate::api::sbuf!(
                                             s_field(&sp, &["name"]),
-                                            s_field(&sp, &["kind"])
+                                            " (",
+                                            s_field(&sp, &["kind"]),
+                                            ")"
                                         ),
                                     ));
                                 }
@@ -4016,10 +4100,15 @@ fn endpoints_profiles_card(app: AppState, ep: EndpointsState) -> AnyView {
                     let is_def = b_field(&p, &["is_hdhr_default"]);
                     let warn_480 = cnt > 480
                         || b_field(&p, &["plex_channel_limit_warning", "exceeds_plex_limit"]);
-                    let mut badges =
-                        vec![k::strong(name), k::span("badge mono", format!("{cnt} ch"))];
+                    let mut badges = vec![
+                        k::strong(name),
+                        k::span("badge mono", crate::api::fmt_suf(&(cnt), " ch")),
+                    ];
                     if cap > 0 {
-                        badges.push(k::span("badge mono", format!("{cap} tuners")));
+                        badges.push(k::span(
+                            "badge mono",
+                            crate::api::fmt_suf(&(cap), " tuners"),
+                        ));
                     }
                     if is_def {
                         badges.push(sk::status_badge("accent", "HDHR Default".to_string()));
@@ -4038,7 +4127,10 @@ fn endpoints_profiles_card(app: AppState, ep: EndpointsState) -> AnyView {
                                     run_api(
                                         app,
                                         "DELETE",
-                                        format!("/api/v1/livetv/profiles/{}", url_encode(&id)),
+                                        crate::api::fmt_pre(
+                                            "/api/v1/livetv/profiles/",
+                                            &(url_encode(&id)),
+                                        ),
                                         Value::Null,
                                         "Profile deleted",
                                         "Delete failed",
@@ -4059,10 +4151,11 @@ fn endpoints_profiles_card(app: AppState, ep: EndpointsState) -> AnyView {
             for sp in ep.stream_profiles.get() {
                 kids.push(k::span(
                     "badge mono",
-                    format!(
-                        "{} · {}/{}",
+                    crate::api::sbuf!(
                         s_field(&sp, &["name"]),
+                        " · ",
                         s_field(&sp, &["kind"]),
+                        "/",
                         s_field(&sp, &["output_format"])
                     ),
                 ));
@@ -4203,12 +4296,18 @@ fn endpoints_clients_card(app: AppState, ep: EndpointsState) -> AnyView {
 
                     let mut badges = vec![
                         k::strong(name),
-                        sk::span_kids("badge mono", vec![lt::sens(format!("{prefix}..."))]),
+                        sk::span_kids(
+                            "badge mono",
+                            vec![lt::sens(crate::api::fmt_suf(&(prefix), "..."))],
+                        ),
                     ];
                     if !xcu.is_empty() {
-                        badges.push(sk::span_kids("badge", vec![lt::sens(format!("xc:{xcu}"))]));
+                        badges.push(sk::span_kids(
+                            "badge",
+                            vec![lt::sens(crate::api::fmt_pre("xc:", &(xcu)))],
+                        ));
                     }
-                    badges.push(k::span("badge mono", format!("max {max_s}")));
+                    badges.push(k::span("badge mono", crate::api::fmt_pre("max ", &(max_s))));
                     if revoked {
                         badges.push(sk::status_badge("danger", "Revoked".to_string()));
                     }
@@ -4233,9 +4332,10 @@ fn endpoints_clients_card(app: AppState, ep: EndpointsState) -> AnyView {
                                             run_api(
                                                 app,
                                                 "POST",
-                                                format!(
-                                                    "/api/v1/livetv/clients/{}/rotate",
-                                                    url_encode(&id_rot)
+                                                crate::api::fmt_wrap(
+                                                    "/api/v1/livetv/clients/",
+                                                    &(url_encode(&id_rot)),
+                                                    "/rotate",
                                                 ),
                                                 json!({}),
                                                 "Client token & XC password rotated",
@@ -4256,13 +4356,15 @@ fn endpoints_clients_card(app: AppState, ep: EndpointsState) -> AnyView {
                                                 app,
                                                 "Revoke & Delete Client Credential",
                                                 name_del.clone(),
-                                                format!(
-                                                    "Immediately invalidates token {prefix_del}... and disconnects players using it."
+                                                crate::api::fmt_wrap(
+                                                    "Immediately invalidates token ",
+                                                    &(prefix_del),
+                                                    "... and disconnects players using it.",
                                                 ),
                                                 "Revoke Client",
-                                                format!(
-                                                    "/api/v1/livetv/clients/{}",
-                                                    url_encode(&id_del)
+                                                crate::api::fmt_pre(
+                                                    "/api/v1/livetv/clients/",
+                                                    &(url_encode(&id_del)),
                                                 ),
                                                 "DELETE",
                                                 json!({}),

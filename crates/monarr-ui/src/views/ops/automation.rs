@@ -1,17 +1,14 @@
-use super::ops_kit as ok;
 use crate::api::{
-    api_get, api_post, arr_field, b_field, fmt_bytes, i_field, s_field, short_iso_time, url_encode,
+    arr_field, b_field, cap_first_ascii, fmt_bytes, i_field, s_field, short_iso_time, spawn_req_cb,
+    spawn_req_res, url_encode,
 };
-use crate::components::icons::IconKind;
-use crate::components::modals::ui_kit as k;
+use crate::components::dom::{self as d, IconKind};
+use crate::json_lite::{json, Value};
 use crate::state::{AppState, DangerConfirmReq};
-use crate::views::schedule::kit as sk;
-use crate::views::settings_setup::set_kit as hk;
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use wasm_bindgen_futures::spawn_local;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AutoSubTab {
@@ -73,27 +70,32 @@ struct MaintState {
 impl MaintState {
     fn run(self, kind: MaintKind, ep: &'static str, body: Value, lbl: &'static str, is_dry: bool) {
         self.maint_busy.set(Some(lbl));
-        spawn_local(async move {
-            let res = api_post(ep, body).await;
-            let _ = self.maint_busy.try_set(None);
-            match res {
-                Ok(v) => {
-                    if kind == MaintKind::Transcode {
-                        let _ = self
-                            .transcode_jobs
-                            .try_set(arr_field(&v, &["jobs"]).to_vec());
+        spawn_req_res(
+            "POST",
+            ep.to_string(),
+            Some(body),
+            Box::new(move |res| {
+                let _ = self.maint_busy.try_set(None);
+                match res {
+                    Ok(v) => {
+                        if kind == MaintKind::Transcode {
+                            let _ = self
+                                .transcode_jobs
+                                .try_set(arr_field(&v, &["jobs"]).to_vec());
+                        }
+                        let _ = self.last_maint.try_set(Some(MaintOutput {
+                            kind,
+                            label: lbl.to_string(),
+                            is_dry_run: is_dry,
+                            data: v,
+                        }));
+                        self.app
+                            .toast("ok", crate::api::fmt_suf(&(lbl), " complete"));
                     }
-                    let _ = self.last_maint.try_set(Some(MaintOutput {
-                        kind,
-                        label: lbl.to_string(),
-                        is_dry_run: is_dry,
-                        data: v,
-                    }));
-                    self.app.toast("ok", format!("{lbl} complete"));
+                    Err(e) => self.app.toast("danger", e.to_string()),
                 }
-                Err(e) => self.app.toast("danger", e.to_string()),
-            }
-        });
+            }),
+        );
     }
 }
 
@@ -113,7 +115,6 @@ struct RetentionState {
 
 fn tab_btn_kids(
     selected: Box<dyn Fn() -> bool + Send + Sync>,
-    style: &'static str,
     on_click: Box<dyn Fn()>,
     kids: Vec<AnyView>,
 ) -> AnyView {
@@ -123,30 +124,10 @@ fn tab_btn_kids(
         <button
             type="button"
             role="tab"
-            style=style
             aria-selected=move || if s1() { "true" } else { "false" }
-            class=move || if sel() { "seg-btn active" } else { "seg-btn" }
+            class=move || if sel() { "seg-btn active if-c g-6" } else { "seg-btn if-c g-6" }
             on:click=move |_| on_click()
         >{kids}</button>
-    }
-    .into_any()
-}
-
-fn btn_dyn_title(
-    cls: &'static str,
-    disabled: Box<dyn Fn() -> bool + Send + Sync>,
-    title: Box<dyn Fn() -> &'static str + Send + Sync>,
-    label: Box<dyn Fn() -> String + Send + Sync>,
-    on_click: Box<dyn Fn()>,
-) -> AnyView {
-    view! {
-        <button
-            class=cls
-            type="button"
-            disabled=disabled
-            title=title
-            on:click=move |_| on_click()
-        >{move || label()}</button>
     }
     .into_any()
 }
@@ -207,13 +188,7 @@ fn humanize_job_kind(raw: &str) -> String {
         other => other
             .split('_')
             .filter(|part| !part.is_empty())
-            .map(|part| {
-                let mut chars = part.chars();
-                match chars.next() {
-                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                    None => String::new(),
-                }
-            })
+            .map(cap_first_ascii)
             .collect::<Vec<_>>()
             .join(" "),
     }
@@ -276,13 +251,18 @@ fn extract_job_target(job: &Value) -> String {
             let season = i_field(d, &["season"]);
             let episode = i_field(d, &["episode"]);
             if season > 0 || episode > 0 {
-                parts.push(format!("S{season:02}E{episode:02}"));
+                parts.push(crate::api::sbuf!(
+                    "S",
+                    crate::api::PadVal(&(season), 2),
+                    "E",
+                    crate::api::PadVal(&(episode), 2)
+                ));
             }
         }
 
         let lang = s_field(d, &["language", "lang"]);
         if !lang.is_empty() {
-            parts.push(format!("lang: {lang}"));
+            parts.push(crate::api::fmt_pre("lang: ", &(lang)));
         } else {
             let langs: Vec<&str> = arr_field(d, &["missing_languages", "languages"])
                 .iter()
@@ -290,13 +270,13 @@ fn extract_job_target(job: &Value) -> String {
                 .filter(|s| !s.is_empty())
                 .collect();
             if !langs.is_empty() {
-                parts.push(format!("langs: {}", langs.join(", ")));
+                parts.push(crate::api::fmt_pre("langs: ", &(langs.join(", "))));
             }
         }
 
         let target_codec = s_field(d, &["target_codec"]);
         if !target_codec.is_empty() {
-            parts.push(format!("codec: {target_codec}"));
+            parts.push(crate::api::fmt_pre("codec: ", &(target_codec)));
         }
 
         if parts.is_empty() {
@@ -314,10 +294,10 @@ fn extract_job_target(job: &Value) -> String {
         let cat_id = s_field(job, &["catalog_item_id"]);
         let mf_id = s_field(job, &["media_file_id"]);
         if !cat_id.is_empty() {
-            parts.push(format!("Item: {cat_id}"));
+            parts.push(crate::api::fmt_pre("Item: ", &(cat_id)));
         }
         if !mf_id.is_empty() {
-            parts.push(format!("File: {mf_id}"));
+            parts.push(crate::api::fmt_pre("File: ", &(mf_id)));
         }
     }
 
@@ -350,9 +330,9 @@ fn format_channel_chip_label(key: &str, count: usize) -> String {
         } else {
             chan.to_string()
         };
-        format!("{net_disp}:{chan_disp} ({count})")
+        crate::api::sbuf!(net_disp, ":", chan_disp, " (", count, ")")
     } else {
-        format!("{key} ({count})")
+        crate::api::sbuf!(key, " (", count, ")")
     }
 }
 
@@ -376,9 +356,9 @@ fn format_transcript_lines(lines: &[Value]) -> String {
                 ""
             };
             if ts.is_empty() {
-                format!("<{sender}>{tag} {text}")
+                crate::api::sbuf!("<", sender, ">", tag, " ", text)
             } else {
-                format!("[{ts}] <{sender}>{tag} {text}")
+                crate::api::sbuf!("[", ts, "] <", sender, ">", tag, " ", text)
             }
         })
         .collect::<Vec<_>>()
@@ -450,8 +430,9 @@ fn open_transcode_confirm(app: AppState, mut job_payload: Value) {
         obj.insert("dry_run".to_string(), json!(false));
     }
     let target_desc = if !src.is_empty() {
-        format!(
-            "{src} -> {}",
+        crate::api::sbuf!(
+            src,
+            " -> ",
             if codec.is_empty() {
                 "target codec"
             } else {
@@ -459,7 +440,7 @@ fn open_transcode_confirm(app: AppState, mut job_payload: Value) {
             }
         )
     } else {
-        format!("job {jid}")
+        crate::api::fmt_pre("job ", &(jid))
     };
     app.danger_confirm.set(Some(DangerConfirmReq {
         title: "Execute Transcode Job (Live)".to_string(),
@@ -494,9 +475,19 @@ fn open_hygiene_confirm(app: AppState) {
 
 fn open_retention_confirm(app: AppState, total_q: usize, due_q: usize) {
     let subtitle = if due_q > 0 {
-        format!("Applies retention removals to {due_q} due item(s) ({total_q} total queued)")
+        crate::api::sbuf!(
+            "Applies retention removals to ",
+            due_q,
+            " due item(s) (",
+            total_q,
+            " total queued)"
+        )
     } else {
-        format!("Evaluates {total_q} queued retention item(s) for due removal")
+        crate::api::fmt_wrap(
+            "Evaluates ",
+            &(total_q),
+            " queued retention item(s) for due removal",
+        )
     };
     app.danger_confirm.set(Some(DangerConfirmReq {
         title: "Execute Retention Queue (Live)".to_string(),
@@ -520,7 +511,7 @@ fn summarize_maint_detail(kind: MaintKind, v: &Value) -> (String, &'static str) 
             if reason.is_empty() {
                 "Deferred during active playback".to_string()
             } else {
-                format!("Deferred: {reason}")
+                crate::api::fmt_pre("Deferred: ", &(reason))
             },
             "warn",
         );
@@ -536,7 +527,15 @@ fn summarize_maint_detail(kind: MaintKind, v: &Value) -> (String, &'static str) 
                 "ok"
             };
             (
-                format!("Evaluated {eval} · {flagged} flagged · {removed} removed"),
+                crate::api::sbuf!(
+                    "Evaluated ",
+                    eval,
+                    " · ",
+                    flagged,
+                    " flagged · ",
+                    removed,
+                    " removed"
+                ),
                 tone,
             )
         }
@@ -546,7 +545,15 @@ fn summarize_maint_detail(kind: MaintKind, v: &Value) -> (String, &'static str) 
             let queued = i_field(v, &["queued_count"]);
             let tone = if missing > 0 { "warn" } else { "ok" };
             (
-                format!("Scanned {scanned} files · {missing} missing · {queued} queued"),
+                crate::api::sbuf!(
+                    "Scanned ",
+                    scanned,
+                    " files · ",
+                    missing,
+                    " missing · ",
+                    queued,
+                    " queued"
+                ),
                 tone,
             )
         }
@@ -556,7 +563,7 @@ fn summarize_maint_detail(kind: MaintKind, v: &Value) -> (String, &'static str) 
             let codec = s_field(v, &["target_codec"]);
             let codec_s = if codec.is_empty() { "target" } else { codec };
             (
-                format!("{jobs_len} planned of {total} files ({codec_s})"),
+                crate::api::sbuf!(jobs_len, " planned of ", total, " files (", codec_s, ")"),
                 if jobs_len > 0 { "accent" } else { "ok" },
             )
         }
@@ -566,7 +573,15 @@ fn summarize_maint_detail(kind: MaintKind, v: &Value) -> (String, &'static str) 
             let corrupt = i_field(v, &["corrupt"]);
             let tone = if corrupt > 0 { "danger" } else { "ok" };
             (
-                format!("Scanned {scanned} · {healthy} healthy · {corrupt} corrupt"),
+                crate::api::sbuf!(
+                    "Scanned ",
+                    scanned,
+                    " · ",
+                    healthy,
+                    " healthy · ",
+                    corrupt,
+                    " corrupt"
+                ),
                 tone,
             )
         }
@@ -632,43 +647,42 @@ fn filter_jobs(all_jobs: &[Value], cur_filter: &str, q: &str) -> Vec<Value> {
         .collect()
 }
 
-#[component]
-pub fn AutomationWorkspace() -> impl IntoView {
+pub fn automation_workspace() -> AnyView {
     let app = expect_context::<AppState>();
 
     let active_tab = RwSignal::new(AutoSubTab::Irc);
 
     // Core hydrated telemetry state
-    let racer_st = hk::sig_null();
-    let racer_announces = hk::sig_vals();
-    let racer_networks = hk::sig_vals();
-    let racer_filters = hk::sig_vals();
-    let jobs = hk::sig_vals();
-    let retention_q = hk::sig_vals();
-    let retention_rules = hk::sig_vals();
-    let bundles = hk::sig_vals();
-    let notifs = hk::sig_vals();
+    let racer_st = d::sig_null();
+    let racer_announces = d::sig_vals();
+    let racer_networks = d::sig_vals();
+    let racer_filters = d::sig_vals();
+    let jobs = d::sig_vals();
+    let retention_q = d::sig_vals();
+    let retention_rules = d::sig_vals();
+    let bundles = d::sig_vals();
+    let notifs = d::sig_vals();
 
     // Tab 1: IRC state
-    let irc_search = hk::sig_str("");
-    let irc_decision_filter = hk::sig_str("all");
+    let irc_search = d::sig_str("");
+    let irc_decision_filter = d::sig_str("all");
     let selected_channel = RwSignal::new(Option::<String>::None);
     let replaying_id = RwSignal::new(Option::<String>::None);
     let reconnecting_net = RwSignal::new(Option::<String>::None);
 
     // Tab 2: Worker queue state
-    let job_status_filter = hk::sig_str("all");
-    let job_search = hk::sig_str("");
+    let job_status_filter = d::sig_str("all");
+    let job_search = d::sig_str("");
     let busy_job_id = RwSignal::new(Option::<String>::None);
-    let retrying_bulk = hk::sig_bool(false);
+    let retrying_bulk = d::sig_bool(false);
 
     // Tab 3: Maintenance state
     let maint_busy = RwSignal::new(Option::<&'static str>::None);
     let last_maint = RwSignal::new(Option::<MaintOutput>::None);
-    let transcode_jobs = hk::sig_vals();
+    let transcode_jobs = d::sig_vals();
 
     // Tab 4: Retention & policy state
-    let retention_busy = hk::sig_bool(false);
+    let retention_busy = d::sig_bool(false);
     let retention_preview = RwSignal::new(Option::<Value>::None);
     let exempting_id = RwSignal::new(Option::<String>::None);
     let syncing_bundle_id = RwSignal::new(Option::<String>::None);
@@ -682,49 +696,99 @@ pub fn AutomationWorkspace() -> impl IntoView {
         let retention_ok = mods_empty || app.module_active("retention");
         let policy_ok = mods_empty || app.module_active("policy-sync");
 
-        spawn_local(async move {
-            if racer_ok {
-                if let Ok(v) = api_get("/api/v1/racer/status").await {
-                    let _ = racer_st.try_set(v);
-                }
-                if let Ok(v) = api_get("/api/v1/racer/announces?limit=100").await {
-                    let _ =
-                        racer_announces.try_set(arr_field(&v, &["announces", "items"]).to_vec());
-                }
-                if let Ok(v) = api_get("/api/v1/racer/networks").await {
-                    let _ = racer_networks.try_set(arr_field(&v, &["networks", "items"]).to_vec());
-                }
-                if let Ok(v) = api_get("/api/v1/racer/filters").await {
-                    let _ = racer_filters
-                        .try_set(arr_field(&v, &["filters", "active_filters", "items"]).to_vec());
-                }
-            } else {
-                let _ = racer_st.try_set(Value::Null);
-                let _ = racer_announces.try_set(Vec::new());
-                let _ = racer_networks.try_set(Vec::new());
-                let _ = racer_filters.try_set(Vec::new());
-            }
+        if racer_ok {
+            spawn_req_res(
+                "GET",
+                "/api/v1/racer/status".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let _ = racer_st.try_set(v);
+                    }
+                }),
+            );
+            spawn_req_res(
+                "GET",
+                "/api/v1/racer/announces?limit=100".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let _ = racer_announces
+                            .try_set(arr_field(&v, &["announces", "items"]).to_vec());
+                    }
+                }),
+            );
+            spawn_req_res(
+                "GET",
+                "/api/v1/racer/networks".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let _ =
+                            racer_networks.try_set(arr_field(&v, &["networks", "items"]).to_vec());
+                    }
+                }),
+            );
+            spawn_req_res(
+                "GET",
+                "/api/v1/racer/filters".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let _ = racer_filters.try_set(
+                            arr_field(&v, &["filters", "active_filters", "items"]).to_vec(),
+                        );
+                    }
+                }),
+            );
+        } else {
+            let _ = racer_st.try_set(Value::Null);
+            let _ = racer_announces.try_set(Vec::new());
+            let _ = racer_networks.try_set(Vec::new());
+            let _ = racer_filters.try_set(Vec::new());
+        }
 
-            if retention_ok {
-                if let Ok(v) = api_get("/api/v1/retention/queue").await {
-                    let _ = retention_q.try_set(arr_field(&v, &["queue", "items"]).to_vec());
-                }
-                if let Ok(v) = api_get("/api/v1/retention/rules").await {
-                    let _ = retention_rules.try_set(arr_field(&v, &["rules", "items"]).to_vec());
-                }
-            } else {
-                let _ = retention_q.try_set(Vec::new());
-                let _ = retention_rules.try_set(Vec::new());
-            }
+        if retention_ok {
+            spawn_req_res(
+                "GET",
+                "/api/v1/retention/queue".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let _ = retention_q.try_set(arr_field(&v, &["queue", "items"]).to_vec());
+                    }
+                }),
+            );
+            spawn_req_res(
+                "GET",
+                "/api/v1/retention/rules".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let _ =
+                            retention_rules.try_set(arr_field(&v, &["rules", "items"]).to_vec());
+                    }
+                }),
+            );
+        } else {
+            let _ = retention_q.try_set(Vec::new());
+            let _ = retention_rules.try_set(Vec::new());
+        }
 
-            if policy_ok {
-                if let Ok(v) = api_get("/api/v1/policy/bundles").await {
-                    let _ = bundles.try_set(arr_field(&v, &["bundles", "items"]).to_vec());
-                }
-            } else {
-                let _ = bundles.try_set(Vec::new());
-            }
-        });
+        if policy_ok {
+            spawn_req_res(
+                "GET",
+                "/api/v1/policy/bundles".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let _ = bundles.try_set(arr_field(&v, &["bundles", "items"]).to_vec());
+                    }
+                }),
+            );
+        } else {
+            let _ = bundles.try_set(Vec::new());
+        }
     });
 
     // Fetch notifications & postprocess jobs gated by live module status
@@ -733,23 +797,36 @@ pub fn AutomationWorkspace() -> impl IntoView {
         let notif_ok = app.is_module_running("notifications");
         let pp_ok = app.has_postprocess_worker();
 
-        spawn_local(async move {
-            if notif_ok {
-                if let Ok(v) = api_get("/api/v1/notifications").await {
-                    let _ = notifs
-                        .try_set(arr_field(&v, &["channels", "notifications", "items"]).to_vec());
-                }
-            } else {
-                let _ = notifs.try_set(Vec::new());
-            }
-            if pp_ok {
-                if let Ok(v) = api_get("/api/v1/postprocess/jobs?limit=200").await {
-                    let _ = jobs.try_set(arr_field(&v, &["jobs", "items"]).to_vec());
-                }
-            } else {
-                let _ = jobs.try_set(Vec::new());
-            }
-        });
+        if notif_ok {
+            spawn_req_res(
+                "GET",
+                "/api/v1/notifications".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let _ = notifs.try_set(
+                            arr_field(&v, &["channels", "notifications", "items"]).to_vec(),
+                        );
+                    }
+                }),
+            );
+        } else {
+            let _ = notifs.try_set(Vec::new());
+        }
+        if pp_ok {
+            spawn_req_res(
+                "GET",
+                "/api/v1/postprocess/jobs?limit=200".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let _ = jobs.try_set(arr_field(&v, &["jobs", "items"]).to_vec());
+                    }
+                }),
+            );
+        } else {
+            let _ = jobs.try_set(Vec::new());
+        }
     });
 
     let irc_state = IrcState {
@@ -793,7 +870,7 @@ pub fn AutomationWorkspace() -> impl IntoView {
     };
 
     // Top 4-Card Health Summary KPI Strip
-    let kpi_strip = k::dyn_v(Box::new(move || {
+    let kpi_strip = d::dyn_v_boxed(Box::new(move || {
         let mods_empty = app.modules.get().is_empty();
         let st = racer_st.get();
         let filters_cnt = {
@@ -836,24 +913,41 @@ pub fn AutomationWorkspace() -> impl IntoView {
             (
                 "Kill-Switched".to_string(),
                 "danger",
-                format!("{defs_cnt} defs · {filters_cnt} filters · guard tripped"),
+                crate::api::sbuf!(
+                    defs_cnt,
+                    " defs · ",
+                    filters_cnt,
+                    " filters · guard tripped"
+                ),
             )
         } else if listen_only {
             (
                 "Listen-Only".to_string(),
                 if conn_cnt > 0 { "ok" } else { "info" },
-                format!(
-                    "{conn_cnt}/{} connected · {defs_cnt} defs · {filters_cnt} filters",
-                    nets.len()
+                crate::api::sbuf!(
+                    conn_cnt,
+                    "/",
+                    nets.len(),
+                    " connected · ",
+                    defs_cnt,
+                    " defs · ",
+                    filters_cnt,
+                    " filters"
                 ),
             )
         } else {
             (
                 "Active".to_string(),
                 "accent",
-                format!(
-                    "{conn_cnt}/{} connected · {defs_cnt} defs · {filters_cnt} filters",
-                    nets.len()
+                crate::api::sbuf!(
+                    conn_cnt,
+                    "/",
+                    nets.len(),
+                    " connected · ",
+                    defs_cnt,
+                    " defs · ",
+                    filters_cnt,
+                    " filters"
                 ),
             )
         };
@@ -869,36 +963,48 @@ pub fn AutomationWorkspace() -> impl IntoView {
             )
         } else if jc.failed > 0 {
             (
-                format!("{} failed · {} wait", jc.failed, jc.retry_wait),
+                crate::api::sbuf!(jc.failed, " failed · ", jc.retry_wait, " wait"),
                 "danger",
-                format!(
-                    "{} running · {} queued · {} total",
-                    jc.running, jc.queued, jc.total
+                crate::api::sbuf!(
+                    jc.running,
+                    " running · ",
+                    jc.queued,
+                    " queued · ",
+                    jc.total,
+                    " total"
                 ),
             )
         } else if jc.retry_wait > 0 {
             (
-                format!("{} retry wait", jc.retry_wait),
+                crate::api::fmt_suf(&(jc.retry_wait), " retry wait"),
                 "warn",
-                format!(
-                    "{} running · {} queued · {} total",
-                    jc.running, jc.queued, jc.total
+                crate::api::sbuf!(
+                    jc.running,
+                    " running · ",
+                    jc.queued,
+                    " queued · ",
+                    jc.total,
+                    " total"
                 ),
             )
         } else if jc.running > 0 || jc.queued > 0 {
             (
-                format!("{} active", jc.running + jc.queued),
+                crate::api::fmt_suf(&(jc.running + jc.queued), " active"),
                 "accent",
-                format!(
-                    "{} running · {} queued · {} done",
-                    jc.running, jc.queued, jc.done
+                crate::api::sbuf!(
+                    jc.running,
+                    " running · ",
+                    jc.queued,
+                    " queued · ",
+                    jc.done,
+                    " done"
                 ),
             )
         } else {
             (
-                format!("{} jobs", jc.total),
+                crate::api::fmt_suf(&(jc.total), " jobs"),
                 "ok",
-                format!("{} completed · queue clear", jc.done),
+                crate::api::fmt_suf(&(jc.done), " completed · queue clear"),
             )
         };
 
@@ -921,49 +1027,54 @@ pub fn AutomationWorkspace() -> impl IntoView {
             .count();
         let b_cnt = bundles.get().len();
         let n_cnt = notifs.get().len();
-        let ret_val = format!("{due_cnt} due");
+        let ret_val = crate::api::fmt_suf(&(due_cnt), " due");
         let ret_tone = if due_cnt > 0 { "warn" } else { "ok" };
-        let ret_detail = format!(
-            "{} queued · {b_cnt} bundles · {n_cnt} notif channel(s)",
-            rq.len()
+        let ret_detail = crate::api::sbuf!(
+            rq.len(),
+            " queued · ",
+            b_cnt,
+            " bundles · ",
+            n_cnt,
+            " notif channel(s)"
         );
 
-        k::div(
+        d::el(
             "kpi-grid",
             vec![
-                hk::kpi_tone("IRC Announcer", irc_val, irc_detail, irc_tone),
-                hk::kpi_tone("Worker Queue", wq_val, wq_detail, wq_tone),
-                hk::kpi_tone("Maintenance & Hygiene", maint_val, maint_detail, maint_tone),
-                hk::kpi_tone("Retention & Policies", ret_val, ret_detail, ret_tone),
+                d::kpi_tone("IRC Announcer", irc_val, irc_detail, irc_tone),
+                d::kpi_tone("Worker Queue", wq_val, wq_detail, wq_tone),
+                d::kpi_tone("Maintenance & Hygiene", maint_val, maint_detail, maint_tone),
+                d::kpi_tone("Retention & Policies", ret_val, ret_detail, ret_tone),
             ],
         )
     }));
 
     // Segmented Sub-Tab Header Bar
-    let header_bar = k::div(
+    let header_bar = d::el(
         "ops-header-bar",
         vec![
-            hk::div_role(
+            d::el_role(
                 "segmented",
-                "",
                 "tablist",
-                "Automation & IRC workspaces",
+                "Automation & IRC workspaces".to_string(),
+                false,
                 vec![
-                    ok::tab_btn_dyn(
+                    d::tab_btn_dyn(
                         Box::new(move || active_tab.get() == AutoSubTab::Irc),
                         Box::new(|| "IRC Monitor & Filters".to_string()),
                         Box::new(move || active_tab.set(AutoSubTab::Irc)),
                     ),
                     tab_btn_kids(
                         Box::new(move || active_tab.get() == AutoSubTab::Worker),
-                        "display:inline-flex;align-items:center;gap:6px;",
                         Box::new(move || active_tab.set(AutoSubTab::Worker)),
                         vec![
-                            ok::span_dyn(
+                            d::span_dyn(
                                 "",
-                                Box::new(move || format!("Worker Queue ({})", jobs.get().len())),
+                                Box::new(move || {
+                                    crate::api::fmt_wrap("Worker Queue (", &(jobs.get().len()), ")")
+                                }),
                             ),
-                            k::dyn_v(Box::new(move || {
+                            d::dyn_v_boxed(Box::new(move || {
                                 let jc = JobCounts::from_jobs(&jobs.get());
                                 let wf = jc.waiting_or_failed();
                                 if wf > 0 {
@@ -972,28 +1083,28 @@ pub fn AutomationWorkspace() -> impl IntoView {
                                     } else {
                                         "badge warn mono"
                                     };
-                                    k::span(cls, format!("{wf} attn"))
+                                    d::span_t(cls, crate::api::fmt_suf(&(wf), " attn"))
                                 } else {
-                                    sk::empty()
+                                    d::empty()
                                 }
                             })),
                         ],
                     ),
-                    ok::tab_btn_dyn(
+                    d::tab_btn_dyn(
                         Box::new(move || active_tab.get() == AutoSubTab::Maintenance),
                         Box::new(|| "Maintenance & Hygiene".to_string()),
                         Box::new(move || active_tab.set(AutoSubTab::Maintenance)),
                     ),
-                    ok::tab_btn_dyn(
+                    d::tab_btn_dyn(
                         Box::new(move || active_tab.get() == AutoSubTab::Retention),
                         Box::new(|| "Retention & Policies".to_string()),
                         Box::new(move || active_tab.set(AutoSubTab::Retention)),
                     ),
                 ],
             ),
-            k::div(
+            d::el(
                 "ops-action-bar",
-                vec![sk::btn_icon(
+                vec![d::btn_icon(
                     "btn sm",
                     IconKind::Refresh,
                     14,
@@ -1005,14 +1116,14 @@ pub fn AutomationWorkspace() -> impl IntoView {
     );
 
     // Active Tab Body
-    let tab_body = k::dyn_v(Box::new(move || match active_tab.get() {
+    let tab_body = d::dyn_v_boxed(Box::new(move || match active_tab.get() {
         AutoSubTab::Irc => render_irc_tab(irc_state),
         AutoSubTab::Worker => render_worker_tab(worker_state),
         AutoSubTab::Maintenance => render_maintenance_tab(maint_state),
         AutoSubTab::Retention => render_retention_tab(retention_state),
     }));
 
-    k::div("page-wrap", vec![kpi_strip, header_bar, tab_body])
+    d::el("page-wrap", vec![kpi_strip, header_bar, tab_body])
 }
 
 struct NetworkRow {
@@ -1043,19 +1154,19 @@ fn render_irc_tab(s: IrcState) -> AnyView {
         reconnecting_net,
     } = s;
 
-    let module_banner = k::dyn_v(Box::new(move || {
+    let module_banner = d::dyn_v_boxed(Box::new(move || {
         let mods_empty = app.modules.get().is_empty();
         if !mods_empty && !app.is_module_compiled("racer") {
-            return hk::div_role(
+            return d::el_role(
                 "ops-callout warn",
-                "",
                 "alert",
-                "",
-                vec![k::div(
+                String::new(),
+                false,
+                vec![d::el(
                     "",
                     vec![
-                        k::strong("IRC Racer Module Not Compiled".to_string()),
-                        k::div_text(
+                        d::strong_t("IRC Racer Module Not Compiled".to_string()),
+                        d::div_t(
                             "field-hint",
                             "Rebuild with the racer feature enabled to connect to tracker IRC announce channels.".to_string(),
                         ),
@@ -1064,16 +1175,16 @@ fn render_irc_tab(s: IrcState) -> AnyView {
             );
         }
         if !mods_empty && !app.module_active("racer") {
-            return hk::div_role(
+            return d::el_role(
                 "ops-callout info",
-                "",
                 "status",
-                "",
-                vec![k::div(
+                String::new(),
+                false,
+                vec![d::el(
                     "",
                     vec![
-                        k::strong("IRC Announcer Disabled".to_string()),
-                        k::div_text(
+                        d::strong_t("IRC Announcer Disabled".to_string()),
+                        d::div_t(
                             "field-hint",
                             "Enable the racer module in Settings -> Setup & Modules to monitor IRC announce channels and filters.".to_string(),
                         ),
@@ -1081,13 +1192,13 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                 )],
             );
         }
-        sk::empty()
+        d::empty()
     }));
 
     // Human-Readable IRC Status Strip
-    let status_strip = k::div(
+    let status_strip = d::el(
         "card",
-        vec![k::dyn_v(Box::new(move || {
+        vec![d::dyn_v_boxed(Box::new(move || {
             let st = racer_st.get();
             let mod_enabled = st
                 .get("module_enabled")
@@ -1121,13 +1232,13 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                 let lbl = if ks_reason.is_empty() {
                     "Kill Switched".to_string()
                 } else {
-                    format!("Kill Switched: {ks_reason}")
+                    crate::api::fmt_pre("Kill Switched: ", &(ks_reason))
                 };
                 ("danger", lbl)
             } else if !net_ks.is_empty() {
                 (
                     "warn",
-                    format!("Speech Guard: {} network(s) tripped", net_ks.len()),
+                    crate::api::fmt_wrap("Speech Guard: ", &(net_ks.len()), " network(s) tripped"),
                 )
             } else if !mod_enabled || st.is_null() {
                 ("info", "Speech Guard: Standby".to_string())
@@ -1144,13 +1255,13 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                 ("accent", "Mode: Active Auto-Snatch".to_string())
             };
 
-            let mut stack_kids = vec![k::div(
+            let mut stack_kids = vec![d::el(
                 "row",
                 vec![
-                    k::div(
+                    d::el(
                         "flex wrap",
                         vec![
-                            sk::status_badge(
+                            d::status_badge(
                                 if mod_enabled { "ok" } else { "info" },
                                 if mod_enabled {
                                     "Module: Enabled".to_string()
@@ -1158,17 +1269,29 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                                     "Module: Disabled".to_string()
                                 },
                             ),
-                            sk::status_badge(mode_tone, mode_lbl),
-                            sk::status_badge(guard_tone, guard_lbl),
+                            d::status_badge(mode_tone, mode_lbl),
+                            d::status_badge(guard_tone, guard_lbl),
                         ],
                     ),
-                    k::div(
+                    d::el(
                         "flex wrap",
                         vec![
-                            k::span("badge mono", format!("Outbound Sent: {outbound_sent}")),
-                            k::span("badge mono", format!("Staged Secrets: {staged_secrets}")),
-                            k::span("badge mono", format!("Definitions: {defs_count}")),
-                            k::span("badge mono", format!("Filters: {filter_count}")),
+                            d::span_t(
+                                "badge mono",
+                                crate::api::fmt_pre("Outbound Sent: ", &(outbound_sent)),
+                            ),
+                            d::span_t(
+                                "badge mono",
+                                crate::api::fmt_pre("Staged Secrets: ", &(staged_secrets)),
+                            ),
+                            d::span_t(
+                                "badge mono",
+                                crate::api::fmt_pre("Definitions: ", &(defs_count)),
+                            ),
+                            d::span_t(
+                                "badge mono",
+                                crate::api::fmt_pre("Filters: ", &(filter_count)),
+                            ),
                         ],
                     ),
                 ],
@@ -1177,27 +1300,29 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                 let ks_badges: Vec<AnyView> = net_ks
                     .into_iter()
                     .map(|(net, reason)| {
-                        k::span("badge danger sensitive-text", format!("{net}: {reason}"))
+                        d::span_t(
+                            "badge danger sensitive-text",
+                            crate::api::sbuf!(net, ": ", reason),
+                        )
                     })
                     .collect();
-                stack_kids.push(k::div(
+                stack_kids.push(d::el(
                     "ops-callout danger",
-                    vec![sk::el_s(
-                        "stack",
-                        "gap:4px;",
+                    vec![d::el(
+                        "stack g-4",
                         vec![
-                            k::strong("Network Kill Switches Active".to_string()),
-                            k::div("flex wrap", ks_badges),
+                            d::strong_t("Network Kill Switches Active".to_string()),
+                            d::el("flex wrap", ks_badges),
                         ],
                     )],
                 ));
             }
-            k::div("stack", stack_kids)
+            d::el("stack", stack_kids)
         }))],
     );
 
     // Left Card: Recent Announces
-    let announces_head = k::dyn_v(Box::new(move || {
+    let announces_head = d::dyn_v_boxed(Box::new(move || {
         let st = racer_st.get();
         let db_ann = racer_announces.get();
         let live_ann = arr_field(&st, &["recent_announces"]);
@@ -1206,18 +1331,18 @@ fn render_irc_tab(s: IrcState) -> AnyView {
         let df = irc_decision_filter.get();
         let filtered_len = filter_announces(&all_ann, &df, &q).len();
 
-        k::div(
+        d::el(
             "card-head",
-            vec![k::div(
+            vec![d::el(
                 "",
                 vec![
-                    k::div_text(
+                    d::div_t(
                         "card-title",
-                        format!("Recent Announces ({})", all_ann.len()),
+                        crate::api::fmt_wrap("Recent Announces (", &(all_ann.len()), ")"),
                     ),
-                    k::div_text(
+                    d::div_t(
                         "card-sub",
-                        format!("Showing {filtered_len} matching announces"),
+                        crate::api::fmt_wrap("Showing ", &(filtered_len), " matching announces"),
                     ),
                 ],
             )],
@@ -1231,7 +1356,7 @@ fn render_irc_tab(s: IrcState) -> AnyView {
     ]
     .into_iter()
     .map(|(key, lbl)| {
-        hk::chip_btn_dyn(
+        d::chip_btn_dyn(
             Box::new(move || irc_decision_filter.get() == key),
             Box::new(move || lbl.to_string()),
             Box::new(move || irc_decision_filter.set(key.to_string())),
@@ -1239,21 +1364,15 @@ fn render_irc_tab(s: IrcState) -> AnyView {
     })
     .collect();
 
-    let announces_filter_bar = k::div(
+    let announces_filter_bar = d::el(
         "ops-filter-bar",
         vec![
-            k::div("chip-bar", decision_chips),
-            sk::input_sig(
-                "search",
-                "",
-                "",
-                "Filter announces or tracker...",
-                irc_search,
-            ),
+            d::el("chip-bar", decision_chips),
+            d::input_sig("search", "", "Filter announces or tracker...", irc_search),
         ],
     );
 
-    let announces_list = k::dyn_v(Box::new(move || {
+    let announces_list = d::dyn_v_boxed(Box::new(move || {
         let st = racer_st.get();
         let db_ann = racer_announces.get();
         let live_ann = arr_field(&st, &["recent_announces"]);
@@ -1263,13 +1382,13 @@ fn render_irc_tab(s: IrcState) -> AnyView {
         let filtered = filter_announces(&all_ann, &df, &q);
 
         if all_ann.is_empty() {
-            return sk::empty_state(
+            return d::empty_state(
                 "No IRC announces observed yet",
                 "Incoming announces from joined IRC channels will stream here automatically.",
             );
         }
         if filtered.is_empty() {
-            return sk::empty_state(
+            return d::empty_state(
                 "No announces match your filter",
                 "Clear the search box or switch decision filter to view all observed releases.",
             );
@@ -1291,26 +1410,28 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                 let is_fl = b_field(&ann, &["is_freeleech"]);
                 let (dec_tone, dec_lbl) = announce_decision_badge(&decision);
 
-                let mut left_badges =
-                    vec![k::span("badge accent mono", format_tracker_label(&tracker))];
+                let mut left_badges = vec![d::span_t(
+                    "badge accent mono",
+                    format_tracker_label(&tracker),
+                )];
                 if !decision.is_empty() {
-                    left_badges.push(sk::status_badge(dec_tone, dec_lbl));
+                    left_badges.push(d::status_badge(dec_tone, dec_lbl));
                 }
                 if is_fl {
-                    left_badges.push(k::span("badge ok", "Freeleech".to_string()));
+                    left_badges.push(d::span_t("badge ok", "Freeleech".to_string()));
                 }
                 if !category.is_empty() {
-                    left_badges.push(k::span("badge", category));
+                    left_badges.push(d::span_t("badge", category));
                 }
 
                 let mut right_items = Vec::new();
                 if !ts.is_empty() {
-                    right_items.push(k::span("mono field-hint", ts));
+                    right_items.push(d::span_t("mono field-hint", ts));
                 }
                 if !id.is_empty() {
                     let id_d = id.clone();
                     let id_c = id;
-                    right_items.push(hk::btn_busy_lbl(
+                    right_items.push(d::btn_busy_lbl(
                         "btn xs",
                         "Replay",
                         "Replaying...",
@@ -1318,46 +1439,49 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                         Box::new(move || {
                             let rid = id_c.clone();
                             let _ = replaying_id.try_set(Some(rid.clone()));
-                            spawn_local(async move {
-                                let res = api_post(
-                                    &format!("/api/v1/racer/announces/{}/replay", url_encode(&rid)),
-                                    json!({}),
-                                )
-                                .await;
-                                let _ = replaying_id.try_set(None);
-                                match res {
-                                    Ok(v) => {
-                                        let matched = b_field(&v, &["matched"]);
-                                        app.toast(
-                                            if matched { "ok" } else { "info" },
-                                            if matched {
-                                                "Announce replayed — filter matched"
-                                            } else {
-                                                "Announce replayed — no filter matched"
-                                            },
-                                        );
-                                        app.trigger_refresh();
+                            spawn_req_res(
+                                "POST",
+                                crate::api::fmt_wrap(
+                                    "/api/v1/racer/announces/",
+                                    &(url_encode(&rid)),
+                                    "/replay",
+                                ),
+                                Some(json!({})),
+                                Box::new(move |res| {
+                                    let _ = replaying_id.try_set(None);
+                                    match res {
+                                        Ok(v) => {
+                                            let matched = b_field(&v, &["matched"]);
+                                            app.toast(
+                                                if matched { "ok" } else { "info" },
+                                                if matched {
+                                                    "Announce replayed — filter matched"
+                                                } else {
+                                                    "Announce replayed — no filter matched"
+                                                },
+                                            );
+                                            app.trigger_refresh();
+                                        }
+                                        Err(e) => app.toast(
+                                            "danger",
+                                            crate::api::fmt_pre("Replay failed: ", &(e)),
+                                        ),
                                     }
-                                    Err(e) => app.toast("danger", format!("Replay failed: {e}")),
-                                }
-                            });
+                                }),
+                            );
                         }),
                     ));
                 }
 
                 let mut row_kids = vec![
-                    k::div(
+                    d::el(
                         "row",
                         vec![
-                            sk::el_s("flex wrap", "gap:6px;", left_badges),
-                            sk::el_s("flex wrap", "gap:6px;", right_items),
+                            d::el("flex wrap g-6", left_badges),
+                            d::el("flex wrap g-6", right_items),
                         ],
                     ),
-                    sk::el_s(
-                        "",
-                        "font-weight:600;",
-                        vec![k::span("sensitive-text trunc", title)],
-                    ),
+                    d::el("fw-600", vec![d::span_t("sensitive-text trunc", title)]),
                 ];
 
                 if size_bytes > 0
@@ -1373,34 +1497,34 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                         meta.push(channel);
                     }
                     if !filter_name.is_empty() {
-                        meta.push(format!("Filter: {filter_name}"));
+                        meta.push(crate::api::fmt_pre("Filter: ", &(filter_name)));
                     }
                     let mut meta_kids: Vec<AnyView> = vec![meta.join(" · ").into_any()];
                     if !rej.is_empty() {
                         let rej_txt = if meta.is_empty() {
                             rej
                         } else {
-                            format!(" · {rej}")
+                            crate::api::fmt_pre(" · ", &(rej))
                         };
-                        meta_kids.push(k::span("", rej_txt));
+                        meta_kids.push(d::span_t("", rej_txt));
                     }
-                    row_kids.push(k::div("field-hint sensitive-text", meta_kids));
+                    row_kids.push(d::el("field-hint sensitive-text", meta_kids));
                 }
 
-                k::div("ops-job-row", row_kids)
+                d::el("ops-job-row", row_kids)
             })
             .collect();
 
-        k::div("ops-scroll-list", rows)
+        d::el("ops-scroll-list", rows)
     }));
 
-    let left_card = k::div(
+    let left_card = d::el(
         "card",
         vec![announces_head, announces_filter_bar, announces_list],
     );
 
     // Right Card: Channel Transcripts, Networks, Filters & Outbound Audit
-    let transcripts_view = k::dyn_v(Box::new(move || {
+    let transcripts_view = d::dyn_v_boxed(Box::new(move || {
         let st = racer_st.get();
         let transcripts: BTreeMap<String, Vec<Value>> = st
             .get("channel_transcripts")
@@ -1413,13 +1537,12 @@ fn render_irc_tab(s: IrcState) -> AnyView {
             .unwrap_or_default();
 
         if transcripts.is_empty() {
-            return k::div(
+            return d::el(
                 "subbox",
                 vec![
-                    k::div_text("field-label", "Channel Transcripts".to_string()),
-                    sk::div_ts(
-                        "field-hint",
-                        "margin-top:4px;",
+                    d::div_t("field-label", "Channel Transcripts".to_string()),
+                    d::div_t(
+                        "field-hint mt-4",
                         "No IRC channel transcripts recorded yet.".to_string(),
                     ),
                 ],
@@ -1441,7 +1564,7 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                 let lbl = format_channel_chip_label(key, count);
                 let is_act = *key == active_key;
                 let k_click = key.clone();
-                sk::btn_s(
+                d::btn_s(
                     if is_act { "chip active" } else { "chip" },
                     lbl,
                     move || selected_channel.set(Some(k_click.clone())),
@@ -1449,31 +1572,32 @@ fn render_irc_tab(s: IrcState) -> AnyView {
             })
             .collect();
 
-        sk::el_s(
-            "stack",
-            "gap:8px;",
+        d::el(
+            "stack g-8",
             vec![
-                k::div(
+                d::el(
                     "row",
                     vec![
-                        k::span(
+                        d::span_t(
                             "field-label",
-                            format!("Channel Transcripts ({})", keys.len()),
+                            crate::api::fmt_wrap("Channel Transcripts (", &(keys.len()), ")"),
                         ),
-                        k::span("badge mono", format!("{} line(s)", active_lines.len())),
+                        d::span_t(
+                            "badge mono",
+                            crate::api::fmt_suf(&(active_lines.len()), " line(s)"),
+                        ),
                     ],
                 ),
-                k::div("chip-bar", chips),
-                hk::pre_dyn(
+                d::el("chip-bar", chips),
+                d::pre_dyn(
                     "ops-detail-pre sensitive-text",
-                    "",
                     Box::new(move || active_text.clone()),
                 ),
             ],
         )
     }));
 
-    let networks_view = k::dyn_v(Box::new(move || {
+    let networks_view = d::dyn_v_boxed(Box::new(move || {
         let st = racer_st.get();
         let tel_list = arr_field(&st, &["networks"]);
         let db_nets = racer_networks.get();
@@ -1510,9 +1634,9 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                 .unwrap_or_default();
 
             seen_names.insert(name.to_ascii_lowercase());
-            seen_names.insert(format!(
-                "{}:{}",
+            seen_names.insert(crate::api::sbuf!(
                 server.to_ascii_lowercase(),
+                ":",
                 nick.to_ascii_lowercase()
             ));
             rows.push(NetworkRow {
@@ -1534,11 +1658,8 @@ fn render_irc_tab(s: IrcState) -> AnyView {
             let server = s_field(tel, &["server"]).to_string();
             let nick = s_field(tel, &["nick"]).to_string();
             let preset = s_field(tel, &["tracker_preset"]).to_string();
-            let sig_key = format!(
-                "{}:{}",
-                server.to_ascii_lowercase(),
-                nick.to_ascii_lowercase()
-            );
+            let sig_key =
+                crate::api::sbuf!(server.to_ascii_lowercase(), ":", nick.to_ascii_lowercase());
             if seen_names.contains(&sig_key) || seen_names.contains(&preset.to_ascii_lowercase()) {
                 continue;
             }
@@ -1572,12 +1693,12 @@ fn render_irc_tab(s: IrcState) -> AnyView {
             });
         }
 
-        let mut stack_kids = vec![k::div_text(
+        let mut stack_kids = vec![d::div_t(
             "field-label",
-            format!("IRC Networks ({})", rows.len()),
+            crate::api::fmt_wrap("IRC Networks (", &(rows.len()), ")"),
         )];
         if rows.is_empty() {
-            stack_kids.push(k::div_text(
+            stack_kids.push(d::div_t(
                 "field-hint",
                 "No IRC networks configured.".to_string(),
             ));
@@ -1605,17 +1726,14 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                 let tid_txt = target_id;
                 let name_for_modal = net.name.clone();
                 let joined_summary = if net.joined.is_empty() {
-                    format!("{} seen", net.announces_seen)
+                    crate::api::fmt_suf(&(net.announces_seen), " seen")
                 } else {
-                    format!("{} · {} seen", net.joined.join(", "), net.announces_seen)
+                    crate::api::sbuf!(net.joined.join(", "), " · ", net.announces_seen, " seen")
                 };
                 let err = net.last_error;
-                let net_endpoint = format!(
-                    "{}@{}:{} · {joined_summary}",
-                    net.nick, net.server, net.port
-                );
+                let net_endpoint = crate::api::sbuf!(net.nick, "@", net.server, ":", net.port, " · ", joined_summary);
 
-                let reconnect_btn = hk::btn_busy_dis(
+                let reconnect_btn = d::btn_busy_dis(
                     if ks { "btn xs warning" } else { "btn xs" },
                     if ks { "Ack & Reconnect" } else { "Reconnect" },
                     "Reconnecting...",
@@ -1627,79 +1745,69 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                         let nid = tid_btn.clone();
                         if ks {
                             app.danger_confirm.set(Some(DangerConfirmReq {
-                                title: format!(
-                                    "Acknowledge Kill-Switch & Reconnect — {name_for_modal}"
-                                ),
+                                title: crate::api::fmt_pre("Acknowledge Kill-Switch & Reconnect — ", &(name_for_modal)),
                                 subtitle: "Clears per-network kill-switch flag and reconnects IRC supervisor".to_string(),
                                 blast_summary: "Only reconnect after verifying email-bridge/outbound guard rules are safe."
                                     .to_string(),
                                 confirm_label: "Ack & Reconnect".to_string(),
                                 ack_label: None,
-                                endpoint: format!(
-                                    "/api/v1/racer/networks/{}/reconnect",
-                                    url_encode(&nid)
-                                ),
+                                endpoint: crate::api::fmt_wrap("/api/v1/racer/networks/", &(url_encode(&nid)), "/reconnect"),
                                 method: "POST".to_string(),
                                 payload: json!({ "ack_kill_switch": true }),
-                                on_done_msg: format!("Reconnected {name_for_modal}"),
+                                on_done_msg: crate::api::fmt_pre("Reconnected ", &(name_for_modal)),
                             }));
                             return;
                         }
                         let _ = reconnecting_net.try_set(Some(nid.clone()));
-                        spawn_local(async move {
-                            let res = api_post(
-                                &format!("/api/v1/racer/networks/{}/reconnect", url_encode(&nid)),
-                                json!({ "ack_kill_switch": false }),
-                            )
-                            .await;
-                            let _ = reconnecting_net.try_set(None);
-                            match res {
-                                Ok(_) => {
-                                    app.toast("ok", "Network reconnect queued");
-                                    app.trigger_refresh();
+                        spawn_req_res(
+                            "POST",
+                            crate::api::fmt_wrap("/api/v1/racer/networks/", &(url_encode(&nid)), "/reconnect"),
+                            Some(json!({ "ack_kill_switch": false })),
+                            Box::new(move |res| {
+                                let _ = reconnecting_net.try_set(None);
+                                match res {
+                                    Ok(_) => {
+                                        app.toast("ok", "Network reconnect queued");
+                                        app.trigger_refresh();
+                                    }
+                                    Err(e) => app.toast("danger", crate::api::fmt_pre("Reconnect failed: ", &(e))),
                                 }
-                                Err(e) => app.toast("danger", format!("Reconnect failed: {e}")),
-                            }
-                        });
+                            }),
+                        );
                     }),
                 );
 
                 let mut row_kids = vec![
-                    k::div(
+                    d::el(
                         "row",
                         vec![
-                            sk::el_s(
-                                "flex wrap",
-                                "gap:6px;",
+                            d::el(
+                                "flex wrap g-6",
                                 vec![
-                                    sk::strong_cls("sensitive-text", net.name),
-                                    sk::status_badge(tone, st_lbl),
+                                    d::strong_cls("sensitive-text", net.name),
+                                    d::status_badge(tone, st_lbl),
                                 ],
                             ),
                             reconnect_btn,
                         ],
                     ),
-                    k::div_text("field-hint mono sensitive-text", net_endpoint),
+                    d::div_t("field-hint mono sensitive-text", net_endpoint),
                 ];
                 if !err.is_empty() {
-                    row_kids.push(sk::div_ts(
-                        "field-hint sensitive-text",
-                        "color:var(--danger-fg);",
-                        err,
-                    ));
+                    row_kids.push(d::div_t("field-hint sensitive-text fg-danger", err));
                 }
-                k::div("ops-job-row", row_kids)
+                d::el("ops-job-row", row_kids)
             }));
         }
 
-        sk::el_s("stack", "gap:6px;", stack_kids)
+        d::el("stack g-6", stack_kids)
     }));
 
-    let filters_view = k::dyn_v(Box::new(move || {
+    let filters_view = d::dyn_v_boxed(Box::new(move || {
         let flts = racer_filters.get();
         let flts_len = flts.len();
         let body = if flts.is_empty() {
-            k::div_text(
+            d::div_t(
                 "field-hint",
                 "No autobrr/racer filters configured.".to_string(),
             )
@@ -1726,25 +1834,23 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                         meta.push(regex);
                     }
                     if prio != 0 {
-                        meta.push(format!("prio {prio}"));
+                        meta.push(crate::api::fmt_pre("prio ", &(prio)));
                     }
                     if act_cnt > 0 {
-                        meta.push(format!("{act_cnt} action(s)"));
+                        meta.push(crate::api::fmt_suf(&(act_cnt), " action(s)"));
                     }
-                    let mut left =
-                        vec![sk::div_ts("trunc sensitive-text", "font-weight:600;", name)];
+                    let mut left = vec![d::div_t("trunc sensitive-text fw-600", name)];
                     if !meta.is_empty() {
-                        left.push(k::div_text(
+                        left.push(d::div_t(
                             "field-hint mono trunc sensitive-text",
                             meta.join(" · "),
                         ));
                     }
-                    sk::el_s(
-                        "subbox row",
-                        "padding:8px 10px;",
+                    d::el(
+                        "subbox row p-8-10",
                         vec![
-                            sk::el_s("", "min-width:0;flex:1;", left),
-                            sk::status_badge(
+                            d::el("mw-0 f-1", left),
+                            d::status_badge(
                                 if enabled { "ok" } else { "info" },
                                 if enabled {
                                     "Enabled".to_string()
@@ -1756,25 +1862,27 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                     )
                 })
                 .collect();
-            sk::el_s("stack", "gap:6px;", rows)
+            d::el("stack g-6", rows)
         };
 
-        sk::el_s(
-            "stack",
-            "gap:6px;",
+        d::el(
+            "stack g-6",
             vec![
-                k::div_text("field-label", format!("Announce Filters ({flts_len})")),
+                d::div_t(
+                    "field-label",
+                    crate::api::fmt_wrap("Announce Filters (", &(flts_len), ")"),
+                ),
                 body,
             ],
         )
     }));
 
-    let audit_view = k::dyn_v(Box::new(move || {
+    let audit_view = d::dyn_v_boxed(Box::new(move || {
         let st = racer_st.get();
         let audit = arr_field(&st, &["outbound_audit"]).to_vec();
         let count = audit.len();
         let body = if audit.is_empty() {
-            k::div_text(
+            d::div_t(
                 "field-hint",
                 "0 email-authorized IRC replies sent.".to_string(),
             )
@@ -1789,47 +1897,46 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                     let sender = s_field(&a, &["sender_email"]).to_string();
                     let preview = s_field(&a, &["preview"]).to_string();
                     let mut kids = vec![
-                        k::div(
+                        d::el(
                             "row",
                             vec![
-                                hk::span_ex(
-                                    "mono sensitive-text",
-                                    "font-size:12px;font-weight:600;",
-                                    String::new(),
-                                    format!("{net} -> {target}"),
+                                d::span_t(
+                                    "mono sensitive-text fs-12 fw-600",
+                                    crate::api::sbuf!(net, " -> ", target),
                                 ),
-                                k::span("mono field-hint", at),
+                                d::span_t("mono field-hint", at),
                             ],
                         ),
-                        k::div_text("field-hint sensitive-text", format!("Auth: {sender}")),
+                        d::div_t(
+                            "field-hint sensitive-text",
+                            crate::api::fmt_pre("Auth: ", &(sender)),
+                        ),
                     ];
                     if !preview.is_empty() {
-                        kids.push(sk::div_ts(
-                            "mono trunc sensitive-text",
-                            "font-size:12px;",
-                            preview,
-                        ));
+                        kids.push(d::div_t("mono trunc sensitive-text fs-12", preview));
                     }
-                    sk::el_s("subbox stack", "padding:8px 10px;gap:3px;", kids)
+                    d::el("subbox stack p-8-10 g-3", kids)
                 })
                 .collect();
-            sk::el_s("stack", "gap:6px;", rows)
+            d::el("stack g-6", rows)
         };
 
-        sk::el_s(
-            "stack",
-            "gap:6px;",
+        d::el(
+            "stack g-6",
             vec![
-                k::div_text("field-label", format!("Outbound Reply Audit ({count})")),
+                d::div_t(
+                    "field-label",
+                    crate::api::fmt_wrap("Outbound Reply Audit (", &(count), ")"),
+                ),
                 body,
             ],
         )
     }));
 
-    let right_card = k::div(
+    let right_card = d::el(
         "card",
         vec![
-            k::div_text("card-title", "Channel Transcripts & Networks".to_string()),
+            d::div_t("card-title", "Channel Transcripts & Networks".to_string()),
             transcripts_view,
             networks_view,
             filters_view,
@@ -1837,16 +1944,16 @@ fn render_irc_tab(s: IrcState) -> AnyView {
         ],
     );
 
-    let raw_json = k::dyn_v(Box::new(move || {
-        hk::raw_json(racer_st.get(), "Inspect raw IRC announcer JSON")
+    let raw_json = d::dyn_v_boxed(Box::new(move || {
+        d::raw_json(racer_st.get(), "Inspect raw IRC announcer JSON")
     }));
 
-    k::div(
+    d::el(
         "stack",
         vec![
             module_banner,
             status_strip,
-            k::div("ops-split-grid", vec![left_card, right_card]),
+            d::el("ops-split-grid", vec![left_card, right_card]),
             raw_json,
         ],
     )
@@ -1862,18 +1969,18 @@ fn render_worker_tab(s: WorkerState) -> AnyView {
         retrying_bulk,
     } = s;
 
-    k::dyn_v(Box::new(move || {
+    d::dyn_v_boxed(Box::new(move || {
         if !app.has_postprocess_worker() {
-            return k::div(
+            return d::el(
                 "card",
-                vec![sk::empty_state(
+                vec![d::empty_state(
                     "Post-process worker inactive",
                     "Enable media-subtitles, media-feeds, collections, media-server, transcode, or integrity.",
                 )],
             );
         }
 
-        let head = k::dyn_v(Box::new(move || {
+        let head = d::dyn_v_boxed(Box::new(move || {
             let all_jobs = jobs.get();
             let jc = JobCounts::from_jobs(&all_jobs);
             let cur_filter = job_status_filter.get();
@@ -1895,98 +2002,145 @@ fn render_worker_tab(s: WorkerState) -> AnyView {
                 .collect();
             let retryable_cnt = retryable_ids.len();
 
-            let mut head_kids = vec![k::div(
+            let mut head_kids = vec![d::el(
                 "",
                 vec![
-                    k::div_text(
+                    d::div_t(
                         "card-title",
-                        format!("Background Post-Process Worker Queue ({})", jc.total),
+                        crate::api::fmt_wrap(
+                            "Background Post-Process Worker Queue (",
+                            &(jc.total),
+                            ")",
+                        ),
                     ),
-                    k::div_text(
+                    d::div_t(
                         "card-sub",
-                        format!(
-                            "Showing {filtered_len} of {} jobs · sorted by priority & schedule",
-                            jc.total
+                        crate::api::sbuf!(
+                            "Showing ",
+                            filtered_len,
+                            " of ",
+                            jc.total,
+                            " jobs · sorted by priority & schedule"
                         ),
                     ),
                 ],
             )];
             if retryable_cnt > 0 {
                 let ids = retryable_ids;
-                head_kids.push(sk::btn_dyn(
+                head_kids.push(d::btn_dyn(
                     move || "btn sm primary",
                     move || retrying_bulk.get(),
                     move || {
                         if retrying_bulk.get() {
                             "Retrying...".to_string()
                         } else {
-                            format!("Retry Waiting/Failed ({retryable_cnt})")
+                            crate::api::fmt_wrap("Retry Waiting/Failed (", &(retryable_cnt), ")")
                         }
                     },
                     move || {
                         let batch = ids.clone();
+                        if batch.is_empty() {
+                            return;
+                        }
                         let _ = retrying_bulk.try_set(true);
-                        spawn_local(async move {
-                            let mut ok = 0usize;
-                            let mut err_cnt = 0usize;
-                            for id in &batch {
-                                match api_post(
-                                    &format!("/api/v1/postprocess/jobs/{}/retry", url_encode(id)),
-                                    json!({}),
-                                )
-                                .await
-                                {
-                                    Ok(_) => ok += 1,
-                                    Err(_) => err_cnt += 1,
-                                }
-                            }
-                            let _ = retrying_bulk.try_set(false);
-                            if err_cnt == 0 {
-                                app.toast("ok", format!("Requeued {ok} waiting/failed job(s)"));
-                            } else {
-                                app.toast(
-                                    "warn",
-                                    format!("Requeued {ok} job(s); {err_cnt} failed"),
-                                );
-                            }
-                            app.trigger_refresh();
-                        });
+                        let rem = Arc::new(AtomicUsize::new(batch.len()));
+                        let ok = Arc::new(AtomicUsize::new(0));
+                        let err_cnt = Arc::new(AtomicUsize::new(0));
+                        for id in batch {
+                            let rem_c = Arc::clone(&rem);
+                            let ok_c = Arc::clone(&ok);
+                            let err_c = Arc::clone(&err_cnt);
+                            spawn_req_res(
+                                "POST",
+                                crate::api::fmt_wrap(
+                                    "/api/v1/postprocess/jobs/",
+                                    &(url_encode(&id)),
+                                    "/retry",
+                                ),
+                                Some(json!({})),
+                                Box::new(move |res| {
+                                    if res.is_ok() {
+                                        ok_c.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        err_c.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    if rem_c.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                        let _ = retrying_bulk.try_set(false);
+                                        let o = ok_c.load(Ordering::Relaxed);
+                                        let e = err_c.load(Ordering::Relaxed);
+                                        if e == 0 {
+                                            app.toast(
+                                                "ok",
+                                                crate::api::fmt_wrap(
+                                                    "Requeued ",
+                                                    &(o),
+                                                    " waiting/failed job(s)",
+                                                ),
+                                            );
+                                        } else {
+                                            app.toast(
+                                                "warn",
+                                                crate::api::sbuf!(
+                                                    "Requeued ",
+                                                    o,
+                                                    " job(s); ",
+                                                    e,
+                                                    " failed"
+                                                ),
+                                            );
+                                        }
+                                        app.trigger_refresh();
+                                    }
+                                }),
+                            );
+                        }
                     },
                 ));
             }
-            k::div("card-head", head_kids)
+            d::el("card-head", head_kids)
         }));
 
-        let chips_view = k::dyn_v(Box::new(move || {
+        let chips_view = d::dyn_v_boxed(Box::new(move || {
             let jc = JobCounts::from_jobs(&jobs.get());
             let chips = [
-                ("all", format!("All ({})", jc.total)),
-                ("running", format!("Running ({})", jc.running)),
-                ("queued", format!("Queued ({})", jc.queued)),
-                ("retry_wait", format!("Retry Wait ({})", jc.retry_wait)),
-                ("failed", format!("Failed ({})", jc.failed)),
-                ("done", format!("Done ({})", jc.done)),
+                ("all", crate::api::fmt_wrap("All (", &(jc.total), ")")),
+                (
+                    "running",
+                    crate::api::fmt_wrap("Running (", &(jc.running), ")"),
+                ),
+                (
+                    "queued",
+                    crate::api::fmt_wrap("Queued (", &(jc.queued), ")"),
+                ),
+                (
+                    "retry_wait",
+                    crate::api::fmt_wrap("Retry Wait (", &(jc.retry_wait), ")"),
+                ),
+                (
+                    "failed",
+                    crate::api::fmt_wrap("Failed (", &(jc.failed), ")"),
+                ),
+                ("done", crate::api::fmt_wrap("Done (", &(jc.done), ")")),
             ];
             let btns: Vec<AnyView> = chips
                 .into_iter()
                 .map(|(key, lbl)| {
-                    hk::chip_btn_dyn(
+                    d::chip_btn_dyn(
                         Box::new(move || job_status_filter.get() == key),
                         Box::new(move || lbl.clone()),
                         Box::new(move || job_status_filter.set(key.to_string())),
                     )
                 })
                 .collect();
-            k::div("chip-bar", btns)
+            d::el("chip-bar", btns)
         }));
 
-        let filter_bar = k::div(
+        let filter_bar = d::el(
             "ops-filter-bar",
             vec![
                 chips_view,
-                sk::input_sig(
+                d::input_sig(
                     "search",
-                    "",
                     "",
                     "Filter jobs, files, errors, or modules...",
                     job_search,
@@ -1994,20 +2148,20 @@ fn render_worker_tab(s: WorkerState) -> AnyView {
             ],
         );
 
-        let list = k::dyn_v(Box::new(move || {
+        let list = d::dyn_v_boxed(Box::new(move || {
             let all_jobs = jobs.get();
             let cur_filter = job_status_filter.get();
             let q = job_search.get().trim().to_ascii_lowercase();
             let filtered = filter_jobs(&all_jobs, &cur_filter, &q);
 
             if all_jobs.is_empty() {
-                return sk::empty_state(
+                return d::empty_state(
                     "No background jobs queued",
                     "Subtitle fetches, transcodes, collection syncs, and integrity checks appear here.",
                 );
             }
             if filtered.is_empty() {
-                return sk::empty_state(
+                return d::empty_state(
                     "No jobs match current filter",
                     "Adjust the status chip or search query above.",
                 );
@@ -2045,19 +2199,19 @@ fn render_worker_tab(s: WorkerState) -> AnyView {
                         "ops-callout warn"
                     };
 
-                    let mut left_badges = vec![k::strong(humanize_job_kind(&kind))];
+                    let mut left_badges = vec![d::strong_t(humanize_job_kind(&kind))];
                     if !mod_id.is_empty() {
-                        left_badges.push(k::span("badge mono", mod_id));
+                        left_badges.push(d::span_t("badge mono", mod_id));
                     }
-                    left_badges.push(sk::status_badge(st_tone, st_lbl));
+                    left_badges.push(d::status_badge(st_tone, st_lbl));
                     if dry_run {
-                        left_badges.push(k::span("badge info", "Dry-Run".to_string()));
+                        left_badges.push(d::span_t("badge info", "Dry-Run".to_string()));
                     }
 
                     let mut action_btns = Vec::new();
                     if is_tc {
                         let jid_tc = id.clone();
-                        action_btns.push(sk::btn_dyn(
+                        action_btns.push(d::btn_dyn(
                             move || "btn xs danger",
                             move || !app.is_module_running("transcode"),
                             move || "Execute (Live)".to_string(),
@@ -2073,7 +2227,7 @@ fn render_worker_tab(s: WorkerState) -> AnyView {
                     let id_retry_txt = id.clone();
                     let id_retry_dis = id.clone();
                     let id_retry_clk = id.clone();
-                    action_btns.push(hk::btn_busy_dis(
+                    action_btns.push(d::btn_busy_dis(
                         "btn xs",
                         "Retry",
                         "Working...",
@@ -2087,28 +2241,32 @@ fn render_worker_tab(s: WorkerState) -> AnyView {
                         Box::new(move || {
                             let jid = id_retry_clk.clone();
                             let _ = busy_job_id.try_set(Some(jid.clone()));
-                            spawn_local(async move {
-                                let res = api_post(
-                                    &format!("/api/v1/postprocess/jobs/{}/retry", url_encode(&jid)),
-                                    json!({}),
-                                )
-                                .await;
-                                let _ = busy_job_id.try_set(None);
-                                match res {
-                                    Ok(_) => {
-                                        app.toast("ok", "Job requeued");
-                                        app.trigger_refresh();
+                            spawn_req_res(
+                                "POST",
+                                crate::api::fmt_wrap(
+                                    "/api/v1/postprocess/jobs/",
+                                    &(url_encode(&jid)),
+                                    "/retry",
+                                ),
+                                Some(json!({})),
+                                Box::new(move |res| {
+                                    let _ = busy_job_id.try_set(None);
+                                    match res {
+                                        Ok(_) => {
+                                            app.toast("ok", "Job requeued");
+                                            app.trigger_refresh();
+                                        }
+                                        Err(e) => app.toast("danger", e.to_string()),
                                     }
-                                    Err(e) => app.toast("danger", e.to_string()),
-                                }
-                            });
+                                }),
+                            );
                         }),
                     ));
 
                     if can_cancel {
                         let id_cancel_dis = id.clone();
                         let id_cancel_clk = id;
-                        action_btns.push(hk::btn_busy_lbl(
+                        action_btns.push(d::btn_busy_lbl(
                             "btn xs ghost",
                             "Cancel",
                             "Working...",
@@ -2118,78 +2276,87 @@ fn render_worker_tab(s: WorkerState) -> AnyView {
                             Box::new(move || {
                                 let jid = id_cancel_clk.clone();
                                 let _ = busy_job_id.try_set(Some(jid.clone()));
-                                spawn_local(async move {
-                                    let res = api_post(
-                                        &format!(
-                                            "/api/v1/postprocess/jobs/{}/cancel",
-                                            url_encode(&jid)
-                                        ),
-                                        json!({}),
-                                    )
-                                    .await;
-                                    let _ = busy_job_id.try_set(None);
-                                    match res {
-                                        Ok(_) => {
-                                            app.toast("ok", "Job cancelled");
-                                            app.trigger_refresh();
+                                spawn_req_res(
+                                    "POST",
+                                    crate::api::fmt_wrap(
+                                        "/api/v1/postprocess/jobs/",
+                                        &(url_encode(&jid)),
+                                        "/cancel",
+                                    ),
+                                    Some(json!({})),
+                                    Box::new(move |res| {
+                                        let _ = busy_job_id.try_set(None);
+                                        match res {
+                                            Ok(_) => {
+                                                app.toast("ok", "Job cancelled");
+                                                app.trigger_refresh();
+                                            }
+                                            Err(e) => app.toast("danger", e.to_string()),
                                         }
-                                        Err(e) => app.toast("danger", e.to_string()),
-                                    }
-                                });
+                                    }),
+                                );
                             }),
                         ));
                     }
 
-                    let mut row_kids = vec![k::div(
+                    let mut row_kids = vec![d::el(
                         "row",
                         vec![
-                            sk::el_s("flex wrap", "gap:6px;", left_badges),
-                            sk::el_s("flex wrap", "gap:6px;", action_btns),
+                            d::el("flex wrap g-6", left_badges),
+                            d::el("flex wrap g-6", action_btns),
                         ],
                     )];
 
                     if !target_ctx.is_empty() {
-                        row_kids.push(k::div(
+                        row_kids.push(d::el(
                             "",
-                            vec![k::span("sensitive-text mono trunc", target_ctx)],
+                            vec![d::span_t("sensitive-text mono trunc", target_ctx)],
                         ));
                     }
 
-                    let mut meta_spans = vec![k::span(
+                    let mut meta_spans = vec![d::span_t(
                         "mono",
-                        format!("Attempt {attempts}/{max_attempts}"),
+                        crate::api::sbuf!("Attempt ", attempts, "/", max_attempts),
                     )];
                     if show_next_retry {
-                        meta_spans.push(k::span("mono", format!("Next retry: {next_run}")));
+                        meta_spans.push(d::span_t(
+                            "mono",
+                            crate::api::fmt_pre("Next retry: ", &(next_run)),
+                        ));
                     }
                     if !updated.is_empty() {
-                        meta_spans.push(k::span("mono", format!("Updated: {updated}")));
+                        meta_spans.push(d::span_t(
+                            "mono",
+                            crate::api::fmt_pre("Updated: ", &(updated)),
+                        ));
                     }
-                    row_kids.push(sk::el_s("flex wrap field-hint", "gap:10px;", meta_spans));
+                    row_kids.push(d::el("flex wrap field-hint g-10", meta_spans));
 
                     if !last_error.is_empty() {
-                        row_kids.push(sk::el_s(
-                            err_cls,
-                            "padding:6px 10px;font-size:12px;",
-                            vec![sk::el_s(
-                                "flex wrap",
-                                "gap:6px;",
+                        row_kids.push(d::el(
+                            if err_cls == "ops-callout danger" {
+                                "ops-callout danger p-6-10 fs-12"
+                            } else {
+                                "ops-callout warn p-6-10 fs-12"
+                            },
+                            vec![d::el(
+                                "flex wrap g-6",
                                 vec![
-                                    k::strong("Last error:".to_string()),
-                                    k::span("sensitive-text", last_error),
+                                    d::strong_t("Last error:".to_string()),
+                                    d::span_t("sensitive-text", last_error),
                                 ],
                             )],
                         ));
                     }
 
-                    k::div("ops-job-row", row_kids)
+                    d::el("ops-job-row", row_kids)
                 })
                 .collect();
 
-            k::div("ops-scroll-list", rows)
+            d::el("ops-scroll-list", rows)
         }));
 
-        k::div("card", vec![head, filter_bar, list])
+        d::el("card", vec![head, filter_bar, list])
     }))
 }
 
@@ -2203,29 +2370,30 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
     } = m;
 
     // Queue Hygiene Card
-    let hygiene_card = k::div(
+    let hygiene_card = d::el(
         "card",
         vec![
-            k::card_head(
-                "Queue Hygiene".to_string(),
-                sk::el_s(
-                    "flex",
-                    "gap:4px;",
-                    vec![
-                        k::span("badge info", "Dry-Run".to_string()),
-                        k::span("badge danger", "Live".to_string()),
-                    ],
-                ),
+            d::el(
+                "card-head",
+                vec![
+                    d::div_t("card-title", "Queue Hygiene".to_string()),
+                    d::el(
+                        "flex g-4",
+                        vec![
+                            d::span_t("badge info", "Dry-Run".to_string()),
+                            d::span_t("badge danger", "Live".to_string()),
+                        ],
+                    ),
+                ],
             ),
-            k::div_text(
+            d::div_t(
                 "field-hint",
                 "Evaluates stalled, failed, or malware-flagged downloads against HnR locks and shared hardlink safety.".to_string(),
             ),
-            sk::el_s(
-                "ops-action-bar",
-                "margin-top:auto;",
+            d::el(
+                "ops-action-bar mt-a",
                 vec![
-                    hk::btn_busy_dis(
+                    d::btn_busy_dis(
                         "btn sm primary",
                         "Preview Hygiene (Dry-Run)",
                         "Evaluating...",
@@ -2241,7 +2409,7 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
                             );
                         }),
                     ),
-                    sk::btn_dyn(
+                    d::btn_dyn(
                         move || "btn sm danger",
                         move || maint_busy.get().is_some(),
                         move || "Execute Hygiene (Live)".to_string(),
@@ -2253,21 +2421,23 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
     );
 
     // Subtitle Missing Scan Card
-    let subtitle_card = k::div(
+    let subtitle_card = d::el(
         "card",
         vec![
-            k::card_head(
-                "Subtitle Missing Scan".to_string(),
-                k::span("badge info", "Dry-Run".to_string()),
+            d::el(
+                "card-head",
+                vec![
+                    d::div_t("card-title", "Subtitle Missing Scan".to_string()),
+                    d::span_t("badge info", "Dry-Run".to_string()),
+                ],
             ),
-            k::div_text(
+            d::div_t(
                 "field-hint",
                 "Scans imported library media files to identify missing sidecar or embedded subtitle tracks.".to_string(),
             ),
-            sk::el_s(
-                "ops-action-bar",
-                "margin-top:auto;",
-                vec![btn_dyn_title(
+            d::el(
+                "ops-action-bar mt-a",
+                vec![d::btn_dyn_title(
                     "btn sm primary",
                     Box::new(move || {
                         let sub_ok = app.modules.get().is_empty()
@@ -2305,32 +2475,33 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
     );
 
     // Transcode Planner Card (when compiled)
-    let transcode_card = k::show_if(
+    let transcode_card = d::show_if_boxed(
         Box::new(move || app.is_module_compiled("transcode")),
         Box::new(move || {
-            k::div(
+            d::el(
                 "card",
                 vec![
-                    k::card_head(
-                        "Transcode Planner".to_string(),
-                        sk::el_s(
-                            "flex",
-                            "gap:4px;",
-                            vec![
-                                k::span("badge info", "Dry-Run".to_string()),
-                                k::span("badge danger", "Live".to_string()),
-                            ],
-                        ),
+                    d::el(
+                        "card-head",
+                        vec![
+                            d::div_t("card-title", "Transcode Planner".to_string()),
+                            d::el(
+                                "flex g-4",
+                                vec![
+                                    d::span_t("badge info", "Dry-Run".to_string()),
+                                    d::span_t("badge danger", "Live".to_string()),
+                                ],
+                            ),
+                        ],
                     ),
-                    k::div_text(
+                    d::div_t(
                         "field-hint",
                         "Plans library codec upgrades and marks files needing Copy-on-Write (nlink > 1 or HnR) vs In-Place Safe.".to_string(),
                     ),
-                    sk::el_s(
-                        "ops-action-bar",
-                        "margin-top:auto;",
+                    d::el(
+                        "ops-action-bar mt-a",
                         vec![
-                            btn_dyn_title(
+                            d::btn_dyn_title(
                                 "btn sm primary",
                                 Box::new(move || {
                                     !app.is_module_running("transcode")
@@ -2360,7 +2531,7 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
                                     );
                                 }),
                             ),
-                            btn_dyn_title(
+                            d::btn_dyn_title(
                                 "btn sm danger",
                                 Box::new(move || {
                                     !app.is_module_running("transcode")
@@ -2397,33 +2568,36 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
                                         }
                                     }
                                     let _ = maint_busy.try_set(Some("Transcode Plan"));
-                                    spawn_local(async move {
-                                        let res = api_post(
-                                            "/api/v1/transcode/plan",
-                                            json!({ "dry_run": true }),
-                                        )
-                                        .await;
-                                        let _ = maint_busy.try_set(None);
-                                        match res {
-                                            Ok(v) => {
-                                                let planned = arr_field(&v, &["jobs"]).to_vec();
-                                                let _ = last_maint.try_set(Some(MaintOutput {
-                                                    kind: MaintKind::Transcode,
-                                                    label: "Transcode Plan".to_string(),
-                                                    is_dry_run: true,
-                                                    data: v,
-                                                }));
-                                                if let Some(first) = planned.first().cloned() {
-                                                    let _ = transcode_jobs.try_set(planned);
-                                                    open_transcode_confirm(app, first);
-                                                } else {
-                                                    let _ = transcode_jobs.try_set(Vec::new());
-                                                    app.toast("info", "No transcode jobs planned");
+                                    spawn_req_res(
+                                        "POST",
+                                        "/api/v1/transcode/plan".to_string(),
+                                        Some(json!({ "dry_run": true })),
+                                        Box::new(move |res| {
+                                            let _ = maint_busy.try_set(None);
+                                            match res {
+                                                Ok(v) => {
+                                                    let planned = arr_field(&v, &["jobs"]).to_vec();
+                                                    let _ = last_maint.try_set(Some(MaintOutput {
+                                                        kind: MaintKind::Transcode,
+                                                        label: "Transcode Plan".to_string(),
+                                                        is_dry_run: true,
+                                                        data: v,
+                                                    }));
+                                                    if let Some(first) = planned.first().cloned() {
+                                                        let _ = transcode_jobs.try_set(planned);
+                                                        open_transcode_confirm(app, first);
+                                                    } else {
+                                                        let _ = transcode_jobs.try_set(Vec::new());
+                                                        app.toast(
+                                                            "info",
+                                                            "No transcode jobs planned",
+                                                        );
+                                                    }
                                                 }
+                                                Err(e) => app.toast("danger", e.to_string()),
                                             }
-                                            Err(e) => app.toast("danger", e.to_string()),
-                                        }
-                                    });
+                                        }),
+                                    );
                                 }),
                             ),
                         ],
@@ -2434,24 +2608,26 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
     );
 
     // Media Integrity Scan Card (when compiled)
-    let integrity_card = k::show_if(
+    let integrity_card = d::show_if_boxed(
         Box::new(move || app.is_module_compiled("integrity")),
         Box::new(move || {
-            k::div(
+            d::el(
                 "card",
                 vec![
-                    k::card_head(
-                        "Media Integrity Scan".to_string(),
-                        k::span("badge ok", "Read-Only Scan".to_string()),
+                    d::el(
+                        "card-head",
+                        vec![
+                            d::div_t("card-title", "Media Integrity Scan".to_string()),
+                            d::span_t("badge ok", "Read-Only Scan".to_string()),
+                        ],
                     ),
-                    k::div_text(
+                    d::div_t(
                         "field-hint",
                         "Verifies file existence, byte sizes, and container magic headers without mutating source files.".to_string(),
                     ),
-                    sk::el_s(
-                        "ops-action-bar",
-                        "margin-top:auto;",
-                        vec![btn_dyn_title(
+                    d::el(
+                        "ops-action-bar mt-a",
+                        vec![d::btn_dyn_title(
                             "btn sm primary",
                             Box::new(move || {
                                 !app.is_module_running("integrity") || maint_busy.get().is_some()
@@ -2487,10 +2663,10 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
     );
 
     // Planned Transcode Jobs Table (when populated)
-    let planned_table = k::show_if(
+    let planned_table = d::show_if_boxed(
         Box::new(move || app.is_module_compiled("transcode") && !transcode_jobs.get().is_empty()),
         Box::new(move || {
-            k::dyn_v(Box::new(move || {
+            d::dyn_v_boxed(Box::new(move || {
                 let tjobs = transcode_jobs.get();
                 let count = tjobs.len();
                 let rows: Vec<AnyView> = tjobs
@@ -2501,12 +2677,12 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
                         let cow = b_field(&tj, &["copy_on_write_required"]);
                         let st = s_field(&tj, &["status"]).replace('_', " ");
                         let tj_exec = tj;
-                        sk::tr_cells(vec![
-                            sk::td_v("", k::span("sensitive-text mono trunc", src)),
-                            sk::td_v("", k::span("badge mono", codec)),
-                            sk::td_v(
+                        d::tr_cells(vec![
+                            d::td_v("", d::span_t("sensitive-text mono trunc", src)),
+                            d::td_v("", d::span_t("badge mono", codec)),
+                            d::td_v(
                                 "",
-                                sk::status_badge(
+                                d::status_badge(
                                     if cow { "warn" } else { "ok" },
                                     if cow {
                                         "CoW Required".to_string()
@@ -2515,10 +2691,10 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
                                     },
                                 ),
                             ),
-                            sk::td_v("", k::span("badge info", st)),
-                            sk::td_v(
+                            d::td_v("", d::span_t("badge info", st)),
+                            d::td_v(
                                 "",
-                                sk::btn_dyn(
+                                d::btn_dyn(
                                     move || "btn xs danger",
                                     move || !app.is_module_running("transcode"),
                                     move || "Execute (Live)".to_string(),
@@ -2529,20 +2705,26 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
                     })
                     .collect();
 
-                k::div(
+                d::el(
                     "card",
                     vec![
-                        k::card_head(
-                            format!("Planned Transcode Jobs ({count})"),
-                            k::btn(
-                                "btn xs",
-                                "Clear",
-                                Box::new(move || transcode_jobs.set(Vec::new())),
-                            ),
+                        d::el(
+                            "card-head",
+                            vec![
+                                d::div_t(
+                                    "card-title",
+                                    crate::api::fmt_wrap("Planned Transcode Jobs (", &(count), ")"),
+                                ),
+                                d::btn(
+                                    "btn xs",
+                                    "Clear",
+                                    Box::new(move || transcode_jobs.set(Vec::new())),
+                                ),
+                            ],
                         ),
-                        hk::table_raw(
+                        d::table_wrap(
                             &["Source Path", "Codec", "Safety", "Status", "Action"],
-                            "max-height:var(--scroll-md);",
+                            "scroll-md",
                             rows,
                         ),
                     ],
@@ -2552,10 +2734,10 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
     );
 
     // Dedicated Maintenance Summary Output Card
-    let output_card = k::dyn_v(Box::new(move || match last_maint.get() {
-        None => k::div(
+    let output_card = d::dyn_v_boxed(Box::new(move || match last_maint.get() {
+        None => d::el(
             "card",
-            vec![sk::empty_state(
+            vec![d::empty_state(
                 "No maintenance scan run in this session",
                 "Choose any Dry-Run preview or read-only scan above to inspect results below.",
             )],
@@ -2563,10 +2745,10 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
         Some(out) => render_maintenance_output(out, last_maint),
     }));
 
-    k::div(
+    d::el(
         "stack",
         vec![
-            k::div(
+            d::el(
                 "auto-grid",
                 vec![hygiene_card, subtitle_card, transcode_card, integrity_card],
             ),
@@ -2587,13 +2769,13 @@ fn render_maintenance_output(
 
     let body_view = if deferred {
         let reason = s_field(&v, &["reason"]).to_string();
-        k::div(
+        d::el(
             "ops-callout warn",
-            vec![k::div(
+            vec![d::el(
                 "",
                 vec![
-                    k::strong("Maintenance Deferred".to_string()),
-                    k::div_text("field-hint", reason),
+                    d::strong_t("Maintenance Deferred".to_string()),
+                    d::div_t("field-hint", reason),
                 ],
             )],
         )
@@ -2609,7 +2791,7 @@ fn render_maintenance_output(
                 let skipped = i_field(&v, &["skipped_count"]);
                 let outcomes = arr_field(&v, &["outcomes"]).to_vec();
                 let detail = if outcomes.is_empty() {
-                    k::div_text(
+                    d::div_t(
                         "field-hint",
                         "No transfers required hygiene intervention.".to_string(),
                     )
@@ -2623,11 +2805,11 @@ fn render_maintenance_output(
                             let verdict = s_field(&o, &["verdict"]).replace('_', " ");
                             let action = s_field(&o, &["action_taken"]).replace('_', " ");
                             let reason = s_field(&o, &["reason"]).to_string();
-                            sk::tr_cells(vec![
-                                sk::td_v("", k::span("sensitive-text trunc", title)),
-                                sk::td_v(
+                            d::tr_cells(vec![
+                                d::td_v("", d::span_t("sensitive-text trunc", title)),
+                                d::td_v(
                                     "",
-                                    k::span(
+                                    d::span_t(
                                         "badge",
                                         if cat.is_empty() {
                                             "—".to_string()
@@ -2636,39 +2818,56 @@ fn render_maintenance_output(
                                         },
                                     ),
                                 ),
-                                sk::td_v("", k::span("badge info", verdict)),
-                                sk::td_v("", k::span("badge accent", action)),
-                                sk::td_t("sensitive-text", reason),
+                                d::td_v("", d::span_t("badge info", verdict)),
+                                d::td_v("", d::span_t("badge accent", action)),
+                                d::td_t("sensitive-text", reason),
                             ])
                         })
                         .collect();
-                    hk::table_raw(
+                    d::table_wrap(
                         &["Release", "Category", "Verdict", "Action", "Reason"],
-                        "max-height:var(--scroll-md);",
+                        "scroll-md",
                         rows,
                     )
                 };
-                k::div(
+                d::el(
                     "stack",
                     vec![
-                        sk::el_s(
-                            "flex wrap",
-                            "gap:6px;",
+                        d::el(
+                            "flex wrap g-6",
                             vec![
-                                k::span("badge mono", format!("Evaluated: {eval}")),
-                                k::span(
+                                d::span_t(
+                                    "badge mono",
+                                    crate::api::fmt_pre("Evaluated: ", &(eval)),
+                                ),
+                                d::span_t(
                                     if flagged > 0 {
                                         "badge warn mono"
                                     } else {
                                         "badge mono"
                                     },
-                                    format!("Flagged: {flagged}"),
+                                    crate::api::fmt_pre("Flagged: ", &(flagged)),
                                 ),
-                                k::span("badge mono", format!("Removed: {removed}")),
-                                k::span("badge mono", format!("Quarantined: {quar}")),
-                                k::span("badge ok mono", format!("HnR Protected: {hnr}")),
-                                k::span("badge mono", format!("Blocklisted: {bl}")),
-                                k::span("badge mono", format!("Skipped: {skipped}")),
+                                d::span_t(
+                                    "badge mono",
+                                    crate::api::fmt_pre("Removed: ", &(removed)),
+                                ),
+                                d::span_t(
+                                    "badge mono",
+                                    crate::api::fmt_pre("Quarantined: ", &(quar)),
+                                ),
+                                d::span_t(
+                                    "badge ok mono",
+                                    crate::api::fmt_pre("HnR Protected: ", &(hnr)),
+                                ),
+                                d::span_t(
+                                    "badge mono",
+                                    crate::api::fmt_pre("Blocklisted: ", &(bl)),
+                                ),
+                                d::span_t(
+                                    "badge mono",
+                                    crate::api::fmt_pre("Skipped: ", &(skipped)),
+                                ),
                             ],
                         ),
                         detail,
@@ -2683,7 +2882,7 @@ fn render_maintenance_output(
                 let mut items = arr_field(&v, &["items"]).to_vec();
                 items.sort_by_key(|it| arr_field(it, &["missing_languages"]).is_empty());
                 let detail = if items.is_empty() {
-                    k::div_text("field-hint", "No library media files scanned.".to_string())
+                    d::div_t("field-hint", "No library media files scanned.".to_string())
                 } else {
                     let rows: Vec<AnyView> = items
                         .into_iter()
@@ -2698,45 +2897,47 @@ fn render_maintenance_output(
                                 .map(ToString::to_string)
                                 .collect();
                             let has_missing = !miss_langs.is_empty();
-                            sk::tr_cells(vec![
-                                sk::td_v("", k::span("sensitive-text mono trunc", fname)),
-                                sk::td_t("mono", if ep.is_empty() { "—".to_string() } else { ep }),
-                                sk::td_t("mono", format!("{present_cnt} track(s)")),
-                                sk::td_v(
+                            d::tr_cells(vec![
+                                d::td_v("", d::span_t("sensitive-text mono trunc", fname)),
+                                d::td_t("mono", if ep.is_empty() { "—".to_string() } else { ep }),
+                                d::td_t("mono", crate::api::fmt_suf(&(present_cnt), " track(s)")),
+                                d::td_v(
                                     "",
                                     if has_missing {
-                                        sk::status_badge("warn", miss_langs.join(", "))
+                                        d::status_badge("warn", miss_langs.join(", "))
                                     } else {
-                                        sk::status_badge("ok", "Complete".to_string())
+                                        d::status_badge("ok", "Complete".to_string())
                                     },
                                 ),
                             ])
                         })
                         .collect();
-                    hk::table_raw(
+                    d::table_wrap(
                         &["File", "Episode", "Present", "Missing Languages"],
-                        "max-height:var(--scroll-md);",
+                        "scroll-md",
                         rows,
                     )
                 };
-                k::div(
+                d::el(
                     "stack",
                     vec![
-                        sk::el_s(
-                            "flex wrap",
-                            "gap:6px;",
+                        d::el(
+                            "flex wrap g-6",
                             vec![
-                                k::span("badge mono", format!("Scanned: {scanned}")),
-                                k::span(
+                                d::span_t(
+                                    "badge mono",
+                                    crate::api::fmt_pre("Scanned: ", &(scanned)),
+                                ),
+                                d::span_t(
                                     if missing > 0 {
                                         "badge warn mono"
                                     } else {
                                         "badge ok mono"
                                     },
-                                    format!("Missing: {missing}"),
+                                    crate::api::fmt_pre("Missing: ", &(missing)),
                                 ),
-                                k::span("badge mono", format!("Queued: {queued}")),
-                                k::span("badge mono", format!("{ms} ms")),
+                                d::span_t("badge mono", crate::api::fmt_pre("Queued: ", &(queued))),
+                                d::span_t("badge mono", crate::api::fmt_suf(&(ms), " ms")),
                             ],
                         ),
                         detail,
@@ -2752,14 +2953,25 @@ fn render_maintenance_output(
                     .filter(|j| b_field(j, &["copy_on_write_required"]))
                     .count();
                 let safe_cnt = tjobs.len().saturating_sub(cow_cnt);
-                sk::el_s(
-                    "flex wrap",
-                    "gap:6px;",
+                d::el(
+                    "flex wrap g-6",
                     vec![
-                        k::span("badge accent mono", format!("Target Codec: {codec}")),
-                        k::span("badge mono", format!("Files Evaluated: {total}")),
-                        k::span("badge warn mono", format!("CoW Required: {cow_cnt}")),
-                        k::span("badge ok mono", format!("In-Place Safe: {safe_cnt}")),
+                        d::span_t(
+                            "badge accent mono",
+                            crate::api::fmt_pre("Target Codec: ", &(codec)),
+                        ),
+                        d::span_t(
+                            "badge mono",
+                            crate::api::fmt_pre("Files Evaluated: ", &(total)),
+                        ),
+                        d::span_t(
+                            "badge warn mono",
+                            crate::api::fmt_pre("CoW Required: ", &(cow_cnt)),
+                        ),
+                        d::span_t(
+                            "badge ok mono",
+                            crate::api::fmt_pre("In-Place Safe: ", &(safe_cnt)),
+                        ),
                     ],
                 )
             }
@@ -2771,21 +2983,26 @@ fn render_maintenance_output(
                 let ms = i_field(&v, &["duration_ms"]);
                 let mut results = arr_field(&v, &["results"]).to_vec();
                 results.sort_by_key(|r| b_field(r, &["healthy"]));
-                let mut kids = vec![sk::el_s(
-                    "flex wrap",
-                    "gap:6px;",
+                let mut kids = vec![d::el(
+                    "flex wrap g-6",
                     vec![
-                        k::span("badge mono", format!("Scanned: {scanned}/{total}")),
-                        k::span("badge ok mono", format!("Healthy: {healthy}")),
-                        k::span(
+                        d::span_t(
+                            "badge mono",
+                            crate::api::sbuf!("Scanned: ", scanned, "/", total),
+                        ),
+                        d::span_t(
+                            "badge ok mono",
+                            crate::api::fmt_pre("Healthy: ", &(healthy)),
+                        ),
+                        d::span_t(
                             if corrupt > 0 {
                                 "badge danger mono"
                             } else {
                                 "badge ok mono"
                             },
-                            format!("Corrupt: {corrupt}"),
+                            crate::api::fmt_pre("Corrupt: ", &(corrupt)),
                         ),
-                        k::span("badge mono", format!("{ms} ms")),
+                        d::span_t("badge mono", crate::api::fmt_suf(&(ms), " ms")),
                     ],
                 )];
                 if !results.is_empty() {
@@ -2797,11 +3014,11 @@ fn render_maintenance_output(
                             let ok = b_field(&r, &["healthy"]);
                             let detail = s_field(&r, &["detail"]).to_string();
                             let reacquire = b_field(&r, &["reacquire_recommended"]);
-                            sk::tr_cells(vec![
-                                sk::td_v("", k::span("sensitive-text mono trunc", path)),
-                                sk::td_v(
+                            d::tr_cells(vec![
+                                d::td_v("", d::span_t("sensitive-text mono trunc", path)),
+                                d::td_v(
                                     "",
-                                    sk::status_badge(
+                                    d::status_badge(
                                         if ok { "ok" } else { "danger" },
                                         if ok {
                                             "Healthy".to_string()
@@ -2812,33 +3029,32 @@ fn render_maintenance_output(
                                         },
                                     ),
                                 ),
-                                sk::td_t("sensitive-text", detail),
+                                d::td_t("sensitive-text", detail),
                             ])
                         })
                         .collect();
-                    kids.push(hk::table_raw(
+                    kids.push(d::table_wrap(
                         &["Media File", "Status", "Detail"],
-                        "max-height:var(--scroll-md);",
+                        "scroll-md",
                         rows,
                     ));
                 }
-                k::div("stack", kids)
+                d::el("stack", kids)
             }
         }
     };
 
-    k::div(
+    d::el(
         "card",
         vec![
-            k::div(
+            d::el(
                 "card-head",
                 vec![
-                    sk::el_s(
-                        "flex wrap",
-                        "gap:8px;",
+                    d::el(
+                        "flex wrap g-8",
                         vec![
-                            k::div_text("card-title", format!("Output: {}", out.label)),
-                            sk::status_badge(
+                            d::div_t("card-title", crate::api::fmt_pre("Output: ", &(out.label))),
+                            d::status_badge(
                                 if out.is_dry_run { "info" } else { "accent" },
                                 if out.is_dry_run {
                                     "Dry-Run".to_string()
@@ -2846,10 +3062,10 @@ fn render_maintenance_output(
                                     "Live".to_string()
                                 },
                             ),
-                            sk::status_badge(tone, summary_text),
+                            d::status_badge(tone, summary_text),
                         ],
                     ),
-                    k::btn(
+                    d::btn(
                         "btn xs ghost",
                         "Dismiss",
                         Box::new(move || last_maint.set(None)),
@@ -2857,7 +3073,7 @@ fn render_maintenance_output(
                 ],
             ),
             body_view,
-            hk::raw_json(raw_clone, "Inspect raw maintenance JSON"),
+            d::raw_json(raw_clone, "Inspect raw maintenance JSON"),
         ],
     )
 }
@@ -2877,50 +3093,45 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
     } = r;
 
     // Top Retention Action Bar
-    let top_bar = k::div(
+    let top_bar = d::el(
         "card",
-        vec![k::div(
+        vec![d::el(
             "ops-header-bar",
             vec![
-                sk::el_s(
-                    "",
-                    "min-width:0;flex:1 1 280px;",
+                d::el(
+                    "mw-0 f-280",
                     vec![
-                        k::div_text("card-title", "Retention Evaluation & Execution".to_string()),
-                        k::div_text(
+                        d::div_t("card-title", "Retention Evaluation & Execution".to_string()),
+                        d::div_t(
                             "card-sub",
                             "Preview unwatched retention candidates in Dry-Run first; live execution fail-closes on active HnR locks and shared hardlinks (nlink > 1).".to_string(),
                         ),
                     ],
                 ),
-                k::div(
+                d::el(
                     "ops-action-bar",
                     vec![
-                        hk::btn_busy_lbl(
+                        d::btn_busy_lbl(
                             "btn sm primary",
                             "Preview Retention (Dry-Run)",
                             "Evaluating...",
                             Box::new(move || retention_busy.get()),
                             Box::new(move || {
-                                let _ = retention_busy.try_set(true);
-                                spawn_local(async move {
-                                    let res = api_post(
-                                        "/api/v1/retention/evaluate",
-                                        json!({ "dry_run": true }),
-                                    )
-                                    .await;
-                                    let _ = retention_busy.try_set(false);
-                                    match res {
-                                        Ok(v) => {
-                                            let _ = retention_preview.try_set(Some(v));
-                                            app.toast("ok", "Retention dry-run evaluation complete");
-                                        }
-                                        Err(e) => app.toast("danger", e.to_string()),
-                                    }
-                                });
+                                spawn_req_cb(
+                                    app,
+                                    "POST",
+                                    "/api/v1/retention/evaluate".to_string(),
+                                    Some(json!({ "dry_run": true })),
+                                    Some(retention_busy),
+                                    "Retention evaluation failed",
+                                    Box::new(move |v| {
+                                        let _ = retention_preview.try_set(Some(v));
+                                        app.toast("ok", "Retention dry-run evaluation complete");
+                                    }),
+                                );
                             }),
                         ),
-                        k::dyn_v(Box::new(move || {
+                        d::dyn_v_boxed(Box::new(move || {
                             let rq = retention_q.get();
                             let total_q = rq.len();
                             let due_q = rq
@@ -2929,7 +3140,7 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                                 .count();
                             let is_empty = total_q == 0;
                             let lbl = if total_q > 0 {
-                                format!("Execute Retention (Live · {total_q})")
+                                crate::api::fmt_wrap("Execute Retention (Live · ", &(total_q), ")")
                             } else {
                                 "Execute Retention (Live)".to_string()
                             };
@@ -2938,7 +3149,7 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                             } else {
                                 "Review and execute due retention removals"
                             };
-                            sk::btn_aria(
+                            d::btn_aria(
                                 "btn sm danger",
                                 lbl,
                                 String::new(),
@@ -2954,9 +3165,9 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
     );
 
     // Retention Dry-Run Evaluation Preview Card
-    let preview_card = k::dyn_v(Box::new(move || {
+    let preview_card = d::dyn_v_boxed(Box::new(move || {
         let Some(prev) = retention_preview.get() else {
-            return sk::empty();
+            return d::empty();
         };
         let dry = b_field(&prev, &["dry_run"]);
         let thresh = i_field(&prev, &["threshold_days"]);
@@ -2967,7 +3178,7 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
         let raw_prev = prev.clone();
 
         let body = if cands.is_empty() {
-            k::div_text(
+            d::div_t(
                 "field-hint",
                 "No catalog items exceeded the unwatched retention threshold.".to_string(),
             )
@@ -2984,20 +3195,20 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                     let hnr = safety.is_some_and(|s| b_field(s, &["hnr_locked"]));
                     let nlink = safety.map_or(1, |s| i_field(s, &["hardlink_count"]));
                     let safety_txt = if hnr && nlink > 1 {
-                        format!("HnR + nlink:{nlink}")
+                        crate::api::fmt_pre("HnR + nlink:", &(nlink))
                     } else if hnr {
                         "HnR Locked".to_string()
                     } else if nlink > 1 {
-                        format!("Hardlinks nlink:{nlink}")
+                        crate::api::fmt_pre("Hardlinks nlink:", &(nlink))
                     } else {
                         "No Locks".to_string()
                     };
-                    sk::tr_cells(vec![
-                        sk::td_v("", k::span("sensitive-text trunc", title)),
-                        sk::td_t("mono", format!("{days}d")),
-                        sk::td_v(
+                    d::tr_cells(vec![
+                        d::td_v("", d::span_t("sensitive-text trunc", title)),
+                        d::td_t("mono", crate::api::fmt_suf(&(days), "d")),
+                        d::td_v(
                             "",
-                            k::span(
+                            d::span_t(
                                 if hnr || nlink > 1 {
                                     "badge ok"
                                 } else {
@@ -3006,9 +3217,9 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                                 safety_txt,
                             ),
                         ),
-                        sk::td_v(
+                        d::td_v(
                             "",
-                            sk::status_badge(
+                            d::status_badge(
                                 if is_elig { "warn" } else { "ok" },
                                 if is_elig {
                                     "Eligible".to_string()
@@ -3017,32 +3228,30 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                                 },
                             ),
                         ),
-                        sk::td_v("", k::span("badge mono", action)),
+                        d::td_v("", d::span_t("badge mono", action)),
                     ])
                 })
                 .collect();
-            hk::table_raw(
+            d::table_wrap(
                 &["Title", "Unwatched", "Safety", "Verdict", "Action"],
-                "max-height:var(--scroll-md);",
+                "scroll-md",
                 rows,
             )
         };
 
-        k::div(
+        d::el(
             "card",
             vec![
-                k::div(
+                d::el(
                     "ops-callout info",
                     vec![
-                        sk::el_s(
-                            "stack",
-                            "gap:6px;flex:1;",
-                            vec![sk::el_s(
-                                "flex wrap",
-                                "gap:6px;",
+                        d::el(
+                            "stack g-6 f-1",
+                            vec![d::el(
+                                "flex wrap g-6",
                                 vec![
-                                    k::strong("Retention Dry-Run Preview".to_string()),
-                                    sk::status_badge(
+                                    d::strong_t("Retention Dry-Run Preview".to_string()),
+                                    d::status_badge(
                                         if dry { "info" } else { "warn" },
                                         if dry {
                                             "Dry-Run".to_string()
@@ -3050,21 +3259,30 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                                             "Live Eval".to_string()
                                         },
                                     ),
-                                    k::span("badge mono", format!("Threshold: {thresh}d")),
-                                    k::span("badge mono", format!("Evaluated: {total_eval}")),
-                                    k::span(
+                                    d::span_t(
+                                        "badge mono",
+                                        crate::api::fmt_wrap("Threshold: ", &(thresh), "d"),
+                                    ),
+                                    d::span_t(
+                                        "badge mono",
+                                        crate::api::fmt_pre("Evaluated: ", &(total_eval)),
+                                    ),
+                                    d::span_t(
                                         if eligible > 0 {
                                             "badge warn mono"
                                         } else {
                                             "badge ok mono"
                                         },
-                                        format!("Eligible: {eligible}"),
+                                        crate::api::fmt_pre("Eligible: ", &(eligible)),
                                     ),
-                                    k::span("badge ok mono", format!("Safety-Blocked: {blocked}")),
+                                    d::span_t(
+                                        "badge ok mono",
+                                        crate::api::fmt_pre("Safety-Blocked: ", &(blocked)),
+                                    ),
                                 ],
                             )],
                         ),
-                        k::btn(
+                        d::btn(
                             "btn xs ghost",
                             "Dismiss",
                             Box::new(move || retention_preview.set(None)),
@@ -3072,19 +3290,19 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                     ],
                 ),
                 body,
-                hk::raw_json(raw_prev, "Inspect raw retention preview JSON"),
+                d::raw_json(raw_prev, "Inspect raw retention preview JSON"),
             ],
         )
     }));
 
     // Left Card: Retention Queue & Rules
-    let left_card = k::dyn_v(Box::new(move || {
+    let left_card = d::dyn_v_boxed(Box::new(move || {
         let rq = retention_q.get();
         let rq_len = rq.len();
         let rules = retention_rules.get();
 
         let queue_body = if rq.is_empty() {
-            sk::empty_state(
+            d::empty_state(
                 "Retention queue is currently empty",
                 "Use Preview Retention (Dry-Run) above to inspect candidate items before queuing.",
             )
@@ -3108,18 +3326,17 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                         })
                         .unwrap_or_default();
 
-                    let mut top_row = vec![sk::el_s(
-                        "flex wrap",
-                        "gap:6px;min-width:0;flex:1;",
+                    let mut top_row = vec![d::el(
+                        "flex wrap g-6 mw-0 f-1",
                         vec![
-                            k::span("sensitive-text trunc", title),
-                            sk::status_badge(st_tone, st_lbl),
+                            d::span_t("sensitive-text trunc", title),
+                            d::status_badge(st_tone, st_lbl),
                         ],
                     )];
                     if !id.is_empty() {
                         let id_dis = id.clone();
                         let id_clk = id;
-                        top_row.push(hk::btn_busy_lbl(
+                        top_row.push(d::btn_busy_lbl(
                             "btn xs",
                             "Exempt",
                             "Exempting...",
@@ -3129,58 +3346,65 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                             Box::new(move || {
                                 let rid = id_clk.clone();
                                 let _ = exempting_id.try_set(Some(rid.clone()));
-                                spawn_local(async move {
-                                    let res = api_post(
-                                        &format!(
-                                            "/api/v1/retention/items/{}/exempt",
-                                            url_encode(&rid)
-                                        ),
-                                        json!({ "exempt": true }),
-                                    )
-                                    .await;
-                                    let _ = exempting_id.try_set(None);
-                                    match res {
-                                        Ok(_) => {
-                                            app.toast("ok", "Item marked exempt from retention");
-                                            app.trigger_refresh();
+                                spawn_req_res(
+                                    "POST",
+                                    crate::api::fmt_wrap(
+                                        "/api/v1/retention/items/",
+                                        &(url_encode(&rid)),
+                                        "/exempt",
+                                    ),
+                                    Some(json!({ "exempt": true })),
+                                    Box::new(move |res| {
+                                        let _ = exempting_id.try_set(None);
+                                        match res {
+                                            Ok(_) => {
+                                                app.toast(
+                                                    "ok",
+                                                    "Item marked exempt from retention",
+                                                );
+                                                app.trigger_refresh();
+                                            }
+                                            Err(e) => app.toast("danger", e.to_string()),
                                         }
-                                        Err(e) => app.toast("danger", e.to_string()),
-                                    }
-                                });
+                                    }),
+                                );
                             }),
                         ));
                     }
 
                     let mut row_kids = vec![
-                        k::div("row", top_row),
-                        k::div_text(
+                        d::el("row", top_row),
+                        d::div_t(
                             "field-hint mono",
                             if elig.is_empty() {
                                 "Eligible: immediate".to_string()
                             } else {
-                                format!("Eligible at: {elig}")
+                                crate::api::fmt_pre("Eligible at: ", &(elig))
                             },
                         ),
                     ];
                     if !reasons.is_empty() {
-                        row_kids.push(k::div_text("field-hint sensitive-text", reasons));
+                        row_kids.push(d::div_t("field-hint sensitive-text", reasons));
                     }
-                    k::div("ops-job-row", row_kids)
+                    d::el("ops-job-row", row_kids)
                 })
                 .collect();
-            k::div("ops-scroll-list", rows)
+            d::el("ops-scroll-list", rows)
         };
 
         let mut card_kids = vec![
-            k::div(
+            d::el(
                 "card-head",
-                vec![k::div(
+                vec![d::el(
                     "",
                     vec![
-                        k::div_text("card-title", format!("Retention Queue ({rq_len})")),
-                        k::div_text(
+                        d::div_t(
+                            "card-title",
+                            crate::api::fmt_wrap("Retention Queue (", &(rq_len), ")"),
+                        ),
+                        d::div_t(
                             "card-sub",
-                            format!("{} configured retention rule(s)", rules.len()),
+                            crate::api::fmt_suf(&(rules.len()), " configured retention rule(s)"),
                         ),
                     ],
                 )],
@@ -3189,7 +3413,7 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
         ];
 
         if !rules.is_empty() {
-            let mut rule_kids = vec![k::div_text(
+            let mut rule_kids = vec![d::div_t(
                 "field-label",
                 "Configured Retention Rules".to_string(),
             )];
@@ -3202,9 +3426,9 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                 let dry = b_field(&r, &["dry_run"]);
                 let mut badges = Vec::new();
                 if dry {
-                    badges.push(k::span("badge info", "Dry-Run".to_string()));
+                    badges.push(d::span_t("badge info", "Dry-Run".to_string()));
                 }
-                badges.push(sk::status_badge(
+                badges.push(d::status_badge(
                     if enabled { "ok" } else { "info" },
                     if enabled {
                         "Enabled".to_string()
@@ -3212,40 +3436,45 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                         "Paused".to_string()
                     },
                 ));
-                sk::el_s(
-                    "subbox row",
-                    "padding:8px 10px;",
+                d::el(
+                    "subbox row p-8-10",
                     vec![
-                        sk::el_s(
-                            "",
-                            "min-width:0;flex:1;",
+                        d::el(
+                            "mw-0 f-1",
                             vec![
-                                sk::div_ts("", "font-weight:600;", rname),
-                                k::div_text(
+                                d::div_t("fw-600", rname),
+                                d::div_t(
                                     "field-hint mono",
-                                    format!("{kind} · >={days}d unwatched · {grace}d grace"),
+                                    crate::api::sbuf!(
+                                        kind,
+                                        " · >=",
+                                        days,
+                                        "d unwatched · ",
+                                        grace,
+                                        "d grace"
+                                    ),
                                 ),
                             ],
                         ),
-                        sk::el_s("flex", "gap:4px;", badges),
+                        d::el("flex g-4", badges),
                     ],
                 )
             }));
-            card_kids.push(sk::el_s("stack", "gap:6px;margin-top:4px;", rule_kids));
+            card_kids.push(d::el("stack g-6 mt-4", rule_kids));
         }
 
-        k::div("card", card_kids)
+        d::el("card", card_kids)
     }));
 
     // Right Card: Policy Bundles & Notification Channels
-    let right_card = k::dyn_v(Box::new(move || {
+    let right_card = d::dyn_v_boxed(Box::new(move || {
         let blist = bundles.get();
         let nlist = notifs.get();
         let blist_len = blist.len();
         let nlist_len = nlist.len();
 
         let bundles_body = if blist.is_empty() {
-            sk::empty_state(
+            d::empty_state(
                 "No policy bundles loaded",
                 "Enable policy-sync in Settings -> Setup & Modules to inspect quality bundles.",
             )
@@ -3297,34 +3526,37 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                         }
                     };
                     let (st_tone, st_lbl) = if !synced_rev.is_empty() && !drift {
-                        ("ok", format!("Synced · {synced_rev}"))
+                        ("ok", crate::api::fmt_pre("Synced · ", &(synced_rev)))
                     } else if !synced_rev.is_empty() && drift {
                         ("warn", "Drift Detected".to_string())
                     } else {
                         ("info", "Available Preset".to_string())
                     };
                     let desc = if !prof_name.is_empty() && !source.is_empty() {
-                        format!("{source} · Profile: {prof_name}")
+                        crate::api::sbuf!(source, " · Profile: ", prof_name)
                     } else if !prof_name.is_empty() {
-                        format!("Profile: {prof_name}")
+                        crate::api::fmt_pre("Profile: ", &(prof_name))
                     } else {
                         s_field(&b, &["description"]).to_string()
                     };
 
                     let mut left = vec![
-                        k::strong(name),
-                        k::span("badge accent", target_disp),
-                        k::span("badge mono", format!("{rule_cnt} rules")),
+                        d::strong_t(name),
+                        d::span_t("badge accent", target_disp),
+                        d::span_t("badge mono", crate::api::fmt_suf(&(rule_cnt), " rules")),
                     ];
                     if !revision.is_empty() {
-                        left.push(k::span("badge mono", format!("v{revision}")));
+                        left.push(d::span_t(
+                            "badge mono",
+                            crate::api::fmt_pre("v", &(revision)),
+                        ));
                     }
 
-                    let mut right = vec![sk::status_badge(st_tone, st_lbl)];
+                    let mut right = vec![d::status_badge(st_tone, st_lbl)];
                     if !id.is_empty() {
                         let bid_dis = id.clone();
                         let bid_clk = id;
-                        right.push(hk::btn_busy_lbl(
+                        right.push(d::btn_busy_lbl(
                             "btn xs",
                             "Dry-Run Sync",
                             "Previewing...",
@@ -3334,49 +3566,52 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                             Box::new(move || {
                                 let bid = bid_clk.clone();
                                 let _ = syncing_bundle_id.try_set(Some(bid.clone()));
-                                spawn_local(async move {
-                                    let res = api_post(
-                                        "/api/v1/policy/sync",
-                                        json!({ "bundle_id": bid, "dry_run": true }),
-                                    )
-                                    .await;
-                                    let _ = syncing_bundle_id.try_set(None);
-                                    match res {
-                                        Ok(v) => {
-                                            let _ = bundle_sync_preview.try_set(Some(v));
-                                            app.toast("ok", "Policy dry-run preview ready");
+                                spawn_req_res(
+                                    "POST",
+                                    "/api/v1/policy/sync".to_string(),
+                                    Some(json!({ "bundle_id": bid, "dry_run": true })),
+                                    Box::new(move |res| {
+                                        let _ = syncing_bundle_id.try_set(None);
+                                        match res {
+                                            Ok(v) => {
+                                                let _ = bundle_sync_preview.try_set(Some(v));
+                                                app.toast("ok", "Policy dry-run preview ready");
+                                            }
+                                            Err(e) => app.toast("danger", e.to_string()),
                                         }
-                                        Err(e) => app.toast("danger", e.to_string()),
-                                    }
-                                });
+                                    }),
+                                );
                             }),
                         ));
                     }
 
-                    let mut row_kids = vec![k::div(
+                    let mut row_kids = vec![d::el(
                         "row",
                         vec![
-                            sk::el_s("flex wrap", "gap:6px;min-width:0;flex:1;", left),
-                            sk::el_s("flex wrap", "gap:6px;", right),
+                            d::el("flex wrap g-6 mw-0 f-1", left),
+                            d::el("flex wrap g-6", right),
                         ],
                     )];
                     if !desc.is_empty() {
-                        row_kids.push(k::div_text("field-hint", desc));
+                        row_kids.push(d::div_t("field-hint", desc));
                     }
-                    k::div("ops-job-row", row_kids)
+                    d::el("ops-job-row", row_kids)
                 })
                 .collect();
-            k::div("ops-scroll-list", rows)
+            d::el("ops-scroll-list", rows)
         };
 
         let mut card_kids = vec![
-            k::div(
+            d::el(
                 "card-head",
-                vec![k::div(
+                vec![d::el(
                     "",
                     vec![
-                        k::div_text("card-title", format!("Policy Bundles ({blist_len})")),
-                        k::div_text(
+                        d::div_t(
+                            "card-title",
+                            crate::api::fmt_wrap("Policy Bundles (", &(blist_len), ")"),
+                        ),
+                        d::div_t(
                             "card-sub",
                             "TRaSH Guides / Monarr scoring & quality preset bundles".to_string(),
                         ),
@@ -3390,18 +3625,20 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
             let bname = s_field(&sp, &["profile_name", "bundle_id"]).to_string();
             let sum = s_field(&sp, &["drift_summary"]).to_string();
             let cf_cnt = i_field(&sp, &["custom_format_count"]);
-            card_kids.push(k::div(
+            card_kids.push(d::el(
                 "ops-callout info",
                 vec![
-                    sk::el_s(
-                        "",
-                        "flex:1;min-width:0;",
+                    d::el(
+                        "f-1 mw-0",
                         vec![
-                            k::strong(format!("Bundle Dry-Run: {bname}")),
-                            k::div_text("field-hint", format!("{cf_cnt} custom formats · {sum}")),
+                            d::strong_t(crate::api::fmt_pre("Bundle Dry-Run: ", &(bname))),
+                            d::div_t(
+                                "field-hint",
+                                crate::api::sbuf!(cf_cnt, " custom formats · ", sum),
+                            ),
                         ],
                     ),
-                    k::btn(
+                    d::btn(
                         "btn xs ghost",
                         "Dismiss",
                         Box::new(move || bundle_sync_preview.set(None)),
@@ -3411,12 +3648,12 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
         }
 
         let notif_body = if !app.is_module_running("notifications") {
-            k::div_text(
+            d::div_t(
                 "field-hint",
                 "Notifications module is disabled.".to_string(),
             )
         } else if nlist.is_empty() {
-            k::div_text(
+            d::div_t(
                 "field-hint",
                 "No notification channels configured.".to_string(),
             )
@@ -3428,24 +3665,19 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                     let ckind = s_field(&ch, &["kind"]).to_string();
                     let enabled = b_field(&ch, &["enabled"]);
                     let err = s_field(&ch, &["last_error"]).to_string();
-                    let mut top = vec![k::span("sensitive-text", cname)];
+                    let mut top = vec![d::span_t("sensitive-text", cname)];
                     if !ckind.is_empty() {
-                        top.push(k::span("badge mono", ckind));
+                        top.push(d::span_t("badge mono", ckind));
                     }
-                    let mut left = vec![sk::el_s("flex wrap", "gap:6px;", top)];
+                    let mut left = vec![d::el("flex wrap g-6", top)];
                     if !err.is_empty() {
-                        left.push(sk::div_ts(
-                            "field-hint sensitive-text",
-                            "color:var(--danger-fg);",
-                            err,
-                        ));
+                        left.push(d::div_t("field-hint sensitive-text fg-danger", err));
                     }
-                    sk::el_s(
-                        "subbox row",
-                        "padding:8px 10px;",
+                    d::el(
+                        "subbox row p-8-10",
                         vec![
-                            sk::el_s("", "min-width:0;flex:1;", left),
-                            sk::status_badge(
+                            d::el("mw-0 f-1", left),
+                            d::status_badge(
                                 if enabled { "ok" } else { "info" },
                                 if enabled {
                                     "Enabled".to_string()
@@ -3457,30 +3689,29 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                     )
                 })
                 .collect();
-            sk::el_s("stack", "gap:6px;", rows)
+            d::el("stack g-6", rows)
         };
 
-        card_kids.push(sk::el_s(
-            "stack",
-            "gap:6px;margin-top:4px;",
+        card_kids.push(d::el(
+            "stack g-6 mt-4",
             vec![
-                k::div_text(
+                d::div_t(
                     "field-label",
-                    format!("Notification Channels ({nlist_len})"),
+                    crate::api::fmt_wrap("Notification Channels (", &(nlist_len), ")"),
                 ),
                 notif_body,
             ],
         ));
 
-        k::div("card", card_kids)
+        d::el("card", card_kids)
     }));
 
-    k::div(
+    d::el(
         "stack",
         vec![
             top_bar,
             preview_card,
-            k::div("two-col", vec![left_card, right_card]),
+            d::el("two-col", vec![left_card, right_card]),
         ],
     )
 }

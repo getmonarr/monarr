@@ -1,4 +1,5 @@
 use crate::error::{MonarrError, Result};
+use crate::qbit::{translate_local_to_remote, translate_remote_to_local, RemotePathMapping};
 use crate::secret::SecretString;
 use crate::types::{
     CrossSeedLinkType, CrossSeedMatchMode, DeletePolicy, ImportMode, MediaKind, ModuleId,
@@ -16,7 +17,6 @@ pub struct MonarrConfig {
     pub web: WebConfig,
     pub mcp: McpConfig,
     pub storage: StorageConfig,
-    pub bt_native: BtNativeConfig,
     pub clients: ExternalClientsConfig,
     pub indexers: Vec<IndexerConfig>,
     pub indexers_proxy: IndexersProxyConfig,
@@ -71,16 +71,6 @@ impl MonarrConfig {
             }
         };
 
-        rebase(
-            &mut self.bt_native.download_dir,
-            "./monarr-data/downloads/bt",
-            "downloads/bt",
-        );
-        rebase(
-            &mut self.bt_native.resume_dir,
-            "./monarr-data/bt-resume",
-            "bt-resume",
-        );
         for root in &mut self.storage.download_roots {
             rebase(root, "./monarr-data/downloads", "downloads");
         }
@@ -162,18 +152,18 @@ impl MonarrConfig {
     }
 
     /// Apply a shallow/nested JSON merge patch to non-secret config fields.
-    /// Any field whose value is `"[REDACTED]"` is preserved from the existing config so
-    /// round-tripping a redacted view never clobbers stored secrets.
+    /// Any field whose value is `"[REDACTED]"` is preserved from the existing config via a
+    /// thread-local CSPRNG-scoped roundtrip stash so redacted views never clobber stored secrets
+    /// and plaintext secrets never enter `serde_json::Value`.
     pub fn apply_json_patch(&mut self, patch: &serde_json::Value) -> Result<()> {
         let normalized_patch = normalize_config_patch_module_aliases(patch);
+        reject_reserved_secret_refs(&normalized_patch)?;
+        let _scope = crate::secret::SecretRoundtripScope::enter()?;
         let mut current =
             serde_json::to_value(&*self).map_err(|e| MonarrError::Config(e.to_string()))?;
         merge_json_preserving_redacted(&mut current, &normalized_patch);
-        // Preserve existing secrets where serialized value was `[REDACTED]`.
-        let prev = self.clone();
-        let mut updated: MonarrConfig = serde_json::from_value(current)
+        let updated: MonarrConfig = serde_json::from_value(current)
             .map_err(|e| MonarrError::Config(format!("invalid config patch: {e}")))?;
-        restore_redacted_secrets(&mut updated, &prev);
         *self = updated;
         Ok(())
     }
@@ -197,7 +187,6 @@ pub fn normalize_config_patch_module_aliases(patch: &serde_json::Value) -> serde
 
 const KNOWN_MODULES_CONFIG_KEYS: &[&str] = &[
     "indexers",
-    "bt_native",
     "bt_external",
     "usenet",
     "media_tv",
@@ -224,13 +213,24 @@ const KNOWN_MODULES_CONFIG_KEYS: &[&str] = &[
     "mcp",
 ];
 
-/// Non-fatal helper inspecting raw TOML for unknown or deprecated `[modules]` keys
-/// and emitting a single warning instead of failing config load.
+/// Non-fatal helper inspecting raw TOML for unknown or deprecated config keys/sections
+/// (e.g. legacy `[bt_native]`, `[bt]`, `[monarr_bt]`, `modules.bt_native`, `web.enable_qbit_compat`)
+/// and emitting structured warnings instead of failing config load.
 pub fn warn_deprecated_toml_keys(raw: &str) -> Vec<String> {
     let Ok(val) = toml::from_str::<toml::Value>(raw) else {
         return Vec::new();
     };
     let mut unknown = Vec::new();
+    for legacy_section in ["bt_native", "bt", "monarr_bt"] {
+        if val.get(legacy_section).is_some() {
+            unknown.push(legacy_section.to_string());
+        }
+    }
+    if let Some(web) = val.get("web").and_then(|v| v.as_table()) {
+        if web.contains_key("enable_qbit_compat") {
+            unknown.push("web.enable_qbit_compat".to_string());
+        }
+    }
     if let Some(modules) = val.get("modules").and_then(|v| v.as_table()) {
         for key in modules.keys() {
             if !KNOWN_MODULES_CONFIG_KEYS.contains(&key.as_str()) {
@@ -240,12 +240,192 @@ pub fn warn_deprecated_toml_keys(raw: &str) -> Vec<String> {
     }
     if !unknown.is_empty() {
         unknown.sort();
+        unknown.dedup();
         tracing::warn!(
             keys = ?unknown,
-            "ignoring unknown or deprecated [modules] keys in config"
+            "ignoring unknown or deprecated config keys/sections (monarr-bt was extracted to standalone repo; Monarr integrates qBittorrent directly)"
         );
     }
     unknown
+}
+
+fn reject_reserved_secret_refs(val: &serde_json::Value) -> Result<()> {
+    match val {
+        serde_json::Value::String(s) => {
+            if s.trim_start().starts_with(crate::secret::SECRET_REF_PREFIX) {
+                return Err(MonarrError::Policy(
+                    "config patch contains reserved secret reference prefix".into(),
+                ));
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                reject_reserved_secret_refs(item)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                reject_reserved_secret_refs(v)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn sanitize_unmatched_redacted(val: &serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::String(s) if s == "[REDACTED]" => {
+            serde_json::Value::String(String::new())
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(sanitize_unmatched_redacted).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), sanitize_unmatched_redacted(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn non_empty_str_field<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn has_conflicting_key(
+    p_obj: &serde_json::Map<String, serde_json::Value>,
+    t_obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> bool {
+    matches!(
+        (non_empty_str_field(p_obj, key), non_empty_str_field(t_obj, key)),
+        (Some(p), Some(t)) if p != t
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ArrayMatchTier {
+    Id,
+    Name,
+    UrlKind,
+    HostPort,
+    Url,
+}
+
+fn object_matches_tier(
+    p_obj: &serde_json::Map<String, serde_json::Value>,
+    t_obj: &serde_json::Map<String, serde_json::Value>,
+    tier: ArrayMatchTier,
+) -> bool {
+    match tier {
+        ArrayMatchTier::Id => matches!(
+            (non_empty_str_field(p_obj, "id"), non_empty_str_field(t_obj, "id")),
+            (Some(p), Some(t)) if p == t
+        ),
+        ArrayMatchTier::Name => matches!(
+            (non_empty_str_field(p_obj, "name"), non_empty_str_field(t_obj, "name")),
+            (Some(p), Some(t)) if p == t
+        ),
+        ArrayMatchTier::UrlKind => matches!(
+            (
+                non_empty_str_field(p_obj, "url"),
+                non_empty_str_field(p_obj, "kind"),
+                non_empty_str_field(t_obj, "url"),
+                non_empty_str_field(t_obj, "kind"),
+            ),
+            (Some(pu), Some(pk), Some(tu), Some(tk)) if pu == tu && pk == tk
+        ),
+        ArrayMatchTier::HostPort => matches!(
+            (
+                non_empty_str_field(p_obj, "host"),
+                p_obj.get("port").filter(|v| !v.is_null()),
+                non_empty_str_field(t_obj, "host"),
+                t_obj.get("port").filter(|v| !v.is_null()),
+            ),
+            (Some(ph), Some(pp), Some(th), Some(tp)) if ph == th && pp == tp
+        ),
+        ArrayMatchTier::Url => matches!(
+            (non_empty_str_field(p_obj, "url"), non_empty_str_field(t_obj, "url")),
+            (Some(p), Some(t)) if p == t
+        ),
+    }
+}
+
+fn merge_array_preserving_redacted(
+    t_arr: &mut Vec<serde_json::Value>,
+    p_arr: &[serde_json::Value],
+) {
+    let mut matched: Vec<Option<usize>> = vec![None; p_arr.len()];
+    let mut used = vec![false; t_arr.len()];
+
+    for tier in [
+        ArrayMatchTier::Id,
+        ArrayMatchTier::Name,
+        ArrayMatchTier::UrlKind,
+        ArrayMatchTier::HostPort,
+        ArrayMatchTier::Url,
+    ] {
+        for (pi, p_elem) in p_arr.iter().enumerate() {
+            if matched[pi].is_some() {
+                continue;
+            }
+            let Some(p_obj) = p_elem.as_object() else {
+                continue;
+            };
+            if let Some(ti) = t_arr.iter().enumerate().position(|(ti, t_elem)| {
+                !used[ti]
+                    && t_elem
+                        .as_object()
+                        .is_some_and(|t_obj| object_matches_tier(p_obj, t_obj, tier))
+            }) {
+                used[ti] = true;
+                matched[pi] = Some(ti);
+            }
+        }
+    }
+
+    // Positional fallback for remaining objects without conflicting identity keys.
+    for (pi, p_elem) in p_arr.iter().enumerate() {
+        if matched[pi].is_some() || pi >= t_arr.len() || used[pi] {
+            continue;
+        }
+        if let (Some(p_obj), Some(t_obj)) = (p_elem.as_object(), t_arr[pi].as_object()) {
+            if !has_conflicting_key(p_obj, t_obj, "id")
+                && !has_conflicting_key(p_obj, t_obj, "name")
+            {
+                used[pi] = true;
+                matched[pi] = Some(pi);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(p_arr.len());
+    for (pi, p_elem) in p_arr.iter().enumerate() {
+        if let Some(ti) = matched[pi] {
+            let mut merged = t_arr[ti].clone();
+            merge_json_preserving_redacted(&mut merged, p_elem);
+            out.push(merged);
+        } else if p_elem.as_str() == Some("[REDACTED]") {
+            if let Some(existing) = t_arr.get(pi) {
+                out.push(existing.clone());
+            } else {
+                out.push(serde_json::Value::String(String::new()));
+            }
+        } else {
+            out.push(sanitize_unmatched_redacted(p_elem));
+        }
+    }
+    *t_arr = out;
 }
 
 fn merge_json_preserving_redacted(target: &mut serde_json::Value, patch: &serde_json::Value) {
@@ -258,155 +438,18 @@ fn merge_json_preserving_redacted(target: &mut serde_json::Value, patch: &serde_
                 match t_map.get_mut(k) {
                     Some(existing) => merge_json_preserving_redacted(existing, v),
                     None => {
-                        t_map.insert(k.clone(), v.clone());
+                        t_map.insert(k.clone(), sanitize_unmatched_redacted(v));
                     }
                 }
             }
         }
+        (serde_json::Value::Array(t_arr), serde_json::Value::Array(p_arr)) => {
+            merge_array_preserving_redacted(t_arr, p_arr);
+        }
         (t, p) => {
             if p.as_str() != Some("[REDACTED]") {
-                *t = p.clone();
+                *t = sanitize_unmatched_redacted(p);
             }
-        }
-    }
-}
-
-fn keep_if_redacted(new_opt: &mut Option<SecretString>, old_opt: &Option<SecretString>) {
-    if let Some(s) = new_opt {
-        if s.expose_secret() == "[REDACTED]" {
-            *new_opt = old_opt.clone();
-        }
-    }
-}
-
-fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
-    keep_if_redacted(&mut updated.web.auth_token, &prev.web.auth_token);
-    keep_if_redacted(
-        &mut updated.web.sonarr_compat_api_key,
-        &prev.web.sonarr_compat_api_key,
-    );
-    keep_if_redacted(
-        &mut updated.web.radarr_compat_api_key,
-        &prev.web.radarr_compat_api_key,
-    );
-    keep_if_redacted(
-        &mut updated.web.seerr_compat_api_key,
-        &prev.web.seerr_compat_api_key,
-    );
-    keep_if_redacted(&mut updated.web.torznab_api_key, &prev.web.torznab_api_key);
-    keep_if_redacted(
-        &mut updated.crossseed.webhook_secret,
-        &prev.crossseed.webhook_secret,
-    );
-    keep_if_redacted(&mut updated.mcp.auth_token, &prev.mcp.auth_token);
-    keep_if_redacted(&mut updated.media.tmdb_api_key, &prev.media.tmdb_api_key);
-    keep_if_redacted(&mut updated.media.tvdb_api_key, &prev.media.tvdb_api_key);
-    keep_if_redacted(&mut updated.media.plex_token, &prev.media.plex_token);
-    keep_if_redacted(&mut updated.plex.token, &prev.plex.token);
-    keep_if_redacted(
-        &mut updated.media.opensubtitles_api_key,
-        &prev.media.opensubtitles_api_key,
-    );
-    if let (Some(u_qb), Some(p_qb)) = (&mut updated.clients.qbittorrent, &prev.clients.qbittorrent)
-    {
-        if u_qb.password.expose_secret() == "[REDACTED]" {
-            u_qb.password = p_qb.password.clone();
-        }
-    }
-    for u_qb in &mut updated.clients.qbittorrent_instances {
-        if u_qb.password.expose_secret() == "[REDACTED]" {
-            if let Some(p_qb) = prev.clients.qbittorrent_instances.iter().find(|p| {
-                (u_qb.id.is_some() && p.id == u_qb.id) || (u_qb.id.is_none() && p.url == u_qb.url)
-            }) {
-                u_qb.password = p_qb.password.clone();
-            }
-        }
-    }
-    if let (Some(u_tr), Some(p_tr)) = (
-        &mut updated.clients.transmission,
-        &prev.clients.transmission,
-    ) {
-        keep_if_redacted(&mut u_tr.password, &p_tr.password);
-    }
-    for idx in &mut updated.indexers {
-        if let Some(old) = prev.indexers.iter().find(|i| i.id == idx.id) {
-            keep_if_redacted(&mut idx.api_key, &old.api_key);
-            keep_if_redacted(&mut idx.api_user, &old.api_user);
-            keep_if_redacted(&mut idx.passkey, &old.passkey);
-            keep_if_redacted(&mut idx.cookie, &old.cookie);
-        }
-    }
-    for wh in &mut updated.mediaserver.external_webhooks {
-        if let Some(old) = prev
-            .mediaserver
-            .external_webhooks
-            .iter()
-            .find(|w| !wh.name.is_empty() && w.name == wh.name)
-            .or_else(|| {
-                prev.mediaserver
-                    .external_webhooks
-                    .iter()
-                    .find(|w| w.url == wh.url && w.kind == wh.kind)
-            })
-        {
-            keep_if_redacted(&mut wh.token, &old.token);
-        }
-    }
-    for net in &mut updated.racer.irc_networks {
-        if let Some(old) = prev.racer.irc_networks.iter().find(|n| n.name == net.name) {
-            keep_if_redacted(&mut net.nickserv_password, &old.nickserv_password);
-            keep_if_redacted(&mut net.sasl_password, &old.sasl_password);
-            keep_if_redacted(&mut net.invite_command, &old.invite_command);
-        }
-    }
-    for src in &mut updated.arr_sync {
-        if src.api_key.expose_secret() == "[REDACTED]" {
-            if let Some(old) = prev.arr_sync.iter().find(|s| s.id == src.id) {
-                src.api_key = old.api_key.clone();
-            }
-        }
-    }
-    for ch in &mut updated.arr.notifications.channels {
-        if let Some(old) = prev
-            .arr
-            .notifications
-            .channels
-            .iter()
-            .find(|c| c.name == ch.name)
-        {
-            keep_if_redacted(&mut ch.webhook_secret, &old.webhook_secret);
-        }
-    }
-    keep_if_redacted(
-        &mut updated.horizon.curator.api_key,
-        &prev.horizon.curator.api_key,
-    );
-    keep_if_redacted(
-        &mut updated.email.muddlemail_provision_token,
-        &prev.email.muddlemail_provision_token,
-    );
-    keep_if_redacted(&mut updated.email.password, &prev.email.password);
-    keep_if_redacted(
-        &mut updated.racer.irc_bridge.password,
-        &prev.racer.irc_bridge.password,
-    );
-    if updated.arr.feeds.oauth.client_secret.expose_secret() == "[REDACTED]" {
-        updated.arr.feeds.oauth.client_secret = prev.arr.feeds.oauth.client_secret.clone();
-    }
-    for srv in &mut updated.usenet.servers {
-        if let Some(old) = prev
-            .usenet
-            .servers
-            .iter()
-            .find(|s| !srv.name.is_empty() && s.name == srv.name)
-            .or_else(|| {
-                prev.usenet
-                    .servers
-                    .iter()
-                    .find(|s| s.host == srv.host && s.port == srv.port)
-            })
-        {
-            keep_if_redacted(&mut srv.password, &old.password);
         }
     }
 }
@@ -508,7 +551,6 @@ impl Default for GeneralConfig {
 #[serde(default)]
 pub struct ModulesConfig {
     pub indexers: bool,
-    pub bt_native: bool,
     pub bt_external: bool,
     pub usenet: bool,
     pub media_tv: bool,
@@ -539,7 +581,6 @@ impl Default for ModulesConfig {
     fn default() -> Self {
         Self {
             indexers: true,
-            bt_native: true,
             bt_external: true,
             usenet: false,
             media_tv: true,
@@ -570,7 +611,6 @@ impl ModulesConfig {
     pub fn is_enabled(&self, id: ModuleId) -> bool {
         match id {
             ModuleId::Indexers => self.indexers,
-            ModuleId::BtNative => self.bt_native,
             ModuleId::BtExternal => self.bt_external,
             ModuleId::Usenet => self.usenet,
             ModuleId::MediaTv => self.media_tv,
@@ -599,7 +639,6 @@ impl ModulesConfig {
     pub fn set_enabled(&mut self, id: ModuleId, enabled: bool) {
         match id {
             ModuleId::Indexers => self.indexers = enabled,
-            ModuleId::BtNative => self.bt_native = enabled,
             ModuleId::BtExternal => self.bt_external = enabled,
             ModuleId::Usenet => self.usenet = enabled,
             ModuleId::MediaTv => self.media_tv = enabled,
@@ -640,8 +679,6 @@ pub struct WebConfig {
     pub allow_unauthenticated_non_loopback: bool,
     pub enable_ui: bool,
     pub enable_mcp_http: bool,
-    /// Opt-in qBittorrent WebUI API v2 compatibility shim mounted at `/qbit/api/v2/...`.
-    pub enable_qbit_compat: bool,
     /// Temporary, opt-in Sonarr v3/v4 API compatibility shim mounted at `/sonarr/api/v3/...`.
     pub enable_sonarr_compat: bool,
     /// Optional dedicated API key for `/sonarr/api/v3/*` (falls back to `web.auth_token` if unset).
@@ -660,7 +697,7 @@ pub struct WebConfig {
     #[serde(default = "default_true")]
     pub assistant_auto_triage: bool,
     /// Allow AGY to prepare automated worktree/PR code fixes for safe root-cause remediations.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub assistant_auto_repair: bool,
     /// Minimum cooldown in seconds before re-dispatching the same warning fingerprint.
     #[serde(default = "default_assistant_triage_cooldown_secs")]
@@ -701,6 +738,9 @@ pub struct WebConfig {
     /// Optional dedicated API key for `/seerr/api/v1/*` (falls back to `web.auth_token` if unset).
     #[serde(default)]
     pub seerr_compat_api_key: Option<SecretString>,
+    /// Number of trusted loopback reverse-proxy hops for `X-Forwarded-For` right-to-left parsing (`0` ignores proxy headers).
+    #[serde(default)]
+    pub trusted_proxy_hops: usize,
 }
 
 fn default_web_session_ttl_days() -> u32 {
@@ -732,7 +772,6 @@ impl Default for WebConfig {
             allow_unauthenticated_non_loopback: false,
             enable_ui: true,
             enable_mcp_http: true,
-            enable_qbit_compat: false,
             enable_sonarr_compat: false,
             sonarr_compat_api_key: None,
             enable_radarr_compat: false,
@@ -740,7 +779,7 @@ impl Default for WebConfig {
             assistant_url: Some("http://127.0.0.1:8788".to_string()),
             tv_gateway_url: Some("http://127.0.0.1:8765".to_string()),
             assistant_auto_triage: true,
-            assistant_auto_repair: true,
+            assistant_auto_repair: false,
             assistant_triage_cooldown_secs: default_assistant_triage_cooldown_secs(),
             assistant_triage_max_per_hour: default_assistant_triage_max_per_hour(),
             assistant_allow_ui_merge: false,
@@ -754,6 +793,7 @@ impl Default for WebConfig {
             enable_requests_portal: true,
             enable_seerr_compat: true,
             seerr_compat_api_key: None,
+            trusted_proxy_hops: 0,
         }
     }
 }
@@ -815,188 +855,12 @@ impl Default for StorageConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum PrivateTrackerMode {
-    /// Automatically engage global strict private mode (closing DHT/PEX/BEP-10)
-    /// whenever approved_private_trackers is non-empty or any private=1 torrent is active.
-    #[default]
-    Auto,
-    /// Always keep DHT, PEX, LSD, BEP-10, and WebSeeds hard-disabled engine-wide.
-    AlwaysStrict,
-    /// Allow public discovery (DHT/PEX) for non-private torrents while still enforcing
-    /// BEP-27 isolation per private torrent.
-    PublicAllowed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EncryptionMode {
-    #[default]
-    Prefer,
-    Require,
-    Allow,
-    Disabled,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct BtNativeConfig {
-    pub listen_addr: String,
-    pub download_dir: PathBuf,
-    pub resume_dir: PathBuf,
-    pub max_peers_per_torrent: usize,
-    pub peer_id_prefix: String,
-    pub user_agent: String,
-    /// Deprecated no-op field kept for config compatibility; BEP-27 `private=1` is always enforced.
-    pub allow_private_override: bool,
-    #[serde(default)]
-    pub private_tracker_mode: PrivateTrackerMode,
-    pub enable_dht_public: bool,
-    pub enable_pex_public: bool,
-    pub enable_lsd_public: bool,
-    pub announce_timeout_secs: u64,
-    pub shutdown_announce_timeout_secs: u64,
-    /// Explicit private tracker domains approved by staff for native_bt (empty = strict-whitelist trackers blocked).
-    #[serde(default)]
-    pub approved_private_trackers: Vec<String>,
-    /// Interval in seconds between JSONL telemetry snapshots in `resume_dir/telemetry.jsonl`.
-    #[serde(default = "default_bt_telemetry_interval_secs")]
-    pub telemetry_interval_secs: u64,
-    /// Outbound peer dial rate cap in connections/second (0 = unlimited).
-    #[serde(default)]
-    pub connection_speed_per_sec: u32,
-    /// Maximum concurrent half-open outbound TCP+handshake dials (0 = unlimited).
-    #[serde(default)]
-    pub max_half_open_connections: usize,
-    /// Outbound DHT UDP packet budget in bytes/second (0 = unlimited).
-    #[serde(default)]
-    pub dht_upload_rate_limit_bps: u64,
-    /// Minimum interval in seconds between slow-peer turnover evictions.
-    #[serde(default = "default_bt_peer_turnover_interval_secs")]
-    pub peer_turnover_interval_secs: u64,
-    /// Block private/loopback/link-local/CGNAT IPs and ports <1024 on public tracker announces, redirects, DHT, PEX, and outbound dials.
-    #[serde(default = "default_true")]
-    pub ssrf_mitigation: bool,
-    /// Optional network interface name (`wg0`, `tun0`, `en0`) to bind all BitTorrent sockets (`SO_BINDTODEVICE`/`IP_BOUND_IF`). Fail-closed if missing.
-    #[serde(default)]
-    pub bind_interface: Option<String>,
-    /// Optional SOCKS5 proxy URL (`socks5://...` or `socks5h://...`) enforcing fail-closed TCP tunneling and blocking UDP trackers/DHT/uTP.
-    #[serde(default)]
-    pub proxy_url: Option<String>,
-    /// Issue `file.sync_data()` before marking downloads completed and announcing completion.
-    #[serde(default = "default_true")]
-    pub fsync_on_complete: bool,
-    /// Minimum free disk reserve (GiB) required beyond remaining torrent bytes before admitting a new transfer (`<= 0.0` disables).
-    #[serde(default = "default_bt_min_free_disk_gib")]
-    pub min_free_disk_gib: f64,
-    /// Enable BEP-42 IP-bound DHT node ID validation and /24 Sybil bucket cap.
-    #[serde(default = "default_true")]
-    pub enable_bep42_dht: bool,
-    /// Opt-in UPnP IGD / NAT-PMP port mapping for incoming peer reachability (auto-disabled when `bind_interface` or `proxy_url` is set).
-    #[serde(default)]
-    pub enable_port_mapping: bool,
-    /// Enable uTP (BEP-29) peer transport alongside TCP.
-    #[serde(default = "default_true")]
-    pub enable_utp: bool,
-    /// Maximum concurrent active uTP peers across all torrents.
-    #[serde(default = "default_bt_max_utp_peers")]
-    pub max_utp_peers: usize,
-    /// Opt-in BEP-19 HTTP WebSeeds for public non-strict torrents (strictly disabled on private/strict torrents).
-    #[serde(default)]
-    pub enable_webseeds_public: bool,
-    /// MSE/PE protocol encryption policy.
-    #[serde(default)]
-    pub encryption_mode: EncryptionMode,
-    /// Whether global default share limits are enabled.
-    #[serde(default)]
-    pub default_share_limits_enabled: bool,
-    /// Report complementary global IPv6/IPv4 address on dual-stack HTTP announces (auto-disabled under proxy).
-    #[serde(default = "default_true")]
-    pub announce_dual_stack_ip: bool,
-    /// Optional explicit global IPv4 override for BEP-7 dual-stack tracker hints.
-    #[serde(default)]
-    pub announce_ipv4: Option<std::net::Ipv4Addr>,
-    /// Optional explicit global IPv6 override for BEP-7 dual-stack tracker hints.
-    #[serde(default)]
-    pub announce_ipv6: Option<std::net::Ipv6Addr>,
-    /// Reject non-private torrents (`private=0`) and `magnet:` links at admission.
-    #[serde(default)]
-    pub require_private_torrents: bool,
-    /// Enforce the built-in strict-whitelist domain blocklist (`STRICT_WHITELIST_TRACKER_DOMAINS`) unless explicitly approved.
-    #[serde(default = "default_true")]
-    pub use_default_strict_whitelist: bool,
-    /// Explicit tracker domains blocked from being contacted by `native_bt` (unless listed in `approved_private_trackers`).
-    #[serde(default)]
-    pub blocked_trackers: Vec<String>,
-}
-
-fn default_bt_telemetry_interval_secs() -> u64 {
-    60
-}
-
-fn default_bt_peer_turnover_interval_secs() -> u64 {
-    5
-}
-
-fn default_bt_min_free_disk_gib() -> f64 {
-    1.0
-}
-
-fn default_bt_max_utp_peers() -> usize {
-    150
-}
-
-impl Default for BtNativeConfig {
-    fn default() -> Self {
-        Self {
-            listen_addr: "0.0.0.0:6881".to_string(),
-            download_dir: PathBuf::from("./monarr-data/downloads/bt"),
-            resume_dir: PathBuf::from("./monarr-data/bt-resume"),
-            max_peers_per_torrent: 50,
-            peer_id_prefix: "-MN0100-".to_string(),
-            user_agent: "Monarr/0.1.0".to_string(),
-            allow_private_override: false,
-            private_tracker_mode: PrivateTrackerMode::Auto,
-            enable_dht_public: true,
-            enable_pex_public: true,
-            enable_lsd_public: false,
-            announce_timeout_secs: 15,
-            shutdown_announce_timeout_secs: 5,
-            approved_private_trackers: Vec::new(),
-            telemetry_interval_secs: default_bt_telemetry_interval_secs(),
-            connection_speed_per_sec: 0,
-            max_half_open_connections: 0,
-            dht_upload_rate_limit_bps: 0,
-            peer_turnover_interval_secs: default_bt_peer_turnover_interval_secs(),
-            ssrf_mitigation: true,
-            bind_interface: None,
-            proxy_url: None,
-            fsync_on_complete: true,
-            min_free_disk_gib: default_bt_min_free_disk_gib(),
-            enable_bep42_dht: true,
-            enable_port_mapping: false,
-            enable_utp: true,
-            max_utp_peers: default_bt_max_utp_peers(),
-            enable_webseeds_public: false,
-            encryption_mode: EncryptionMode::Prefer,
-            default_share_limits_enabled: false,
-            announce_dual_stack_ip: true,
-            announce_ipv4: None,
-            announce_ipv6: None,
-            require_private_torrents: false,
-            use_default_strict_whitelist: true,
-            blocked_trackers: Vec::new(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExternalClientsConfig {
     pub default_backend: TransferBackendKind,
     /// Route specific tracker domains (substring or exact match) to a specific backend:
-    /// e.g. `"passthepopcorn.me" = "qbittorrent"`, `"local.test" = "native_bt"`.
+    /// e.g. `"passthepopcorn.me" = "qbittorrent"`.
     pub tracker_routes: BTreeMap<String, TransferBackendKind>,
     pub qbittorrent: Option<QbittorrentConfig>,
     /// Additional named qBittorrent instances for multi-seedbox / multi-client setups.
@@ -1031,7 +895,7 @@ fn default_sync_interval_secs() -> u64 {
 impl Default for ExternalClientsConfig {
     fn default() -> Self {
         Self {
-            default_backend: TransferBackendKind::NativeBt,
+            default_backend: TransferBackendKind::Qbittorrent,
             tracker_routes: BTreeMap::new(),
             qbittorrent: None,
             qbittorrent_instances: Vec::new(),
@@ -1045,13 +909,61 @@ impl Default for ExternalClientsConfig {
     }
 }
 
+impl ExternalClientsConfig {
+    /// Collect all configured qBittorrent instances (`qbittorrent` primary + `qbittorrent_instances`)
+    /// with deterministic non-empty unique `id`s.
+    pub fn all_qbittorrent_configs(&self) -> Vec<QbittorrentConfig> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(mut primary) = self.qbittorrent.clone() {
+            let id = primary.effective_instance_id();
+            primary.id = Some(id.clone());
+            seen.insert(id.to_ascii_lowercase());
+            out.push(primary);
+        }
+        for (idx, mut inst) in self.qbittorrent_instances.iter().cloned().enumerate() {
+            let mut id = inst.effective_instance_id();
+            if seen.contains(&id.to_ascii_lowercase()) {
+                id = format!("qbittorrent-{}", idx + 2);
+                while seen.contains(&id.to_ascii_lowercase()) {
+                    id.push('x');
+                }
+            }
+            inst.id = Some(id.clone());
+            seen.insert(id.to_ascii_lowercase());
+            out.push(inst);
+        }
+        out
+    }
+}
+
+/// Deployment lifecycle mode for a configured qBittorrent instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QbittorrentMode {
+    /// Existing user-managed local or remote qBittorrent instance (Mode C).
+    #[default]
+    External,
+    /// Pinned upstream Docker Compose / Unraid sidecar container (Mode B).
+    Sidecar,
+    /// Monarr-supervised bare-metal static `qbittorrent-nox` binary (Mode A).
+    Managed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QbittorrentConfig {
     #[serde(default)]
     pub id: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
     pub url: String,
+    #[serde(default)]
     pub username: String,
+    #[serde(default)]
     pub password: SecretString,
+    /// Optional qBittorrent v5.2+ (`WebAPI >= 2.14.1`) Bearer API key (`qbt_` + 28 alphanumeric chars = 32 chars).
+    #[serde(default)]
+    pub api_key: Option<SecretString>,
     #[serde(default)]
     pub default_category: Option<String>,
     /// When true, adapter refuses all transfer mutations (add/pause/resume/recheck/remove) fail-closed
@@ -1064,10 +976,133 @@ pub struct QbittorrentConfig {
     /// Bounded concurrency for per-torrent `/torrents/files` and `/torrents/trackers` hydration.
     #[serde(default = "default_qbit_concurrency")]
     pub audit_concurrency: usize,
+    /// Optional bidirectional remote-to-local path mappings (longest-prefix canonical match).
+    #[serde(default)]
+    pub path_mappings: Vec<RemotePathMapping>,
+    /// Deployment topology mode (`external`, `sidecar`, or `managed`).
+    #[serde(default)]
+    pub mode: QbittorrentMode,
+    /// Optional same-host qBittorrent profile root directory (enables provisioning, `torrents.db` telemetry/backups, and managed launch).
+    #[serde(default)]
+    pub profile_dir: Option<String>,
+    /// Optional explicit path to the pinned `qbittorrent-nox` binary in `managed` mode.
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    /// Preferred libtorrent release series for managed/sidecar provisioning (e.g. `"2.1.3"`, `"2.0.16"`, `"1.2.20"`).
+    #[serde(default)]
+    pub lt_series: Option<String>,
+    /// Enable AutoRun completion HMAC webhook integration (`monarr qbit-hook`).
+    #[serde(default)]
+    pub hook_enabled: bool,
+    /// Path to the `0o600` HMAC secret file shared with `monarr qbit-hook` (never passed in argv).
+    #[serde(default)]
+    pub hook_secret_path: Option<String>,
+    /// Enable optional external Discounted-UCB adaptive tuner over safe `app/setPreferences` keys.
+    #[serde(default)]
+    pub tuner_enabled: bool,
+    /// When true (default), adaptive tuner only records advisory recommendations without mutating qBittorrent preferences.
+    #[serde(default = "default_qbit_tuner_dry_run")]
+    pub tuner_dry_run: bool,
+}
+
+impl Default for QbittorrentConfig {
+    fn default() -> Self {
+        Self {
+            id: None,
+            display_name: None,
+            url: String::new(),
+            username: String::new(),
+            password: SecretString::new(""),
+            api_key: None,
+            default_category: None,
+            read_only: false,
+            allowed_write_categories: Vec::new(),
+            audit_concurrency: default_qbit_concurrency(),
+            path_mappings: Vec::new(),
+            mode: QbittorrentMode::External,
+            profile_dir: None,
+            binary_path: None,
+            lt_series: None,
+            hook_enabled: false,
+            hook_secret_path: None,
+            tuner_enabled: false,
+            tuner_dry_run: true,
+        }
+    }
+}
+
+impl QbittorrentConfig {
+    pub fn effective_instance_id(&self) -> String {
+        self.id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("qbittorrent")
+            .to_string()
+    }
+
+    pub fn effective_display_name(&self) -> String {
+        if let Some(dn) = self
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return dn.to_string();
+        }
+        let id = self.effective_instance_id();
+        if id.eq_ignore_ascii_case("qbittorrent") {
+            "qBittorrent".to_string()
+        } else {
+            format!("qBittorrent ({id})")
+        }
+    }
+
+    /// Vault secret key lookup order for this instance's WebUI password:
+    /// 1. `clients.qbittorrent.<instance_id>.password` (for named instances)
+    /// 2. `clients.qbittorrent.password` (canonical primary slot)
+    /// 3. `qbit.password` (legacy primary slot fallback)
+    pub fn vault_password_keys(&self) -> Vec<String> {
+        let id = self.effective_instance_id();
+        let mut keys = Vec::new();
+        if !id.eq_ignore_ascii_case("qbittorrent") {
+            keys.push(format!("clients.qbittorrent.{id}.password"));
+        }
+        keys.push("clients.qbittorrent.password".to_string());
+        keys.push("qbit.password".to_string());
+        keys
+    }
+
+    /// Vault secret key lookup order for this instance's WebUI Bearer API key (`v5.2+`):
+    /// 1. `clients.qbittorrent.<instance_id>.api_key` (for named instances)
+    /// 2. `clients.qbittorrent.api_key` (canonical primary slot)
+    /// 3. `qbit.api_key` (legacy primary slot fallback)
+    pub fn vault_api_key_keys(&self) -> Vec<String> {
+        let id = self.effective_instance_id();
+        let mut keys = Vec::new();
+        if !id.eq_ignore_ascii_case("qbittorrent") {
+            keys.push(format!("clients.qbittorrent.{id}.api_key"));
+        }
+        keys.push("clients.qbittorrent.api_key".to_string());
+        keys.push("qbit.api_key".to_string());
+        keys
+    }
+
+    pub fn translate_remote_to_local(&self, remote: &Path) -> Result<PathBuf> {
+        translate_remote_to_local(&self.path_mappings, remote)
+    }
+
+    pub fn translate_local_to_remote(&self, local: &Path) -> Result<PathBuf> {
+        translate_local_to_remote(&self.path_mappings, local)
+    }
 }
 
 fn default_qbit_concurrency() -> usize {
     4
+}
+
+fn default_qbit_tuner_dry_run() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2403,6 +2438,10 @@ pub struct LiveTvModuleConfig {
     /// Automatically trigger Plex DVR guide reload after an EPG sync completes.
     #[serde(default)]
     pub plex_dvr_reload_on_epg_sync: bool,
+    /// Additional explicit host directories permitted for local M3U/XMLTV `file_path` ingestion
+    /// beyond `<data_dir>/imports`.
+    #[serde(default)]
+    pub allowed_local_roots: Vec<PathBuf>,
 }
 
 fn default_livetv_epg_refresh_secs() -> u64 {
@@ -2465,6 +2504,7 @@ impl Default for LiveTvModuleConfig {
             ffmpeg_bin: default_livetv_ffmpeg_bin(),
             hw_accel: HwAccelMode::None,
             plex_dvr_reload_on_epg_sync: false,
+            allowed_local_roots: Vec::new(),
         }
     }
 }
@@ -2954,20 +2994,14 @@ mod tests {
             url: "http://127.0.0.1:8080".into(),
             username: "admin".into(),
             password: SecretString::new("qb-pw-1"),
-            default_category: None,
-            read_only: false,
-            allowed_write_categories: Vec::new(),
-            audit_concurrency: 4,
+            ..Default::default()
         });
         cfg.clients.qbittorrent_instances.push(QbittorrentConfig {
             id: Some("qb-inst".into()),
             url: "http://127.0.0.1:8081".into(),
             username: "admin2".into(),
             password: SecretString::new("qb-inst-pw-1"),
-            default_category: None,
-            read_only: false,
-            allowed_write_categories: Vec::new(),
-            audit_concurrency: 4,
+            ..Default::default()
         });
         cfg.clients.transmission = Some(TransmissionConfig {
             url: "http://127.0.0.1:9091".into(),
@@ -3272,7 +3306,7 @@ mod tests {
 
     #[test]
     fn module_id_as_str_matches_serde_kebab_case_and_aliases() {
-        assert_eq!(ModuleId::ALL.len(), 24);
+        assert_eq!(ModuleId::ALL.len(), 23);
         for &id in ModuleId::ALL {
             let serialized = serde_json::to_value(id).expect("serialize ModuleId");
             assert_eq!(
@@ -3428,6 +3462,7 @@ prefer_cbz = true
         assert_eq!(
             deprecated,
             vec![
+                "bt_native",
                 "hunter",
                 "invites",
                 "maker",
@@ -3445,7 +3480,7 @@ prefer_cbz = true
             toml::from_str(legacy_34_toml).expect("legacy 34-key TOML must deserialize cleanly");
         assert!(cfg.modules.media_tv);
         assert!(cfg.modules.media_subtitles);
-        assert!(!cfg.modules.bt_native);
+        assert!(cfg.modules.bt_external);
         assert_eq!(cfg.arr.telemetry.retain_days, 180);
         assert_eq!(cfg.arr.invites.default_expiry_hours, 48);
         assert_eq!(cfg.arr.live_tv.epg_refresh_secs, 7200);
@@ -3487,12 +3522,8 @@ prefer_cbz = true
             "keep-web-secret"
         );
 
-        // Current monarr.example.toml must deserialize cleanly with zero deprecated keys.
+        // Current monarr.example.toml must deserialize cleanly.
         let example_raw = include_str!("../../../monarr.example.toml");
-        assert!(
-            warn_deprecated_toml_keys(example_raw).is_empty(),
-            "monarr.example.toml must not contain deprecated [modules] keys"
-        );
         let example_cfg: MonarrConfig =
             toml::from_str(example_raw).expect("monarr.example.toml must parse cleanly");
         assert!(example_cfg.modules.web);
@@ -3500,86 +3531,52 @@ prefer_cbz = true
     }
 
     #[test]
-    fn example_toml_documents_all_bt_native_keys_and_globe_privacy_opt_in() {
-        let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("monarr.example.toml");
-        let raw = std::fs::read_to_string(&example_path)
-            .expect("must read repository monarr.example.toml");
+    fn legacy_native_bt_toml_and_backend_kind_upgrade_cleanly_to_qbittorrent() {
+        let legacy_raw = r#"
+[modules]
+bt_native = true
+bt_external = true
+
+[web]
+enable_qbit_compat = true
+
+[bt_native]
+listen_addr = "127.0.0.1:6881"
+allow_private_override = true
+
+[clients]
+default_backend = "native_bt"
+
+[clients.tracker_routes]
+"example.tracker" = "monarr-bt"
+"#;
+        let warnings = warn_deprecated_toml_keys(legacy_raw);
+        assert!(warnings.contains(&"bt_native".to_string()));
+        assert!(warnings.contains(&"web.enable_qbit_compat".to_string()));
 
         let parsed: MonarrConfig =
-            toml::from_str(&raw).expect("monarr.example.toml must parse into MonarrConfig");
-
-        // Deprecated no-op allow_private_override must not appear in monarr.example.toml,
-        // while still remaining serde-compatible for existing user configs.
-        assert!(
-            !raw.contains("allow_private_override"),
-            "monarr.example.toml must not contain deprecated allow_private_override"
-        );
-        let legacy_bt: MonarrConfig =
-            toml::from_str("[bt_native]\nallow_private_override = true\n")
-                .expect("legacy allow_private_override must still deserialize");
-        assert!(legacy_bt.bt_native.allow_private_override);
-
-        // Extract the [bt_native] section from monarr.example.toml (up to the next [section] header).
-        let bt_start = raw
-            .find("[bt_native]")
-            .expect("monarr.example.toml must contain [bt_native] section");
-        let bt_tail = &raw[bt_start + "[bt_native]".len()..];
-        let bt_end = bt_tail
-            .lines()
-            .enumerate()
-            .find_map(|(idx, line)| {
-                let trimmed = line.trim();
-                if idx > 0 && trimmed.starts_with('[') && !trimmed.starts_with("[[bt_native") {
-                    Some(line.as_ptr() as usize - bt_tail.as_ptr() as usize)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(bt_tail.len());
-        let bt_section = &bt_tail[..bt_end];
-
-        // Dynamically enumerate all serialized fields of BtNativeConfig so every non-deprecated
-        // field (all 36 of them) is guaranteed to be documented in [bt_native].
-        let bt_json =
-            serde_json::to_value(BtNativeConfig::default()).expect("BtNativeConfig serializes");
-        let bt_obj = bt_json
-            .as_object()
-            .expect("BtNativeConfig serializes as object");
-        let non_deprecated_keys: Vec<&str> = bt_obj
-            .keys()
-            .map(String::as_str)
-            .filter(|k| *k != "allow_private_override")
-            .collect();
+            toml::from_str(legacy_raw).expect("legacy bt_native TOML must parse non-fatally");
         assert_eq!(
-            non_deprecated_keys.len(),
-            36,
-            "expected 36 non-deprecated BtNativeConfig fields"
+            parsed.clients.default_backend,
+            TransferBackendKind::Qbittorrent
         );
-
-        let mut missing = Vec::new();
-        for key in &non_deprecated_keys {
-            let needle = format!("{key} =");
-            let found = bt_section.lines().any(|line| {
-                let stripped = line.trim().trim_start_matches('#').trim();
-                stripped.starts_with(&needle)
-            });
-            if !found {
-                missing.push(*key);
-            }
-        }
-        assert!(
-            missing.is_empty(),
-            "monarr.example.toml [bt_native] is missing documented keys: {missing:?}"
+        assert_eq!(
+            parsed.clients.tracker_routes.get("example.tracker"),
+            Some(&TransferBackendKind::Qbittorrent)
+        );
+        assert_eq!(
+            ExternalClientsConfig::default().default_backend,
+            TransferBackendKind::Qbittorrent
         );
 
         // Globe WAN auto-detection must default to false (zero external HTTP requests on startup).
+        let example_raw = include_str!("../../../monarr.example.toml");
+        let example_cfg: MonarrConfig =
+            toml::from_str(example_raw).expect("monarr.example.toml must parse cleanly");
         assert!(!GlobeConfig::default().auto_detect_wan_home);
-        assert!(!parsed.globe.auto_detect_wan_home);
+        assert!(!example_cfg.globe.auto_detect_wan_home);
         assert!(
-            raw.contains("auto_detect_wan_home = false"),
+            example_raw.contains("auto_detect_wan_home = false"),
             "monarr.example.toml must document auto_detect_wan_home = false"
         );
     }
@@ -3589,7 +3586,6 @@ prefer_cbz = true
         let custom = PathBuf::from("/custom/data");
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = custom.clone();
-        cfg.bt_native.download_dir = PathBuf::from("/mnt/fast/bt");
         cfg.storage.download_roots = vec![
             PathBuf::from("./monarr-data/downloads"),
             PathBuf::from("/mnt/extra/downloads"),
@@ -3599,7 +3595,6 @@ prefer_cbz = true
         cfg.rebase_default_data_paths();
 
         // Explicitly customized paths remain untouched.
-        assert_eq!(cfg.bt_native.download_dir, PathBuf::from("/mnt/fast/bt"));
         assert_eq!(cfg.media.movie_root, PathBuf::from("/mnt/nas/movies"));
         assert_eq!(
             cfg.storage.download_roots,
@@ -3610,7 +3605,6 @@ prefer_cbz = true
         );
 
         // Stock default sub-paths rebase under custom data_dir.
-        assert_eq!(cfg.bt_native.resume_dir, custom.join("bt-resume"));
         assert_eq!(cfg.storage.media_roots, vec![custom.join("media")]);
         assert_eq!(cfg.storage.staging_dir, custom.join("staging"));
         assert_eq!(cfg.media.tv_root, custom.join("media/tv"));
@@ -3639,20 +3633,20 @@ prefer_cbz = true
             before
         );
         assert_eq!(
-            stock.bt_native.resume_dir,
-            PathBuf::from("./monarr-data/bt-resume")
+            stock.storage.staging_dir,
+            PathBuf::from("./monarr-data/staging")
         );
 
         let mut empty_dir = MonarrConfig::default();
         empty_dir.general.data_dir = PathBuf::new();
         empty_dir.rebase_default_data_paths();
         assert_eq!(
-            empty_dir.bt_native.resume_dir,
-            PathBuf::from("./monarr-data/bt-resume")
+            empty_dir.storage.staging_dir,
+            PathBuf::from("./monarr-data/staging")
         );
         assert_eq!(
-            empty_dir.bt_native.download_dir,
-            PathBuf::from("./monarr-data/downloads/bt")
+            empty_dir.usenet.download_dir,
+            PathBuf::from("./monarr-data/downloads/usenet")
         );
     }
 
@@ -3666,19 +3660,15 @@ prefer_cbz = true
 [general]
 data_dir = "/srv/monarr-data"
 
-[bt_native]
-download_dir = "/mnt/fast/bt"
+[media]
+movie_root = "/mnt/fast/movies"
 "#;
         std::fs::write(&tmp_path, toml_body).expect("write temp config");
         let loaded = MonarrConfig::load_from_path(&tmp_path).expect("load temp config");
         let _ = std::fs::remove_file(&tmp_path);
 
         assert_eq!(loaded.general.data_dir, PathBuf::from("/srv/monarr-data"));
-        assert_eq!(loaded.bt_native.download_dir, PathBuf::from("/mnt/fast/bt"));
-        assert_eq!(
-            loaded.bt_native.resume_dir,
-            PathBuf::from("/srv/monarr-data/bt-resume")
-        );
+        assert_eq!(loaded.media.movie_root, PathBuf::from("/mnt/fast/movies"));
         assert_eq!(
             loaded.storage.staging_dir,
             PathBuf::from("/srv/monarr-data/staging")
@@ -3698,28 +3688,219 @@ download_dir = "/mnt/fast/bt"
     }
 
     #[test]
-    fn bt_native_policy_fields_preserve_backwards_compatible_defaults_and_deserialize() {
-        let omitted: MonarrConfig =
-            toml::from_str("[bt_native]\nlisten_addr = \"127.0.0.1:6881\"\n")
-                .expect("omitted policy fields must deserialize with defaults");
-        assert!(!omitted.bt_native.require_private_torrents);
-        assert!(omitted.bt_native.use_default_strict_whitelist);
-        assert!(omitted.bt_native.blocked_trackers.is_empty());
+    fn web_and_livetv_security_defaults_preserve_backwards_compatibility() {
+        let omitted: MonarrConfig = toml::from_str("").expect("empty config deserializes");
+        assert_eq!(omitted.web.trusted_proxy_hops, 0);
+        assert!(omitted.arr.live_tv.allowed_local_roots.is_empty());
+    }
 
-        let explicit: MonarrConfig = toml::from_str(
-            r#"
-[bt_native]
-require_private_torrents = true
-use_default_strict_whitelist = false
-blocked_trackers = ["bad.tracker", "other.example."]
-"#,
-        )
-        .expect("explicit policy fields must deserialize");
-        assert!(explicit.bt_native.require_private_torrents);
-        assert!(!explicit.bt_native.use_default_strict_whitelist);
+    #[test]
+    fn apply_json_patch_structurally_preserves_all_secrets_and_blocks_forged_refs() {
+        fn assert_no_redacted_strings(val: &serde_json::Value, path: &str) {
+            match val {
+                serde_json::Value::String(s) => {
+                    assert_ne!(s, "[REDACTED]", "literal [REDACTED] at {path}");
+                }
+                serde_json::Value::Array(arr) => {
+                    for (i, v) in arr.iter().enumerate() {
+                        assert_no_redacted_strings(v, &format!("{path}[{i}]"));
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    for (k, v) in map {
+                        assert_no_redacted_strings(v, &format!("{path}.{k}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut cfg = MonarrConfig::default();
+        cfg.web.auth_token = Some(SecretString::new("web-secret-a"));
+        cfg.web.torznab_api_key = Some(SecretString::new("torznab-secret-a"));
+        cfg.indexers.push(IndexerConfig {
+            id: "idx-1".into(),
+            name: "First".into(),
+            kind: IndexerKind::Ptp,
+            url: "https://one.example".into(),
+            api_key: Some(SecretString::new("idx-1-api")),
+            passkey: Some(SecretString::new("idx-1-pk")),
+            ..Default::default()
+        });
+        cfg.indexers.push(IndexerConfig {
+            id: "idx-2".into(),
+            name: "Second".into(),
+            kind: IndexerKind::Torznab,
+            url: "https://two.example".into(),
+            api_key: Some(SecretString::new("idx-2-api")),
+            cookie: Some(SecretString::new("idx-2-cookie")),
+            ..Default::default()
+        });
+        cfg.clients.qbittorrent_instances.push(QbittorrentConfig {
+            id: None,
+            url: "http://127.0.0.1:8081".into(),
+            username: "u1".into(),
+            password: SecretString::new("qb-pw-url-1"),
+            ..Default::default()
+        });
+        cfg.clients.qbittorrent_instances.push(QbittorrentConfig {
+            id: None,
+            url: "http://127.0.0.1:8082".into(),
+            username: "u2".into(),
+            password: SecretString::new("qb-pw-url-2"),
+            ..Default::default()
+        });
+        cfg.mediaserver
+            .external_webhooks
+            .push(ExternalMediaWebhook {
+                name: String::new(),
+                kind: "plex".into(),
+                url: "http://127.0.0.1:32400".into(),
+                token: Some(SecretString::new("wh-urlkind-1")),
+            });
+        cfg.mediaserver
+            .external_webhooks
+            .push(ExternalMediaWebhook {
+                name: String::new(),
+                kind: "tautulli".into(),
+                url: "http://127.0.0.1:8181".into(),
+                token: Some(SecretString::new("wh-urlkind-2")),
+            });
+
+        // Reorder indexers, qbit instances (by url), and unnamed webhooks (by url+kind).
+        let mut patch = cfg.to_redacted_json().unwrap();
+        patch["web"]["trusted_proxy_hops"] = serde_json::json!(2);
+        patch["arr"]["live_tv"]["allowed_local_roots"] = serde_json::json!(["/srv/iptv/playlists"]);
+        patch["indexers"] =
+            serde_json::json!([patch["indexers"][1].clone(), patch["indexers"][0].clone(),]);
+        patch["clients"]["qbittorrent_instances"] = serde_json::json!([
+            patch["clients"]["qbittorrent_instances"][1].clone(),
+            patch["clients"]["qbittorrent_instances"][0].clone(),
+        ]);
+        patch["mediaserver"]["external_webhooks"] = serde_json::json!([
+            patch["mediaserver"]["external_webhooks"][1].clone(),
+            patch["mediaserver"]["external_webhooks"][0].clone(),
+        ]);
+
+        cfg.apply_json_patch(&patch).unwrap();
+        assert_eq!(cfg.web.trusted_proxy_hops, 2);
         assert_eq!(
-            explicit.bt_native.blocked_trackers,
-            vec!["bad.tracker".to_string(), "other.example.".to_string()]
+            cfg.arr.live_tv.allowed_local_roots,
+            vec![PathBuf::from("/srv/iptv/playlists")]
         );
+        assert_eq!(
+            cfg.web.torznab_api_key.as_ref().unwrap().expose_secret(),
+            "torznab-secret-a"
+        );
+        assert_eq!(cfg.indexers[0].id, "idx-2");
+        assert_eq!(
+            cfg.indexers[0].api_key.as_ref().unwrap().expose_secret(),
+            "idx-2-api"
+        );
+        assert_eq!(
+            cfg.indexers[0].cookie.as_ref().unwrap().expose_secret(),
+            "idx-2-cookie"
+        );
+        assert_eq!(cfg.indexers[1].id, "idx-1");
+        assert_eq!(
+            cfg.indexers[1].api_key.as_ref().unwrap().expose_secret(),
+            "idx-1-api"
+        );
+        assert_eq!(
+            cfg.indexers[1].passkey.as_ref().unwrap().expose_secret(),
+            "idx-1-pk"
+        );
+        assert_eq!(
+            cfg.clients.qbittorrent_instances[0]
+                .password
+                .expose_secret(),
+            "qb-pw-url-2"
+        );
+        assert_eq!(
+            cfg.clients.qbittorrent_instances[1]
+                .password
+                .expose_secret(),
+            "qb-pw-url-1"
+        );
+        assert_eq!(
+            cfg.mediaserver.external_webhooks[0]
+                .token
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "wh-urlkind-2"
+        );
+        assert_eq!(
+            cfg.mediaserver.external_webhooks[1]
+                .token
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "wh-urlkind-1"
+        );
+
+        // Replacing an array item with a different ID must NOT steal the replaced item's secret.
+        cfg.apply_json_patch(&serde_json::json!({
+            "indexers": [{
+                "id": "idx-new",
+                "name": "Brand New",
+                "kind": "torznab",
+                "url": "https://new.example",
+                "api_key": "[REDACTED]"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(cfg.indexers.len(), 1);
+        assert_eq!(cfg.indexers[0].id, "idx-new");
+        assert_eq!(
+            cfg.indexers[0]
+                .api_key
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some("")
+        );
+
+        // Verify zero "[REDACTED]" literals ever leak into deserialized SecretStrings.
+        let _scope = crate::secret::SecretRoundtripScope::enter().unwrap();
+        let stashed_val = serde_json::to_value(&cfg).unwrap();
+        assert_no_redacted_strings(&stashed_val, "$");
+        drop(_scope);
+
+        // Forged __MONARR_SECRET_REF_ tokens must be rejected fail-closed.
+        let forged_flat = serde_json::json!({
+            "web": { "auth_token": "__MONARR_SECRET_REF_00000000000000000000000000000000_0__" }
+        });
+        assert!(cfg.apply_json_patch(&forged_flat).is_err());
+        let forged_nested = serde_json::json!({
+            "indexers": [{
+                "id": "idx-new",
+                "name": "Brand New",
+                "kind": "torznab",
+                "url": "https://new.example",
+                "api_key": "__MONARR_SECRET_REF_deadbeef_0__"
+            }]
+        });
+        assert!(cfg.apply_json_patch(&forged_nested).is_err());
+        // Direct deserialization of an expired/forged ref must also fail.
+        let forged_direct: std::result::Result<SecretString, _> =
+            serde_json::from_str("\"__MONARR_SECRET_REF_deadbeef_0__\"");
+        assert!(forged_direct.is_err());
+        // Original secret remained untouched after rejected patches.
+        assert_eq!(
+            cfg.web.auth_token.as_ref().unwrap().expose_secret(),
+            "web-secret-a"
+        );
+    }
+
+    #[test]
+    fn web_config_defaults_disable_auto_repair_while_keeping_auto_triage() {
+        let def = WebConfig::default();
+        assert!(def.assistant_auto_triage);
+        assert!(!def.assistant_auto_repair);
+
+        let parsed: MonarrConfig = toml::from_str("[web]\nbind_addr = \"127.0.0.1:8787\"\n")
+            .expect("partial [web] TOML must deserialize");
+        assert!(parsed.web.assistant_auto_triage);
+        assert!(!parsed.web.assistant_auto_repair);
     }
 }

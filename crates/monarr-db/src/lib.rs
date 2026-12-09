@@ -3,11 +3,13 @@ pub mod horizon;
 pub mod livetv;
 pub mod metadata;
 pub mod plex;
+pub mod quota;
 pub mod telemetry_db;
 pub mod youtube;
 
 pub use globe::GlobeFlowDeltaRow;
 pub use metadata::{CatalogArtworkRow, MetadataCoverageStats, MetadataSyncStateRow};
+pub use quota::PersistentHourlyQuotaBudget;
 pub use rusqlite;
 pub use telemetry_db::{TelemetryDb, TelemetryWriteOp};
 
@@ -18,11 +20,11 @@ use monarr_core::{
     MonarrError, NodeStatus, PolicyBundleSpec, Result, TransferBackendKind, TransferBinding,
     TransferBindingState, TransferFileBinding, TransferInfo, TransferState, WatchTelemetryEvent,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use uuid::Uuid;
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
@@ -55,6 +57,8 @@ const MIGRATION_0028: &str = include_str!("../migrations/0028_bt_native_ops.sql"
 const MIGRATION_0029: &str = include_str!("../migrations/0029_indexer_telemetry.sql");
 const MIGRATION_0030: &str = include_str!("../migrations/0030_transition_service.sql");
 const MIGRATION_0031: &str = include_str!("../migrations/0031_livetv_dispatcharr.sql");
+const MIGRATION_0032: &str =
+    include_str!("../migrations/0032_audit_timing_bindings_and_indexes.sql");
 
 #[derive(Debug, Clone, Default)]
 pub struct ProtectedInodeRaw {
@@ -86,10 +90,24 @@ pub struct GuardianAuditLogEntry {
     pub created_at: String,
 }
 
+fn validate_sqlite_table_ident(table: &str) -> Result<()> {
+    if table.is_empty()
+        || !table
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(MonarrError::Database(format!(
+            "invalid SQLite table identifier '{table}'"
+        )));
+    }
+    Ok(())
+}
+
 fn existing_table_columns(
     conn: &Connection,
     table: &str,
 ) -> Result<std::collections::HashSet<String>> {
+    validate_sqlite_table_ident(table)?;
     let mut existing = std::collections::HashSet::new();
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
@@ -139,6 +157,35 @@ fn mark_migration_applied(conn: &Connection, version: i64) -> Result<()> {
     )
     .map_err(|e| MonarrError::Database(e.to_string()))?;
     Ok(())
+}
+
+fn apply_migration_tx<F>(conn: &mut Connection, version: i64, label: &str, f: F) -> Result<()>
+where
+    F: FnOnce(&Transaction<'_>) -> Result<()>,
+{
+    if migration_applied(conn, version)? {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| MonarrError::Database(format!("{label} begin tx failed: {e}")))?;
+    f(&tx)?;
+    mark_migration_applied(&tx, version)?;
+    tx.commit()
+        .map_err(|e| MonarrError::Database(format!("{label} commit failed: {e}")))?;
+    Ok(())
+}
+
+fn apply_sql_migration_tx(
+    conn: &mut Connection,
+    version: i64,
+    label: &str,
+    sql: &str,
+) -> Result<()> {
+    apply_migration_tx(conn, version, label, |tx| {
+        tx.execute_batch(sql)
+            .map_err(|e| MonarrError::Database(format!("{label} failed: {e}")))
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -551,9 +598,20 @@ pub struct ReleaseTimingMetric {
     pub is_dst: bool,
 }
 
+const DB_ACTOR_HIGH_CAPACITY: usize = 128;
+const DB_ACTOR_NORMAL_CAPACITY: usize = 256;
+const DB_ACTOR_STACK_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DatabaseOpenOptions {
+    pub read_only: bool,
+    pub allow_corrupt_readonly: bool,
+}
+
 struct ManagedConn {
     conn: Connection,
     is_file_backed: bool,
+    read_only: bool,
     last_hold_ms: u128,
     last_caller: Option<&'static std::panic::Location<'static>>,
     cached_inode_stats: Option<InodeStats>,
@@ -561,11 +619,166 @@ struct ManagedConn {
 
 impl Drop for ManagedConn {
     fn drop(&mut self) {
-        if self.is_file_backed {
+        if self.is_file_backed && !self.read_only {
             let _ = self
                 .conn
                 .execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
         }
+    }
+}
+
+struct DbJob {
+    caller: &'static std::panic::Location<'static>,
+    queued_at: std::time::Instant,
+    op: Box<dyn FnOnce(&mut ManagedConn) + Send>,
+}
+
+struct DbActor {
+    high_tx: Option<tokio::sync::mpsc::Sender<DbJob>>,
+    normal_tx: Option<tokio::sync::mpsc::Sender<DbJob>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for DbActor {
+    fn drop(&mut self) {
+        self.high_tx.take();
+        self.normal_tx.take();
+        if let Some(handle) = self.join.take() {
+            if std::thread::current().id() != handle.thread().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl DbActor {
+    fn spawn(mut managed: ManagedConn) -> Result<Self> {
+        use tokio::sync::mpsc::{self, error::TryRecvError};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(|e| MonarrError::Database(format!("db actor runtime init failed: {e}")))?;
+        let (high_tx, mut high_rx) = mpsc::channel::<DbJob>(DB_ACTOR_HIGH_CAPACITY);
+        let (normal_tx, mut normal_rx) = mpsc::channel::<DbJob>(DB_ACTOR_NORMAL_CAPACITY);
+
+        let join = std::thread::Builder::new()
+            .name("monarr-db-actor".to_string())
+            .stack_size(DB_ACTOR_STACK_BYTES)
+            .spawn(move || {
+                let mut high_open = true;
+                let mut normal_open = true;
+
+                loop {
+                    let next = if high_open {
+                        match high_rx.try_recv() {
+                            Ok(job) => Some(job),
+                            Err(TryRecvError::Empty) => None,
+                            Err(TryRecvError::Disconnected) => {
+                                high_open = false;
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    let next = match next {
+                        Some(job) => Some(job),
+                        None if normal_open => match normal_rx.try_recv() {
+                            Ok(job) => Some(job),
+                            Err(TryRecvError::Empty) => None,
+                            Err(TryRecvError::Disconnected) => {
+                                normal_open = false;
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+
+                    let job = match next {
+                        Some(job) => job,
+                        None => match (high_open, normal_open) {
+                            (false, false) => break,
+                            (true, false) => match rt.block_on(high_rx.recv()) {
+                                Some(job) => job,
+                                None => {
+                                    high_open = false;
+                                    continue;
+                                }
+                            },
+                            (false, true) => match rt.block_on(normal_rx.recv()) {
+                                Some(job) => job,
+                                None => {
+                                    normal_open = false;
+                                    continue;
+                                }
+                            },
+                            (true, true) => {
+                                enum Wake {
+                                    High(Option<DbJob>),
+                                    Normal(Option<DbJob>),
+                                }
+                                match rt.block_on(async {
+                                    tokio::select! {
+                                        biased;
+                                        msg = high_rx.recv() => Wake::High(msg),
+                                        msg = normal_rx.recv() => Wake::Normal(msg),
+                                    }
+                                }) {
+                                    Wake::High(Some(job)) => job,
+                                    Wake::High(None) => {
+                                        high_open = false;
+                                        continue;
+                                    }
+                                    Wake::Normal(Some(job)) => job,
+                                    Wake::Normal(None) => {
+                                        normal_open = false;
+                                        continue;
+                                    }
+                                }
+                            }
+                        },
+                    };
+
+                    let wait_ms = job.queued_at.elapsed().as_millis();
+                    if wait_ms >= 25 {
+                        let fmt_loc = |loc: &std::panic::Location<'_>| {
+                            format!("{}:{}:{}", loc.file(), loc.line(), loc.column())
+                        };
+                        let prev_caller = managed
+                            .last_caller
+                            .map_or_else(|| "none".to_string(), fmt_loc);
+                        let waiter_caller = fmt_loc(job.caller);
+                        tracing::warn!(
+                            wait_ms,
+                            prev_hold_ms = managed.last_hold_ms,
+                            prev_caller = %prev_caller,
+                            waiter_caller = %waiter_caller,
+                            "monarr-db actor queue contention detected"
+                        );
+                    }
+                    let hold_started = std::time::Instant::now();
+                    (job.op)(&mut managed);
+                    let hold_ms = hold_started.elapsed().as_millis();
+                    if hold_ms >= 25 {
+                        tracing::warn!(
+                            hold_ms,
+                            caller = %format!("{}:{}:{}", job.caller.file(), job.caller.line(), job.caller.column()),
+                            "monarr-db slow query hold detected"
+                        );
+                    }
+                    managed.last_hold_ms = hold_ms;
+                    managed.last_caller = Some(job.caller);
+                }
+                drop(managed);
+            })
+            .map_err(|e| MonarrError::Database(format!("failed spawning monarr-db-actor: {e}")))?;
+
+        Ok(Self {
+            high_tx: Some(high_tx),
+            normal_tx: Some(normal_tx),
+            join: Some(join),
+        })
     }
 }
 
@@ -600,524 +813,309 @@ fn setup_inode_stats_cache_triggers(conn: &Connection) -> Result<()> {
 }
 
 /// Thread-safe embedded SQLite database handle configured in exclusive WAL mode.
-/// All blocking SQLite operations are dispatched through `spawn_blocking` on a
-/// single serialized connection to eliminate `SQLITE_BUSY` write contention and
-/// isolate file-backed databases from incompatible external SQLite processes.
+/// All blocking SQLite operations are dispatched to a dedicated single-threaded OS actor
+/// (`monarr-db-actor`, 1 MiB stack) with prioritized `high` and `normal` lanes so SQLite
+/// never consumes Tokio blocking-pool workers and maintains deterministic lock release on drop.
 #[derive(Clone)]
 pub struct Database {
-    conn: Arc<Mutex<ManagedConn>>,
+    actor: Arc<DbActor>,
 }
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_options(path, DatabaseOpenOptions::default())
+    }
+
+    pub fn open_with_options(path: &Path, opts: DatabaseOpenOptions) -> Result<Self> {
+        if opts.allow_corrupt_readonly && !opts.read_only {
+            return Err(MonarrError::Database(
+                "allow_corrupt_readonly requires read_only = true".into(),
+            ));
+        }
+        if opts.read_only {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let conn = Connection::open_with_flags(path, flags)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            return Self::configure_and_migrate(conn, true, opts);
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
         let conn = Connection::open(path).map_err(|e| MonarrError::Database(e.to_string()))?;
-        Self::configure_and_migrate(conn, true)
+        Self::configure_and_migrate(conn, true, opts)
+    }
+
+    pub fn open_readonly_for_recovery(path: &Path) -> Result<Self> {
+        Self::open_with_options(
+            path,
+            DatabaseOpenOptions {
+                read_only: true,
+                allow_corrupt_readonly: true,
+            },
+        )
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn =
             Connection::open_in_memory().map_err(|e| MonarrError::Database(e.to_string()))?;
-        Self::configure_and_migrate(conn, false)
+        Self::configure_and_migrate(conn, false, DatabaseOpenOptions::default())
     }
 
-    fn configure_and_migrate(conn: Connection, is_file_backed: bool) -> Result<Self> {
-        if is_file_backed {
-            // Acquire EXCLUSIVE locking before entering WAL so SQLite never exposes a
-            // shared `-shm` file to incompatible external tools on the host.
-            conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
-                .map_err(|e| MonarrError::Database(format!("exclusive lock setup failed: {e}")))?;
-        }
-
-        conn.set_prepared_statement_cache_capacity(128);
-
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -12000;
-             PRAGMA mmap_size = 0;
-             PRAGMA wal_autocheckpoint = 256;
-             PRAGMA journal_size_limit = 8388608;",
-        )
-        .map_err(|e| MonarrError::Database(format!("pragma setup failed: {e}")))?;
-
-        if is_file_backed {
-            let mut stmt = conn
-                .prepare("PRAGMA quick_check(1);")
-                .map_err(|e| MonarrError::Database(format!("quick_check prepare failed: {e}")))?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|e| MonarrError::Database(format!("quick_check query failed: {e}")))?;
-            let mut issues = Vec::new();
+    fn verify_startup_quick_check(conn: &Connection) -> Result<()> {
+        let mut issues = Vec::new();
+        let query_res = (|| -> std::result::Result<(), rusqlite::Error> {
+            let mut stmt = conn.prepare("PRAGMA quick_check(1);")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
-                let msg = row.map_err(|e| MonarrError::Database(e.to_string()))?;
+                let msg = row?;
                 if !msg.eq_ignore_ascii_case("ok") {
                     issues.push(msg);
                 }
             }
-            if !issues.is_empty() {
-                let joined = issues.join("; ");
-                tracing::error!(
-                    detail = %joined,
-                    "SQLite quick_check detected database corruption; run offline recovery before further writes"
-                );
-            }
+            Ok(())
+        })();
+
+        if let Err(err) = query_res {
+            tracing::error!(
+                error = %err,
+                "SQLite quick_check detected database corruption; halting writes"
+            );
+            return Err(MonarrError::Database(format!(
+                "SQLite quick_check detected corruption: {err}; halt writes and run `monarr db check --full --allow-corrupt-readonly` or `monarr db recover`"
+            )));
         }
 
-        let db = Self {
-            conn: Arc::new(Mutex::new(ManagedConn {
-                conn,
-                is_file_backed,
-                last_hold_ms: 0,
-                last_caller: None,
-                cached_inode_stats: None,
-            })),
-        };
-        db.run_migrations()?;
-        {
-            let guard = db
-                .conn
-                .lock()
-                .map_err(|_| MonarrError::Database("db mutex poisoned".into()))?;
-            let _ = guard.conn.execute_batch(
-                "PRAGMA analysis_limit = 0; PRAGMA optimize(0x10002); ANALYZE postprocess_jobs;",
+        if !issues.is_empty() {
+            let joined = issues.join("; ");
+            tracing::error!(
+                detail = %joined,
+                "SQLite quick_check detected database corruption; halting writes"
             );
-            setup_inode_stats_cache_triggers(&guard.conn)?;
+            return Err(MonarrError::Database(format!(
+                "SQLite quick_check detected corruption: {joined}; halt writes and run `monarr db check --full --allow-corrupt-readonly` or `monarr db recover`"
+            )));
         }
-        Ok(db)
+        Ok(())
     }
 
-    fn run_migrations(&self) -> Result<()> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| MonarrError::Database("db mutex poisoned".into()))?;
-        let conn = &guard.conn;
+    fn configure_and_migrate(
+        mut conn: Connection,
+        is_file_backed: bool,
+        opts: DatabaseOpenOptions,
+    ) -> Result<Self> {
+        conn.set_prepared_statement_cache_capacity(128);
+
+        if opts.read_only {
+            conn.execute_batch(
+                "PRAGMA query_only = ON;
+                 PRAGMA busy_timeout = 5000;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -12000;
+                 PRAGMA mmap_size = 0;",
+            )
+            .map_err(|e| MonarrError::Database(format!("read-only pragma setup failed: {e}")))?;
+
+            if is_file_backed && !opts.allow_corrupt_readonly {
+                Self::verify_startup_quick_check(&conn)?;
+            }
+        } else {
+            // Configure busy_timeout BEFORE entering EXCLUSIVE + WAL so transient lock
+            // overlap during open waits up to 5s instead of failing immediately with SQLITE_BUSY.
+            conn.execute_batch("PRAGMA busy_timeout = 5000;")
+                .map_err(|e| MonarrError::Database(format!("busy_timeout setup failed: {e}")))?;
+
+            if is_file_backed {
+                // Acquire EXCLUSIVE locking before entering WAL so SQLite never exposes a
+                // shared `-shm` file to incompatible external tools on the host.
+                conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
+                    .map_err(|e| {
+                        MonarrError::Database(format!("exclusive lock setup failed: {e}"))
+                    })?;
+            }
+
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = FULL;
+                 PRAGMA foreign_keys = ON;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -12000;
+                 PRAGMA mmap_size = 0;
+                 PRAGMA wal_autocheckpoint = 256;
+                 PRAGMA journal_size_limit = 8388608;",
+            )
+            .map_err(|e| MonarrError::Database(format!("pragma setup failed: {e}")))?;
+
+            if is_file_backed {
+                Self::verify_startup_quick_check(&conn)?;
+            }
+
+            Self::run_migrations_on_conn(&mut conn)?;
+            let _ = conn.execute_batch(
+                "PRAGMA analysis_limit = 0; PRAGMA optimize(0x10002); ANALYZE postprocess_jobs;",
+            );
+            setup_inode_stats_cache_triggers(&conn)?;
+        }
+
+        let actor = DbActor::spawn(ManagedConn {
+            conn,
+            is_file_backed,
+            read_only: opts.read_only,
+            last_hold_ms: 0,
+            last_caller: None,
+            cached_inode_stats: None,
+        })?;
+        Ok(Self {
+            actor: Arc::new(actor),
+        })
+    }
+
+    #[cfg(test)]
+    async fn run_migrations(&self) -> Result<()> {
+        self.with_conn(Self::run_migrations_on_conn).await
+    }
+
+    fn run_migrations_on_conn(conn: &mut Connection) -> Result<()> {
+        Self::run_migrations_up_to(conn, i64::MAX)
+    }
+
+    fn run_migrations_up_to(conn: &mut Connection, max_version: i64) -> Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
         )
         .map_err(|e| MonarrError::Database(e.to_string()))?;
 
-        let applied: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied.is_none() {
-            conn.execute_batch(MIGRATION_0001)
-                .map_err(|e| MonarrError::Database(format!("migration 0001 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        for (version, label, sql) in [
+            (1, "migration 0001", MIGRATION_0001),
+            (2, "migration 0002", MIGRATION_0002),
+            (3, "migration 0003", MIGRATION_0003),
+            (4, "migration 0004", MIGRATION_0004),
+            (5, "migration 0005", MIGRATION_0005),
+            (6, "migration 0006", MIGRATION_0006),
+            (7, "migration 0007", MIGRATION_0007),
+            (8, "migration 0008", MIGRATION_0008),
+            (9, "migration 0009", MIGRATION_0009),
+            (10, "migration 0010", MIGRATION_0010),
+            (11, "migration 0011", MIGRATION_0011),
+            (12, "migration 0012", MIGRATION_0012),
+            (13, "migration 0013", MIGRATION_0013),
+            (14, "migration 0014", MIGRATION_0014),
+        ] {
+            if version <= max_version {
+                apply_sql_migration_tx(conn, version, label, sql)?;
+            }
         }
 
-        let applied_v2: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 2",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v2.is_none() {
-            conn.execute_batch(MIGRATION_0002)
-                .map_err(|e| MonarrError::Database(format!("migration 0002 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        if max_version < 15 {
+            return Ok(());
         }
 
-        let applied_v3: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 3",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v3.is_none() {
-            conn.execute_batch(MIGRATION_0003)
-                .map_err(|e| MonarrError::Database(format!("migration 0003 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        }
-
-        let applied_v4: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 4",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v4.is_none() {
-            conn.execute_batch(MIGRATION_0004)
-                .map_err(|e| MonarrError::Database(format!("migration 0004 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        }
-
-        let applied_v5: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 5",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v5.is_none() {
-            conn.execute_batch(MIGRATION_0005)
-                .map_err(|e| MonarrError::Database(format!("migration 0005 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        }
-
-        let applied_v6: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 6",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v6.is_none() {
-            conn.execute_batch(MIGRATION_0006)
-                .map_err(|e| MonarrError::Database(format!("migration 0006 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (6, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        }
-
-        let applied_v7: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 7",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v7.is_none() {
-            conn.execute_batch(MIGRATION_0007)
-                .map_err(|e| MonarrError::Database(format!("migration 0007 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (7, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        }
-
-        let applied_v8: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 8",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v8.is_none() {
-            conn.execute_batch(MIGRATION_0008)
-                .map_err(|e| MonarrError::Database(format!("migration 0008 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (8, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        }
-
-        let applied_v9: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 9",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v9.is_none() {
-            conn.execute_batch(MIGRATION_0009)
-                .map_err(|e| MonarrError::Database(format!("migration 0009 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (9, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        }
-
-        let applied_v10: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 10",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v10.is_none() {
-            conn.execute_batch(MIGRATION_0010)
-                .map_err(|e| MonarrError::Database(format!("migration 0010 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (10, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        }
-
-        let applied_v11: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 11",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v11.is_none() {
-            conn.execute_batch(MIGRATION_0011)
-                .map_err(|e| MonarrError::Database(format!("migration 0011 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (11, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        }
-
-        let applied_v12: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 12",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v12.is_none() {
-            conn.execute_batch(MIGRATION_0012)
-                .map_err(|e| MonarrError::Database(format!("migration 0012 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (12, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        }
-
-        let applied_v13: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 13",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v13.is_none() {
-            conn.execute_batch(MIGRATION_0013)
-                .map_err(|e| MonarrError::Database(format!("migration 0013 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (13, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        }
-
-        let applied_v14: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 14",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v14.is_none() {
-            conn.execute_batch(MIGRATION_0014)
-                .map_err(|e| MonarrError::Database(format!("migration 0014 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (14, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        }
-
-        let applied_v15: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 15",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v15.is_none() {
-            conn.execute_batch(MIGRATION_0015)
+        apply_migration_tx(conn, 15, "migration 0015", |tx| {
+            tx.execute_batch(MIGRATION_0015)
                 .map_err(|e| MonarrError::Database(format!("migration 0015 failed: {e}")))?;
-            let existing_req_cols: std::collections::HashSet<String> = {
-                let mut stmt = conn
-                    .prepare("PRAGMA table_info(media_requests)")
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let cols = stmt
-                    .query_map([], |row| row.get::<_, String>(1))
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let mut set = std::collections::HashSet::new();
-                for col in cols {
-                    set.insert(col.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-                set
-            };
-            for (col, ddl) in [
-                (
-                    "tmdb_id",
-                    "ALTER TABLE media_requests ADD COLUMN tmdb_id INTEGER",
-                ),
-                (
-                    "tvdb_id",
-                    "ALTER TABLE media_requests ADD COLUMN tvdb_id INTEGER",
-                ),
-                (
-                    "season_numbers_json",
-                    "ALTER TABLE media_requests ADD COLUMN season_numbers_json TEXT",
-                ),
-                (
-                    "quality_profile",
-                    "ALTER TABLE media_requests ADD COLUMN quality_profile TEXT",
-                ),
-                (
-                    "root_path",
-                    "ALTER TABLE media_requests ADD COLUMN root_path TEXT",
-                ),
-                ("note", "ALTER TABLE media_requests ADD COLUMN note TEXT"),
-            ] {
-                if !existing_req_cols.contains(col) {
-                    conn.execute(ddl, []).map_err(|e| {
-                        MonarrError::Database(format!("migration 0015 {col} failed: {e}"))
-                    })?;
-                }
-            }
-            for (table, cols) in [
-                (
-                    "retention_rules",
-                    vec![
-                        ("grace_days", "ALTER TABLE retention_rules ADD COLUMN grace_days INTEGER NOT NULL DEFAULT 7"),
-                        ("enabled", "ALTER TABLE retention_rules ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"),
-                    ],
-                ),
-                (
-                    "retention_queue",
-                    vec![
-                        ("title", "ALTER TABLE retention_queue ADD COLUMN title TEXT NOT NULL DEFAULT ''"),
-                        ("status", "ALTER TABLE retention_queue ADD COLUMN status TEXT NOT NULL DEFAULT 'queued'"),
-                        ("queued_at", "ALTER TABLE retention_queue ADD COLUMN queued_at TEXT NOT NULL DEFAULT ''"),
-                        ("eligible_at", "ALTER TABLE retention_queue ADD COLUMN eligible_at TEXT NOT NULL DEFAULT ''"),
-                        ("verdict_json", "ALTER TABLE retention_queue ADD COLUMN verdict_json TEXT NOT NULL DEFAULT '{}'"),
-                        ("updated_at", "ALTER TABLE retention_queue ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''"),
-                    ],
-                ),
-            ] {
-                let mut existing = std::collections::HashSet::new();
-                let mut stmt = conn
-                    .prepare(&format!("PRAGMA table_info({table})"))
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map([], |row| row.get::<_, String>(1))
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for c in rows {
-                    existing.insert(c.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-                for (col, ddl) in cols {
-                    if !existing.contains(col) {
-                        conn.execute(ddl, []).map_err(|e| {
-                            MonarrError::Database(format!("migration 0015 {table}.{col} failed: {e}"))
-                        })?;
-                    }
-                }
-            }
-            conn.execute_batch(
+            ensure_table_columns(
+                tx,
+                "migration 0015",
+                "media_requests",
+                &[
+                    (
+                        "tmdb_id",
+                        "ALTER TABLE media_requests ADD COLUMN tmdb_id INTEGER",
+                    ),
+                    (
+                        "tvdb_id",
+                        "ALTER TABLE media_requests ADD COLUMN tvdb_id INTEGER",
+                    ),
+                    (
+                        "season_numbers_json",
+                        "ALTER TABLE media_requests ADD COLUMN season_numbers_json TEXT",
+                    ),
+                    (
+                        "quality_profile",
+                        "ALTER TABLE media_requests ADD COLUMN quality_profile TEXT",
+                    ),
+                    (
+                        "root_path",
+                        "ALTER TABLE media_requests ADD COLUMN root_path TEXT",
+                    ),
+                    ("note", "ALTER TABLE media_requests ADD COLUMN note TEXT"),
+                ],
+            )?;
+            ensure_table_columns(
+                tx,
+                "migration 0015",
+                "retention_rules",
+                &[
+                    (
+                        "grace_days",
+                        "ALTER TABLE retention_rules ADD COLUMN grace_days INTEGER NOT NULL DEFAULT 7",
+                    ),
+                    (
+                        "enabled",
+                        "ALTER TABLE retention_rules ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1",
+                    ),
+                ],
+            )?;
+            ensure_table_columns(
+                tx,
+                "migration 0015",
+                "retention_queue",
+                &[
+                    (
+                        "title",
+                        "ALTER TABLE retention_queue ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+                    ),
+                    (
+                        "status",
+                        "ALTER TABLE retention_queue ADD COLUMN status TEXT NOT NULL DEFAULT 'queued'",
+                    ),
+                    (
+                        "queued_at",
+                        "ALTER TABLE retention_queue ADD COLUMN queued_at TEXT NOT NULL DEFAULT ''",
+                    ),
+                    (
+                        "eligible_at",
+                        "ALTER TABLE retention_queue ADD COLUMN eligible_at TEXT NOT NULL DEFAULT ''",
+                    ),
+                    (
+                        "verdict_json",
+                        "ALTER TABLE retention_queue ADD COLUMN verdict_json TEXT NOT NULL DEFAULT '{}'",
+                    ),
+                    (
+                        "updated_at",
+                        "ALTER TABLE retention_queue ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''",
+                    ),
+                ],
+            )?;
+            tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_retention_queue_status
                  ON retention_queue(status, eligible_at);",
             )
             .map_err(|e| MonarrError::Database(format!("migration 0015 index failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (15, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })?;
+
+        // 0016 intentionally skipped for upgrade compatibility
+        if max_version < 17 {
+            return Ok(());
+        }
+        apply_sql_migration_tx(conn, 17, "migration 0017", MIGRATION_0017)?;
+        if max_version < 18 {
+            return Ok(());
+        }
+        apply_sql_migration_tx(conn, 18, "migration 0018", MIGRATION_0018)?;
+
+        if max_version < 19 {
+            return Ok(());
         }
 
-        let applied_v17: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 17",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v17.is_none() {
-            conn.execute_batch(MIGRATION_0017)
-                .map_err(|e| MonarrError::Database(format!("migration 0017 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (17, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        }
-
-        let applied_v18: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = 18",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-        if applied_v18.is_none() {
-            conn.execute_batch(MIGRATION_0018)
-                .map_err(|e| MonarrError::Database(format!("migration 0018 failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (18, ?1)",
-                params![Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        }
-
-        if !migration_applied(conn, 19)? {
-            conn.execute_batch(MIGRATION_0019)
+        apply_migration_tx(conn, 19, "migration 0019", |tx| {
+            tx.execute_batch(MIGRATION_0019)
                 .map_err(|e| MonarrError::Database(format!("migration 0019 failed: {e}")))?;
             ensure_table_columns(
-                conn,
+                tx,
                 "migration 0019",
                 "custom_formats",
                 &[
@@ -1137,7 +1135,7 @@ impl Database {
                 ],
             )?;
             ensure_table_columns(
-                conn,
+                tx,
                 "migration 0019",
                 "quality_profiles",
                 &[
@@ -1150,7 +1148,7 @@ impl Database {
                 ],
             )?;
             ensure_table_columns(
-                conn,
+                tx,
                 "migration 0019",
                 "policy_sync_state",
                 &[
@@ -1161,21 +1159,21 @@ impl Database {
                     ),
                 ],
             )?;
-            conn.execute_batch(
+            tx.execute_batch(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_formats_kind_trash_id
                      ON custom_formats(kind, trash_id) WHERE trash_id IS NOT NULL;
                  CREATE UNIQUE INDEX IF NOT EXISTS idx_quality_profiles_kind_trash_id
                      ON quality_profiles(kind, trash_id) WHERE trash_id IS NOT NULL;",
             )
             .map_err(|e| MonarrError::Database(format!("migration 0019 indexes failed: {e}")))?;
-            mark_migration_applied(conn, 19)?;
-        }
+            Ok(())
+        })?;
 
-        if !migration_applied(conn, 20)? {
-            conn.execute_batch(MIGRATION_0020)
+        apply_migration_tx(conn, 20, "migration 0020", |tx| {
+            tx.execute_batch(MIGRATION_0020)
                 .map_err(|e| MonarrError::Database(format!("migration 0020 failed: {e}")))?;
             ensure_table_columns(
-                conn,
+                tx,
                 "migration 0020",
                 "media_file_details",
                 &[
@@ -1193,20 +1191,19 @@ impl Database {
                     ),
                 ],
             )?;
-            conn.execute_batch(
+            tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_mfd_mediainfo_probed
                      ON media_file_details(mediainfo_probed_at);",
             )
             .map_err(|e| MonarrError::Database(format!("migration 0020 index failed: {e}")))?;
-            mark_migration_applied(conn, 20)?;
-        }
+            Ok(())
+        })?;
 
-        if !migration_applied(conn, 21)? {
-            let pp_cols = existing_table_columns(conn, "postprocess_jobs")?;
+        apply_migration_tx(conn, 21, "migration 0021", |tx| {
+            let pp_cols = existing_table_columns(tx, "postprocess_jobs")?;
             if !pp_cols.contains("lease_owner") {
-                conn.execute_batch(
-                    "PRAGMA foreign_keys = OFF;
-                     DROP TABLE IF EXISTS postprocess_jobs_v2;
+                tx.execute_batch(
+                    "DROP TABLE IF EXISTS postprocess_jobs_v2;
                      CREATE TABLE postprocess_jobs_v2 (
                          id                 TEXT PRIMARY KEY,
                          module_id          TEXT NOT NULL,
@@ -1264,21 +1261,20 @@ impl Database {
                      CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_item
                          ON postprocess_jobs(catalog_item_id);
                      CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_lease
-                         ON postprocess_jobs(status, lease_expires_at);
-                     PRAGMA foreign_keys = ON;",
+                         ON postprocess_jobs(status, lease_expires_at);",
                 )
                 .map_err(|e| MonarrError::Database(format!("migration 0021 postprocess_jobs rebuild failed: {e}")))?;
             }
-            conn.execute_batch(MIGRATION_0021)
+            tx.execute_batch(MIGRATION_0021)
                 .map_err(|e| MonarrError::Database(format!("migration 0021 failed: {e}")))?;
-            mark_migration_applied(conn, 21)?;
-        }
+            Ok(())
+        })?;
 
-        if !migration_applied(conn, 22)? {
-            conn.execute_batch(MIGRATION_0022)
+        apply_migration_tx(conn, 22, "migration 0022", |tx| {
+            tx.execute_batch(MIGRATION_0022)
                 .map_err(|e| MonarrError::Database(format!("migration 0022 failed: {e}")))?;
             ensure_table_columns(
-                conn,
+                tx,
                 "migration 0022",
                 "media_requests",
                 &[
@@ -1315,7 +1311,7 @@ impl Database {
                 ],
             )?;
             ensure_table_columns(
-                conn,
+                tx,
                 "migration 0022",
                 "notification_channels",
                 &[
@@ -1357,25 +1353,21 @@ impl Database {
                     ),
                 ],
             )?;
-            conn.execute_batch(
+            tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_media_requests_user_kind_created
                      ON media_requests(user_id, kind, created_at);
                  CREATE INDEX IF NOT EXISTS idx_media_requests_tmdb_4k
                      ON media_requests(kind, tmdb_id, is_4k);",
             )
             .map_err(|e| MonarrError::Database(format!("migration 0022 indexes failed: {e}")))?;
-            mark_migration_applied(conn, 22)?;
-        }
+            Ok(())
+        })?;
 
-        if !migration_applied(conn, 23)? {
-            conn.execute_batch(MIGRATION_0023)
-                .map_err(|e| MonarrError::Database(format!("migration 0023 failed: {e}")))?;
-            mark_migration_applied(conn, 23)?;
-        }
+        apply_sql_migration_tx(conn, 23, "migration 0023", MIGRATION_0023)?;
 
-        if !migration_applied(conn, 24)? {
+        apply_migration_tx(conn, 24, "migration 0024", |tx| {
             ensure_table_columns(
-                conn,
+                tx,
                 "migration 0024",
                 "crossseed_records",
                 &[
@@ -1421,16 +1413,16 @@ impl Database {
                     ),
                 ],
             )?;
-            conn.execute_batch(MIGRATION_0024)
+            tx.execute_batch(MIGRATION_0024)
                 .map_err(|e| MonarrError::Database(format!("migration 0024 failed: {e}")))?;
-            mark_migration_applied(conn, 24)?;
-        }
+            Ok(())
+        })?;
 
-        if !migration_applied(conn, 25)? {
-            conn.execute_batch(MIGRATION_0025)
+        apply_migration_tx(conn, 25, "migration 0025", |tx| {
+            tx.execute_batch(MIGRATION_0025)
                 .map_err(|e| MonarrError::Database(format!("migration 0025 failed: {e}")))?;
             ensure_table_columns(
-                conn,
+                tx,
                 "migration 0025",
                 "retention_rules",
                 &[
@@ -1444,14 +1436,14 @@ impl Database {
                     ),
                 ],
             )?;
-            mark_migration_applied(conn, 25)?;
-        }
+            Ok(())
+        })?;
 
-        if !migration_applied(conn, 26)? {
-            conn.execute_batch(MIGRATION_0026)
+        apply_migration_tx(conn, 26, "migration 0026", |tx| {
+            tx.execute_batch(MIGRATION_0026)
                 .map_err(|e| MonarrError::Database(format!("migration 0026 failed: {e}")))?;
             ensure_table_columns(
-                conn,
+                tx,
                 "migration 0026",
                 "youtube_channels",
                 &[
@@ -1514,7 +1506,7 @@ impl Database {
                 ],
             )?;
             ensure_table_columns(
-                conn,
+                tx,
                 "migration 0026",
                 "youtube_videos",
                 &[
@@ -1540,7 +1532,7 @@ impl Database {
                     ),
                 ],
             )?;
-            conn.execute_batch(
+            tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_youtube_channels_preset
                      ON youtube_channels(preset_id);
                  CREATE INDEX IF NOT EXISTS idx_youtube_channels_source_kind
@@ -1549,20 +1541,16 @@ impl Database {
                      ON youtube_videos(channel_id, season_number, episode_number);",
             )
             .map_err(|e| MonarrError::Database(format!("migration 0026 indexes failed: {e}")))?;
-            mark_migration_applied(conn, 26)?;
-        }
+            Ok(())
+        })?;
 
-        if !migration_applied(conn, 27)? {
-            conn.execute_batch(MIGRATION_0027)
-                .map_err(|e| MonarrError::Database(format!("migration 0027 failed: {e}")))?;
-            mark_migration_applied(conn, 27)?;
-        }
+        apply_sql_migration_tx(conn, 27, "migration 0027", MIGRATION_0027)?;
 
-        if !migration_applied(conn, 28)? {
-            conn.execute_batch(MIGRATION_0028)
+        apply_migration_tx(conn, 28, "migration 0028", |tx| {
+            tx.execute_batch(MIGRATION_0028)
                 .map_err(|e| MonarrError::Database(format!("migration 0028 failed: {e}")))?;
             ensure_table_columns(
-                conn,
+                tx,
                 "migration 0028",
                 "transfers",
                 &[
@@ -1600,14 +1588,14 @@ impl Database {
                     ),
                 ],
             )?;
-            mark_migration_applied(conn, 28)?;
-        }
+            Ok(())
+        })?;
 
-        if !migration_applied(conn, 29)? {
-            conn.execute_batch(MIGRATION_0029)
+        apply_migration_tx(conn, 29, "migration 0029", |tx| {
+            tx.execute_batch(MIGRATION_0029)
                 .map_err(|e| MonarrError::Database(format!("migration 0029 failed: {e}")))?;
             ensure_table_columns(
-                conn,
+                tx,
                 "migration 0029",
                 "indexer_health",
                 &[
@@ -1634,7 +1622,7 @@ impl Database {
                 ],
             )?;
             ensure_table_columns(
-                conn,
+                tx,
                 "migration 0029",
                 "native_indexers",
                 &[
@@ -1652,197 +1640,59 @@ impl Database {
                     ),
                 ],
             )?;
-            mark_migration_applied(conn, 29)?;
-        }
+            Ok(())
+        })?;
 
-        if !migration_applied(conn, 30)? {
-            conn.execute_batch(MIGRATION_0030)
-                .map_err(|e| MonarrError::Database(format!("migration 0030 failed: {e}")))?;
-            mark_migration_applied(conn, 30)?;
+        if max_version < 30 {
+            return Ok(());
         }
-
-        if !migration_applied(conn, 31)? {
-            conn.execute_batch(MIGRATION_0031)
-                .map_err(|e| MonarrError::Database(format!("migration 0031 failed: {e}")))?;
-            mark_migration_applied(conn, 31)?;
+        apply_sql_migration_tx(conn, 30, "migration 0030", MIGRATION_0030)?;
+        if max_version < 31 {
+            return Ok(());
         }
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS mcp_audit_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                tool TEXT NOT NULL,
-                action TEXT NOT NULL,
-                dry_run INTEGER NOT NULL,
-                confirmed INTEGER NOT NULL,
-                outcome TEXT NOT NULL,
-                detail TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_mcp_audit_created ON mcp_audit_log(created_at);
-            CREATE TABLE IF NOT EXISTS release_timing_metrics (
-                id TEXT PRIMARY KEY,
-                source TEXT NOT NULL,
-                tracker TEXT NOT NULL,
-                catalog_item_id TEXT NOT NULL,
-                series_title TEXT NOT NULL,
-                network TEXT,
-                origin_tz TEXT NOT NULL,
-                season INTEGER,
-                episode INTEGER,
-                release_title TEXT NOT NULL,
-                release_group TEXT,
-                scheduled_air_utc TEXT NOT NULL,
-                scheduled_local_iso TEXT NOT NULL,
-                first_seen_utc TEXT NOT NULL,
-                lag_minutes REAL NOT NULL,
-                is_dst INTEGER NOT NULL
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_rtm_dedup
-                ON release_timing_metrics(catalog_item_id, season, episode, release_group, source);
-            CREATE INDEX IF NOT EXISTS idx_rtm_first_seen
-                ON release_timing_metrics(first_seen_utc DESC);
-            CREATE TABLE IF NOT EXISTS transfer_file_bindings (
-                info_hash TEXT NOT NULL,
-                file_index INTEGER NOT NULL,
-                relative_path TEXT NOT NULL,
-                size_bytes INTEGER NOT NULL,
-                catalog_item_id TEXT NOT NULL,
-                catalog_node_id TEXT,
-                media_file_id TEXT,
-                dev INTEGER,
-                ino INTEGER,
-                match_source TEXT NOT NULL,
-                confidence REAL NOT NULL,
-                imported_at TEXT,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (info_hash, file_index)
-            );
-            CREATE INDEX IF NOT EXISTS idx_tfb_item_node
-                ON transfer_file_bindings(catalog_item_id, catalog_node_id);
-            CREATE INDEX IF NOT EXISTS idx_tfb_inode
-                ON transfer_file_bindings(dev, ino);
-            CREATE INDEX IF NOT EXISTS idx_tfb_media_file
-                ON transfer_file_bindings(media_file_id);
-            CREATE INDEX IF NOT EXISTS idx_catalog_items_kind_title
-                ON catalog_items(kind, title);
-            CREATE INDEX IF NOT EXISTS idx_media_files_active_imported
-                ON media_files(imported_at DESC) WHERE superseded = 0;
-            CREATE INDEX IF NOT EXISTS idx_media_files_active_item_path
-                ON media_files(catalog_item_id, path) WHERE superseded = 0;
-            CREATE INDEX IF NOT EXISTS idx_media_files_active_covering
-                ON media_files(path, dev, ino) WHERE superseded = 0;
-            CREATE INDEX IF NOT EXISTS idx_inode_nlink_shared
-                ON inode_index(dev, ino) WHERE nlink > 1;
-            CREATE INDEX IF NOT EXISTS idx_inode_dev_ino_size_nlink
-                ON inode_index(dev, ino, size_bytes, nlink);
-            CREATE INDEX IF NOT EXISTS idx_media_files_item_active_path
-                ON media_files(catalog_item_id, path, id) WHERE superseded = 0;
-            CREATE INDEX IF NOT EXISTS idx_media_files_active_imported_desc
-                ON media_files(imported_at DESC, id DESC) WHERE superseded = 0;
-            CREATE INDEX IF NOT EXISTS idx_media_files_all_imported_desc
-                ON media_files(imported_at DESC, id DESC);
-            CREATE INDEX IF NOT EXISTS idx_catalog_items_kind_title_id
-                ON catalog_items(kind, title, id);
-            CREATE INDEX IF NOT EXISTS idx_catalog_items_title_id
-                ON catalog_items(title, id);
-            CREATE INDEX IF NOT EXISTS idx_catalog_nodes_wanted_tv
-                ON catalog_nodes(catalog_item_id, index_number, secondary_index)
-                WHERE node_kind = 'episode' AND monitored = 1;
-            CREATE INDEX IF NOT EXISTS idx_catalog_nodes_wanted_missing_tv
-                ON catalog_nodes(catalog_item_id, index_number, secondary_index)
-                WHERE node_kind = 'episode' AND monitored = 1 AND status != 'available';
-            CREATE INDEX IF NOT EXISTS idx_catalog_nodes_wanted_cutoff_tv
-                ON catalog_nodes(catalog_item_id, index_number, secondary_index)
-                WHERE node_kind = 'episode' AND monitored = 1 AND status = 'available' AND cutoff_met = 0;
-            CREATE INDEX IF NOT EXISTS idx_plex_items_title_rk
-                ON plex_items(title, rating_key);
-            CREATE INDEX IF NOT EXISTS idx_plex_items_sec_title_rk
-                ON plex_items(section_key, title, rating_key);
-            CREATE INDEX IF NOT EXISTS idx_transfers_added_hash
-                ON transfers(added_at DESC, info_hash DESC);
-            CREATE INDEX IF NOT EXISTS idx_catalog_artwork_kind_item_pinned
-                ON catalog_artwork(kind, catalog_item_id, pinned);
-            CREATE INDEX IF NOT EXISTS idx_metadata_sync_retry_item
-                ON metadata_sync_state(next_retry_at, catalog_item_id)
-                WHERE next_retry_at IS NOT NULL;
-            CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_prio_upd
-                ON postprocess_jobs(priority DESC, updated_at DESC);
-            DROP INDEX IF EXISTS idx_postprocess_jobs_claim;
-            DROP INDEX IF EXISTS idx_postprocess_jobs_claim_due;
-            CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_claim_due_v2
-                ON postprocess_jobs(priority DESC, created_at ASC, status, module_id, next_run_at)
-                WHERE dry_run = 0;
-            CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_prio_upd_id
-                ON postprocess_jobs(priority DESC, updated_at DESC, id DESC);
-            CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_item_prio_upd_id
-                ON postprocess_jobs(catalog_item_id, priority DESC, updated_at DESC, id DESC);
-            CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_mod_stat_dry_prio
-                ON postprocess_jobs(module_id, status, dry_run, priority DESC, updated_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_stat_dry_prio
-                ON postprocess_jobs(status, dry_run, priority DESC, updated_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_media_files_dev_ino
-                ON media_files(dev, ino, source_info_hash);
-            CREATE INDEX IF NOT EXISTS idx_transfer_bindings_upd_id
-                ON transfer_bindings(updated_at DESC, id DESC);
-            CREATE INDEX IF NOT EXISTS idx_catalog_artwork_pinned
-                ON catalog_artwork(catalog_item_id) WHERE pinned != 0;
-            CREATE INDEX IF NOT EXISTS idx_guardian_orphan_state_first_seen
-                ON guardian_orphan_recycle(state, first_seen_at ASC);
-            CREATE INDEX IF NOT EXISTS idx_guardian_orphan_updated
-                ON guardian_orphan_recycle(updated_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_catalog_nodes_kind_item_season
-                ON catalog_nodes(node_kind, catalog_item_id, index_number);
-            CREATE INDEX IF NOT EXISTS idx_media_files_active_cat_imported
-                ON media_files(catalog_item_id, imported_at DESC, id DESC) WHERE superseded = 0;",
-        )
-        .map_err(|e| MonarrError::Database(format!("mcp_audit_log migration failed: {e}")))?;
+        apply_sql_migration_tx(conn, 31, "migration 0031", MIGRATION_0031)?;
+        if max_version < 32 {
+            return Ok(());
+        }
+        apply_sql_migration_tx(conn, 32, "migration 0032", MIGRATION_0032)?;
         Ok(())
     }
 
-    fn lock_managed_and_run<F, R>(
-        conn: &Arc<Mutex<ManagedConn>>,
-        caller: &'static std::panic::Location<'static>,
+    #[track_caller]
+    fn dispatch_lane<F, T>(
+        &self,
+        high_priority: bool,
         f: F,
-    ) -> Result<R>
+    ) -> impl std::future::Future<Output = Result<T>> + Send + 'static
     where
-        F: FnOnce(&mut ManagedConn) -> Result<R>,
+        F: FnOnce(&mut ManagedConn) -> Result<T> + Send + 'static,
+        T: Send + 'static,
     {
-        let wait_started = std::time::Instant::now();
-        let mut guard = conn
-            .lock()
-            .map_err(|_| MonarrError::Database("db mutex poisoned".into()))?;
-        let wait_ms = wait_started.elapsed().as_millis();
-        if wait_ms >= 25 {
-            let fmt_loc = |loc: &std::panic::Location<'_>| {
-                format!("{}:{}:{}", loc.file(), loc.line(), loc.column())
+        let caller = std::panic::Location::caller();
+        let actor = Arc::clone(&self.actor);
+        async move {
+            let tx = if high_priority {
+                actor.high_tx.as_ref().cloned()
+            } else {
+                actor.normal_tx.as_ref().cloned()
+            }
+            .ok_or_else(|| MonarrError::Database("db actor closed".into()))?;
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let job = DbJob {
+                caller,
+                queued_at: std::time::Instant::now(),
+                op: Box::new(move |managed: &mut ManagedConn| {
+                    let res = f(managed);
+                    let _ = reply_tx.send(res);
+                }),
             };
-            let prev_caller = guard
-                .last_caller
-                .map_or_else(|| "none".to_string(), fmt_loc);
-            let waiter_caller = fmt_loc(caller);
-            tracing::warn!(
-                wait_ms,
-                prev_hold_ms = guard.last_hold_ms,
-                prev_caller = %prev_caller,
-                waiter_caller = %waiter_caller,
-                "monarr-db mutex contention detected"
-            );
+            tx.send(job)
+                .await
+                .map_err(|_| MonarrError::Database("db actor channel closed".into()))?;
+            reply_rx
+                .await
+                .map_err(|_| MonarrError::Database("db actor dropped reply".into()))?
         }
-        let hold_started = std::time::Instant::now();
-        let res = f(&mut guard);
-        guard.last_hold_ms = hold_started.elapsed().as_millis();
-        guard.last_caller = Some(caller);
-        res
-    }
-
-    fn lock_conn_and_run<F, R>(
-        conn: &Arc<Mutex<ManagedConn>>,
-        caller: &'static std::panic::Location<'static>,
-        f: F,
-    ) -> Result<R>
-    where
-        F: FnOnce(&mut Connection) -> Result<R>,
-    {
-        Self::lock_managed_and_run(conn, caller, |managed| f(&mut managed.conn))
     }
 
     #[track_caller]
@@ -1854,13 +1704,7 @@ impl Database {
         F: FnOnce(&mut ManagedConn) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        let caller = std::panic::Location::caller();
-        let conn = Arc::clone(&self.conn);
-        async move {
-            tokio::task::spawn_blocking(move || Self::lock_managed_and_run(&conn, caller, f))
-                .await
-                .map_err(|e| MonarrError::Database(format!("blocking db task failed: {e}")))?
-        }
+        self.dispatch_lane(true, f)
     }
 
     #[track_caller]
@@ -1872,17 +1716,25 @@ impl Database {
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        let caller = std::panic::Location::caller();
-        let conn = Arc::clone(&self.conn);
-        async move {
-            tokio::task::spawn_blocking(move || Self::lock_conn_and_run(&conn, caller, f))
-                .await
-                .map_err(|e| MonarrError::Database(format!("blocking db task failed: {e}")))?
-        }
+        self.dispatch_lane(true, move |managed| f(&mut managed.conn))
     }
 
-    /// Run a SQLite read/extract closure under the exclusive connection mutex, release the
-    /// mutex immediately, and then perform CPU-heavy decoding/mapping (`post_op`) off-lock.
+    /// Dispatch a bulk background SQLite closure (e.g. `scan_roots` / EPG ingest) onto the
+    /// normal-priority actor lane so interactive API/auth reads and writes take precedence.
+    #[track_caller]
+    pub fn with_conn_background<F, T>(
+        &self,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T>> + Send + 'static
+    where
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.dispatch_lane(false, move |managed| f(&mut managed.conn))
+    }
+
+    /// Run a SQLite read/extract closure on the dedicated DB actor, release the actor
+    /// immediately, and then perform CPU-heavy decoding/mapping (`post_op`) off-actor.
     #[track_caller]
     pub fn with_conn_map<F, R, G, T>(
         &self,
@@ -1895,15 +1747,10 @@ impl Database {
         G: FnOnce(R) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        let caller = std::panic::Location::caller();
-        let conn = Arc::clone(&self.conn);
+        let fut = self.dispatch_lane(true, move |managed| db_op(&mut managed.conn));
         async move {
-            tokio::task::spawn_blocking(move || {
-                let raw = Self::lock_conn_and_run(&conn, caller, db_op)?;
-                post_op(raw)
-            })
-            .await
-            .map_err(|e| MonarrError::Database(format!("blocking db task failed: {e}")))?
+            let raw = fut.await?;
+            post_op(raw)
         }
     }
 
@@ -2131,30 +1978,137 @@ impl Database {
     }
 
     pub async fn backup_into(&self, dest: &Path) -> Result<()> {
-        if tokio::fs::metadata(dest)
-            .await
-            .is_ok_and(|meta| meta.is_dir())
-        {
+        self.backup_into_with(dest, |conn, tmp_str| {
+            conn.execute("VACUUM INTO ?1", params![tmp_str])
+                .map(|_| ())
+                .map_err(|e| MonarrError::Database(format!("VACUUM INTO failed: {e}")))
+        })
+        .await
+    }
+
+    async fn backup_into_with<F>(&self, dest: &Path, vacuum_fn: F) -> Result<()>
+    where
+        F: FnOnce(&mut Connection, String) -> Result<()> + Send + 'static,
+    {
+        match tokio::fs::symlink_metadata(dest).await {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(MonarrError::Database(format!(
+                        "refusing symlink backup destination '{}'",
+                        dest.display()
+                    )));
+                }
+                if meta.is_dir() {
+                    return Err(MonarrError::Database(format!(
+                        "backup destination '{}' is a directory",
+                        dest.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        if dest.file_name().is_none() {
             return Err(MonarrError::Database(format!(
-                "backup destination '{}' is a directory",
+                "backup destination '{}' must include a file name",
                 dest.display()
             )));
         }
-        if let Some(parent) = dest.parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent).await?;
+
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        if !tokio::fs::try_exists(parent).await.unwrap_or(false) {
+            let mut builder = tokio::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                builder.mode(0o700);
+            }
+            builder.create(parent).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .await;
             }
         }
-        if tokio::fs::try_exists(dest).await.unwrap_or(false) {
-            tokio::fs::remove_file(dest).await?;
+
+        struct StagingDirGuard {
+            path: Option<PathBuf>,
         }
-        let dest_str = dest.to_string_lossy().into_owned();
-        self.with_conn(move |conn| {
-            conn.execute("VACUUM INTO ?1", params![dest_str])
-                .map_err(|e| MonarrError::Database(format!("VACUUM INTO failed: {e}")))?;
-            Ok(())
-        })
-        .await
+        impl Drop for StagingDirGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.path.take() {
+                    let _ = std::fs::remove_dir_all(p);
+                }
+            }
+        }
+
+        let staging_dir = parent.join(format!(".monarr-bak-stage-{}", Uuid::new_v4().simple()));
+        {
+            let mut builder = tokio::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                builder.mode(0o700);
+            }
+            builder.create(&staging_dir).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tokio::fs::set_permissions(&staging_dir, std::fs::Permissions::from_mode(0o700))
+                    .await?;
+            }
+        }
+        let mut guard = StagingDirGuard {
+            path: Some(staging_dir.clone()),
+        };
+
+        let tmp_path = staging_dir.join("snapshot.db");
+        let tmp_str = tmp_path.to_string_lossy().into_owned();
+        self.with_conn(move |conn| vacuum_fn(conn, tmp_str)).await?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.read(true)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+            let file = opts.open(&tmp_path).await?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await?;
+            file.sync_all().await?;
+        }
+        #[cfg(not(unix))]
+        {
+            let file = tokio::fs::OpenOptions::new()
+                .read(true)
+                .open(&tmp_path)
+                .await?;
+            file.sync_all().await?;
+        }
+
+        tokio::fs::rename(&tmp_path, dest).await?;
+
+        #[cfg(unix)]
+        {
+            let parent_owned = parent.to_path_buf();
+            if let Ok(dir) = tokio::fs::File::open(&parent_owned).await {
+                if let Err(err) = dir.sync_all().await {
+                    if err.kind() != std::io::ErrorKind::InvalidInput {
+                        return Err(err.into());
+                    }
+                }
+            }
+        }
+
+        if let Some(p) = guard.path.take() {
+            let _ = tokio::fs::remove_dir_all(p).await;
+        }
+        Ok(())
     }
 
     // ---- Catalog Items ----
@@ -2890,7 +2844,7 @@ impl Database {
         for chunk in prepared.chunks(UPSERT_CHUNK) {
             let batch: Vec<RawInodeTuple> = chunk.to_vec();
             let count = self
-                .with_conn(move |conn| {
+                .with_conn_background(move |conn| {
                     let has_duplicates = batch.windows(2).any(|w| w[0].0 == w[1].0);
                     let to_write: Vec<&RawInodeTuple> = if has_duplicates {
                         batch.iter().collect()
@@ -10307,16 +10261,23 @@ fn build_persisted_transfer(r: RawPersistedTransferRow) -> TransferInfo {
     } else {
         (downloaded_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
     };
+    let backend = match r.backend_str.as_str() {
+        "qbittorrent" => TransferBackendKind::Qbittorrent,
+        "transmission" => TransferBackendKind::Transmission,
+        "usenet" => TransferBackendKind::Usenet,
+        _ => TransferBackendKind::Qbittorrent,
+    };
+    let instance_id = if r.backend_str.trim().is_empty() || r.backend_str == "native_bt" {
+        "qbittorrent".to_string()
+    } else {
+        r.backend_str
+    };
     TransferInfo {
         id: r.info_hash.clone(),
         info_hash: r.info_hash,
         name: r.name,
-        backend: match r.backend_str.as_str() {
-            "qbittorrent" => TransferBackendKind::Qbittorrent,
-            "transmission" => TransferBackendKind::Transmission,
-            "usenet" => TransferBackendKind::Usenet,
-            _ => TransferBackendKind::NativeBt,
-        },
+        backend,
+        instance_id,
         state: match r.state_str.as_str() {
             "Checking" => TransferState::Checking,
             "Downloading" => TransferState::Downloading,
@@ -10342,12 +10303,7 @@ fn build_persisted_transfer(r: RawPersistedTransferRow) -> TransferInfo {
         seed_time_secs: r.seed_time_secs.max(0) as u64,
         added_at: parse_rfc3339_utc(&r.added_str),
         completed_at: parse_rfc3339_opt_utc(r.completed_str.as_deref()),
-        files: Vec::new(),
-        last_activity_at: None,
-        ratio_limit: None,
-        seeding_time_limit_mins: None,
-        inactive_seeding_time_limit_mins: None,
-        client_state: None,
+        ..Default::default()
     }
 }
 
@@ -11571,7 +11527,7 @@ mod tests {
         assert!(idx_names.contains(&"idx_guardian_audit_created".to_string()));
 
         // Re-running migrations on an already-migrated DB must be idempotent.
-        db.run_migrations().unwrap();
+        db.run_migrations().await.unwrap();
     }
 
     #[tokio::test]
@@ -11911,7 +11867,7 @@ mod tests {
         assert_eq!(has_30, Some(30));
 
         // Re-running migrations must remain idempotent.
-        db.run_migrations().unwrap();
+        db.run_migrations().await.unwrap();
 
         let now = Utc::now();
         let sess = TransitionSessionRow {
@@ -12274,7 +12230,7 @@ mod tests {
         }
 
         // Re-running migrations must be 100% idempotent.
-        db.run_migrations().unwrap();
+        db.run_migrations().await.unwrap();
     }
 
     fn yt_p_count_ok(c: i64) -> i64 {
@@ -12469,7 +12425,7 @@ mod tests {
         .await
         .unwrap();
 
-        db.run_migrations().unwrap();
+        db.run_migrations().await.unwrap();
     }
 
     #[tokio::test]
@@ -12977,7 +12933,7 @@ mod tests {
         assert_eq!(stats.shared_hardlink_files, 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn with_conn_map_releases_mutex_before_post_op_and_scales_concurrently() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("monarr.db");
@@ -13578,15 +13534,18 @@ mod tests {
 
         // 1. Fresh handle starts with `last_caller == None` and populates callsite locations on
         //    `with_conn`, `with_conn_map`, and `with_managed_conn` outside helper internals.
-        assert!(db.conn.lock().unwrap().last_caller.is_none());
+        assert!(db
+            .with_managed_conn(|m| Ok(m.last_caller))
+            .await
+            .unwrap()
+            .is_none());
 
         let expected_with_conn_line = line!() + 1;
         db.with_conn(|_conn| Ok(())).await.unwrap();
         let conn_caller = db
-            .conn
-            .lock()
+            .with_managed_conn(|m| Ok(m.last_caller))
+            .await
             .unwrap()
-            .last_caller
             .expect("with_conn must record last_caller");
         assert_eq!(conn_caller.file(), file!());
         assert_eq!(conn_caller.line(), expected_with_conn_line);
@@ -13594,14 +13553,6 @@ mod tests {
         let expected_with_conn_map_line = line!() + 1;
         let mapped = db.with_conn_map(|_| Ok(21), |v| Ok(v * 2)).await.unwrap();
         assert_eq!(mapped, 42);
-        let map_caller = db
-            .conn
-            .lock()
-            .unwrap()
-            .last_caller
-            .expect("with_conn_map must record last_caller");
-        assert_eq!(map_caller.file(), file!());
-        assert_eq!(map_caller.line(), expected_with_conn_map_line);
 
         let expected_with_managed_line = line!() + 1;
         let prev_in_managed = db.with_managed_conn(|m| Ok(m.last_caller)).await.unwrap();
@@ -13610,10 +13561,9 @@ mod tests {
             Some((file!(), expected_with_conn_map_line))
         );
         let managed_caller = db
-            .conn
-            .lock()
+            .with_managed_conn(|m| Ok(m.last_caller))
+            .await
             .unwrap()
-            .last_caller
             .expect("with_managed_conn must record last_caller");
         assert_eq!(managed_caller.file(), file!());
         assert_eq!(managed_caller.line(), expected_with_managed_line);
@@ -13636,10 +13586,9 @@ mod tests {
         db.with_conn(|_conn| Ok(())).await.unwrap();
         holder.await.unwrap();
         let waiter_caller = db
-            .conn
-            .lock()
+            .with_managed_conn(|m| Ok(m.last_caller))
+            .await
             .unwrap()
-            .last_caller
             .expect("contended waiter must record last_caller");
         assert_eq!(waiter_caller.file(), file!());
         assert_eq!(waiter_caller.line(), expected_waiter_line);
@@ -14053,5 +14002,401 @@ mod tests {
         let drift_dirs = db.list_active_media_sample_dirs().await.unwrap();
         assert_eq!(drift_dirs["tv-1"], "/tv/Alpha Show");
         assert_eq!(drift_dirs["mv-1"], "/movies/Beta Movie");
+    }
+
+    #[tokio::test]
+    async fn corrupt_db_fails_closed_on_open_and_opens_readonly_for_recovery() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("corrupt.db");
+        let now = Utc::now();
+
+        let (root_page, page_size): (i64, usize) = {
+            let db = Database::open(&db_path).unwrap();
+            db.upsert_catalog_item(&CatalogItem {
+                id: "cat-survive".into(),
+                kind: MediaKind::Movie,
+                title: "Intact Movie".into(),
+                year: Some(2024),
+                external_id: Some("tmdb:999".into()),
+                monitored: true,
+                quality_profile: "HD".into(),
+                root_path: PathBuf::from("/movies/Intact Movie"),
+                status: "wanted".into(),
+                metadata_json: serde_json::json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+            db.with_conn(|conn| {
+                let rp: i64 = conn
+                    .query_row(
+                        "SELECT rootpage FROM sqlite_master WHERE type = 'index' AND name = 'idx_mcp_audit_created'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let ps: i64 = conn
+                    .query_row("PRAGMA page_size;", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok((rp, usize::try_from(ps).unwrap_or(4096)))
+            })
+            .await
+            .unwrap()
+        };
+
+        // Flip B-tree page header bytes on `idx_mcp_audit_created` so quick_check(1) detects corruption.
+        let mut bytes = std::fs::read(&db_path).unwrap();
+        let page_offset = usize::try_from(root_page - 1).unwrap() * page_size;
+        assert!(page_offset + 16 <= bytes.len());
+        bytes[page_offset] = 0xFF;
+        bytes[page_offset + 1] = 0xFF;
+        bytes[page_offset + 5] = 0xFF;
+        std::fs::write(&db_path, &bytes).unwrap();
+
+        let err = match Database::open(&db_path) {
+            Ok(_) => panic!("corrupt DB must fail closed on Database::open"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("monarr db check --full --allow-corrupt-readonly")
+                && msg.contains("monarr db recover"),
+            "unexpected corruption error message: {msg}"
+        );
+
+        assert!(Database::open_with_options(
+            &db_path,
+            DatabaseOpenOptions {
+                read_only: true,
+                allow_corrupt_readonly: false,
+            },
+        )
+        .is_err());
+
+        let recovery_db = Database::open_readonly_for_recovery(&db_path).unwrap();
+        let items = recovery_db.list_catalog_items(None).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "cat-survive");
+    }
+
+    #[test]
+    fn migration_failure_rolls_back_atomically_inside_immediate_tx() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+             CREATE TABLE test_atomic (id TEXT PRIMARY KEY);",
+        )
+        .unwrap();
+
+        let err = apply_migration_tx(&mut conn, 999, "migration 0999", |tx| {
+            tx.execute("ALTER TABLE test_atomic ADD COLUMN leaked_col TEXT", [])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.execute_batch("INVALID SQL STATEMENT;")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!err.to_string().is_empty());
+
+        let cols = existing_table_columns(&conn, "test_atomic").unwrap();
+        assert!(!cols.contains("leaked_col"));
+        assert!(!migration_applied(&conn, 999).unwrap());
+    }
+
+    #[tokio::test]
+    async fn migration_0032_recorded_and_idempotent_from_v31() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("v31.db");
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA locking_mode = EXCLUSIVE;
+                 PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = FULL;
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+            Database::run_migrations_up_to(&mut conn, 31).unwrap();
+            assert!(migration_applied(&conn, 31).unwrap());
+            assert!(!migration_applied(&conn, 32).unwrap());
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        let (has_32, has_tables, has_vod_idx) = db
+            .with_conn(|conn| {
+                let v32 = migration_applied(conn, 32)?;
+                let tbl_cnt: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN (
+                            'mcp_audit_log', 'release_timing_metrics', 'transfer_file_bindings'
+                         )",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let vod_idx: Option<String> = conn
+                    .query_row(
+                        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_livetv_vod_mappings_kind_ext'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok((v32, tbl_cnt == 3, vod_idx.is_some()))
+            })
+            .await
+            .unwrap();
+        assert!(has_32);
+        assert!(has_tables);
+        assert!(has_vod_idx);
+
+        db.run_migrations().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn backup_into_is_atomic_0600_and_preserves_existing_backup_on_error() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("source.db");
+        let backup_dir = dir.path().join("backups");
+        let backup_path = backup_dir.join("snapshot.db");
+        let db = Database::open(&db_path).unwrap();
+        db.set_kv("backup.test", &serde_json::json!("ok"))
+            .await
+            .unwrap();
+
+        db.backup_into(&backup_path).await.unwrap();
+        assert!(backup_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let entries: Vec<String> = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["snapshot.db".to_string()]);
+
+        // Existing destination must remain untouched if VACUUM INTO fails.
+        let sentinel = b"EXISTING_BACKUP_SENTINEL";
+        std::fs::write(&backup_path, sentinel).unwrap();
+        let err = db
+            .backup_into_with(&backup_path, |_conn, _tmp| {
+                Err(MonarrError::Database("injected vacuum failure".into()))
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("injected vacuum failure"));
+        assert_eq!(std::fs::read(&backup_path).unwrap(), sentinel);
+        let entries_after: Vec<String> = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries_after, vec!["snapshot.db".to_string()]);
+
+        // Symlink destination must be rejected fail-closed.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("victim.db");
+            std::fs::write(&target, b"VICTIM").unwrap();
+            let symlink_dest = backup_dir.join("link.db");
+            std::os::unix::fs::symlink(&target, &symlink_dest).unwrap();
+            assert!(db.backup_into(&symlink_dest).await.is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"VICTIM");
+        }
+    }
+
+    #[test]
+    fn db_actor_never_starves_under_saturated_spawn_blocking_pool() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let dir = tempdir().unwrap();
+            let db_path = dir.path().join("actor.db");
+            let db = Database::open(&db_path).unwrap();
+
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+            let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(4);
+
+            let mut blockers = Vec::new();
+            for _ in 0..4 {
+                let rx = Arc::clone(&release_rx);
+                let etx = entered_tx.clone();
+                blockers.push(tokio::task::spawn_blocking(move || {
+                    let _ = etx.try_send(());
+                    let _ = rx.lock().unwrap().recv();
+                }));
+            }
+            for _ in 0..4 {
+                entered_rx.recv().await.unwrap();
+            }
+
+            let qc = tokio::time::timeout(std::time::Duration::from_millis(150), db.quick_check())
+                .await
+                .expect("db.quick_check() must not starve under saturated spawn_blocking pool")
+                .unwrap();
+            assert_eq!(qc, vec!["ok".to_string()]);
+
+            // Verify high-priority `with_conn` preempts queued `with_conn_background` tasks.
+            let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+            let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+            let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+            let holder_db = db.clone();
+            let holder = tokio::spawn(async move {
+                holder_db
+                    .with_conn(move |_| {
+                        let _ = hold_tx.send(());
+                        let _ = unblock_rx.recv();
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            });
+            hold_rx.await.unwrap();
+
+            let mut bg_handles = Vec::new();
+            for _ in 0..4 {
+                let bdb = db.clone();
+                let l = Arc::clone(&log);
+                bg_handles.push(tokio::spawn(async move {
+                    bdb.with_conn_background(move |_| {
+                        l.lock().unwrap().push("bg");
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                }));
+            }
+            let hdb = db.clone();
+            let hi_log = Arc::clone(&log);
+            let hi_handle = tokio::spawn(async move {
+                hdb.with_conn(move |_| {
+                    hi_log.lock().unwrap().push("high");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            });
+
+            let high_tx = db.actor.high_tx.as_ref().unwrap();
+            let normal_tx = db.actor.normal_tx.as_ref().unwrap();
+            while high_tx.capacity() == DB_ACTOR_HIGH_CAPACITY
+                || normal_tx.capacity() > DB_ACTOR_NORMAL_CAPACITY - 4
+            {
+                tokio::task::yield_now().await;
+            }
+            let _ = unblock_tx.send(());
+
+            holder.await.unwrap();
+            hi_handle.await.unwrap();
+            for h in bg_handles {
+                h.await.unwrap();
+            }
+            assert_eq!(log.lock().unwrap().first().copied(), Some("high"));
+
+            drop(release_tx);
+            for h in blockers {
+                let _ = h.await;
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn legacy_native_bt_transfer_rows_load_as_qbittorrent() {
+        let db = Database::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO transfers (info_hash, name, backend, state, is_private, save_path, total_bytes, added_at, updated_at)
+                 VALUES ('deadbeef00000000000000000000000000000001', 'Legacy.NativeBt.Row', 'native_bt', 'Seeding', 1, '/dl', 4096, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let rows = db.list_persisted_transfers().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].backend, TransferBackendKind::Qbittorrent);
+        assert_eq!(rows[0].instance_id, "qbittorrent");
+    }
+
+    #[test]
+    fn existing_table_columns_rejects_unsafe_table_identifiers() {
+        let conn = Connection::open_in_memory().unwrap();
+        for bad in [
+            "",
+            "users; DROP TABLE users",
+            "a-b",
+            "foo.bar",
+            "x y",
+            "t\0",
+        ] {
+            assert!(
+                existing_table_columns(&conn, bad).is_err(),
+                "expected invalid table identifier rejection for '{bad}'"
+            );
+        }
+        conn.execute("CREATE TABLE safe_table_1 (id INTEGER)", [])
+            .unwrap();
+        let cols = existing_table_columns(&conn, "safe_table_1").unwrap();
+        assert!(cols.contains("id"));
+    }
+
+    #[tokio::test]
+    async fn database_open_waits_for_transient_exclusive_lock_via_early_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("monarr.db");
+        {
+            let _init = Database::open(&db_path).unwrap();
+        }
+
+        let holder_path = db_path.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let conn = Connection::open(&holder_path).unwrap();
+            conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+                .unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let db = Database::open(&db_path)
+            .expect("busy_timeout before EXCLUSIVE+WAL must wait past transient lock");
+        holder.join().unwrap();
+        let (busy_ms, locking, sync_mode): (i64, String, i64) = db
+            .with_conn(|c| {
+                Ok((
+                    c.query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+                        .map_err(|e| MonarrError::Database(e.to_string()))?,
+                    c.query_row("PRAGMA locking_mode;", [], |r| r.get(0))
+                        .map_err(|e| MonarrError::Database(e.to_string()))?,
+                    c.query_row("PRAGMA synchronous;", [], |r| r.get(0))
+                        .map_err(|e| MonarrError::Database(e.to_string()))?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(busy_ms, 5000);
+        assert_eq!(locking.to_ascii_lowercase(), "exclusive");
+        assert_eq!(sync_mode, 2);
+        assert!(!dir.path().join("monarr.db-shm").exists());
     }
 }

@@ -1,13 +1,11 @@
 use crate::api::{
     api_delete, api_get, api_patch, api_post, api_put, arr_field, b_field, copy_to_clipboard,
-    f_field, i_field, s_field, spawn_mutation, url_encode,
+    f_field, fmt_fixed1, i_field, s_field, spawn_mutation, url_encode,
 };
-use crate::components::modals::ui_kit as k;
+use crate::components::dom as d;
+use crate::json_lite::{json, Value};
 use crate::state::{AppState, DetailTarget, RequestsTab, Route};
-use crate::views::schedule::kit as sk;
-use crate::views::settings_setup::set_kit as hk;
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
 
 // ---------------------------------------------------------------------------
@@ -38,8 +36,7 @@ mod rk {
     }
 
     pub fn img_el(cls: &'static str, src: String, alt: String, lazy: bool) -> AnyView {
-        let loading = lazy.then_some("lazy");
-        view! { <img class=cls src=src alt=alt loading=loading /> }.into_any()
+        d::img(cls, src, alt, lazy)
     }
 
     pub fn btn_ex(
@@ -62,13 +59,7 @@ mod rk {
     }
 
     pub fn btn_disabled(cls: &'static str, label: &'static str) -> AnyView {
-        btn_ex(
-            cls,
-            Box::new(|| true),
-            None,
-            Box::new(move || label),
-            Box::new(|| {}),
-        )
+        d::btn_dis(cls, label.to_string(), true, || {})
     }
 
     pub fn select_aria_static(
@@ -77,24 +68,11 @@ mod rk {
         sig: RwSignal<String>,
         opts: &'static [(&'static str, &'static str)],
     ) -> AnyView {
-        let opt_views: Vec<AnyView> = opts
-            .iter()
-            .map(|&(v, l)| view! { <option value=v>{l}</option> }.into_any())
-            .collect();
-        view! {
-            <select
-                class=cls
-                aria-label=aria
-                prop:value=move || sig.get()
-                on:change=move |ev| sig.set(event_target_value(&ev))
-            >{opt_views}</select>
-        }
-        .into_any()
+        d::select_static(cls, aria, sig, opts)
     }
 
     pub fn num_input_ex(
         cls: &'static str,
-        style: &'static str,
         min: &'static str,
         max: &'static str,
         title: &'static str,
@@ -105,7 +83,6 @@ mod rk {
             <input
                 type="number"
                 class=cls
-                style=style
                 min=min
                 max=max
                 title=title
@@ -118,14 +95,11 @@ mod rk {
     }
 
     pub fn p_cls(cls: &'static str, text: String) -> AnyView {
-        view! { <p class=cls>{text}</p> }.into_any()
+        d::p_t(cls, text)
     }
 
     pub fn ext_a(cls: &'static str, href: String, label: &'static str) -> AnyView {
-        view! {
-            <a class=cls href=href target="_blank" rel="noopener noreferrer">{label}</a>
-        }
-        .into_any()
+        d::ext_link(cls, href, label)
     }
 
     pub fn detail_modal_shell(on_backdrop: Box<dyn Fn()>, kids: Vec<AnyView>) -> AnyView {
@@ -259,30 +233,30 @@ struct ReqState {
 impl ReqState {
     fn new() -> Self {
         Self {
-            allow_4k: hk::sig_bool(false),
-            quota: hk::sig_null(),
-            discover_q: hk::sig_str(""),
+            allow_4k: d::sig_bool(false),
+            quota: d::sig_null(),
+            discover_q: d::sig_str(""),
             discover_items: RwSignal::new(Vec::new()),
             req_items: RwSignal::new(Vec::new()),
             issues: RwSignal::new(Vec::new()),
             users: RwSignal::new(Vec::new()),
             invites: RwSignal::new(Vec::new()),
-            selected_item: hk::sig_null(),
-            detail_loading: hk::sig_bool(false),
-            detail_err: hk::sig_str(""),
-            req_is_4k: hk::sig_bool(false),
-            req_submitting: hk::sig_bool(false),
-            sync_busy: hk::sig_bool(false),
+            selected_item: d::sig_null(),
+            detail_loading: d::sig_bool(false),
+            detail_err: d::sig_str(""),
+            req_is_4k: d::sig_bool(false),
+            req_submitting: d::sig_bool(false),
+            sync_busy: d::sig_bool(false),
             req_busy_id: RwSignal::new(None),
-            issue_title: hk::sig_str(""),
-            issue_msg: hk::sig_str(""),
-            issue_submitting: hk::sig_bool(false),
+            issue_title: d::sig_str(""),
+            issue_msg: d::sig_str(""),
+            issue_submitting: d::sig_bool(false),
             issue_busy_id: RwSignal::new(None),
-            import_plex_busy: hk::sig_bool(false),
+            import_plex_busy: d::sig_bool(false),
             user_busy_id: RwSignal::new(None),
-            inv_role: hk::sig_str("requester"),
-            inv_max_uses: hk::sig_str("5"),
-            inv_creating: hk::sig_bool(false),
+            inv_role: d::sig_str("requester"),
+            inv_max_uses: d::sig_str("5"),
+            inv_creating: d::sig_bool(false),
             inv_busy_id: RwSignal::new(None),
         }
     }
@@ -292,7 +266,7 @@ impl ReqState {
         let ep = if q.is_empty() {
             "/api/v1/discover/trending".to_string()
         } else {
-            format!("/api/v1/discover/search?q={}", url_encode(&q))
+            crate::api::fmt_pre("/api/v1/discover/search?q=", &(url_encode(&q)))
         };
         let items = self.discover_items;
         fetch_json(
@@ -323,7 +297,7 @@ impl ReqState {
             let err_sig = self.detail_err;
             let load_sig = self.detail_loading;
             fetch_json(
-                format!("/api/v1/discover/{kind}/{tid}"),
+                crate::api::sbuf!("/api/v1/discover/", kind, "/", tid),
                 Box::new(move |v| {
                     let detail = v
                         .get("candidates")
@@ -349,8 +323,7 @@ impl ReqState {
     }
 }
 
-#[component]
-pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
+pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
     let app = expect_context::<AppState>();
     let st = ReqState::new();
 
@@ -460,10 +433,10 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
         }
     });
 
-    let subnav = k::div(
+    let subnav = d::el(
         "subnav-bar",
         vec![
-            k::dyn_v(Box::new(move || {
+            d::dyn_v_boxed(Box::new(move || {
                 let mut btns = vec![
                     rk::subnav_btn(tab, RequestsTab::Discover, "Discover", app),
                     rk::subnav_btn(tab, RequestsTab::Requests, "Requests", app),
@@ -483,12 +456,12 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
                         app,
                     ));
                 }
-                k::div("subnav-tabs", btns)
+                d::el("subnav-tabs", btns)
             })),
-            k::div(
+            d::el(
                 "flex wrap portal-search-bar",
                 vec![
-                    k::dyn_v(Box::new(move || {
+                    d::dyn_v_boxed(Box::new(move || {
                         let q = st.quota.get();
                         let txt = if q.is_null() {
                             "Quota: —".to_string()
@@ -508,14 +481,13 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
                             } else {
                                 (i_field(&q, &["tv_limit"]) - i_field(&q, &["tv_used"])).max(0)
                             };
-                            format!("Remaining: MV {mv_rem} · TV {tv_rem}")
+                            crate::api::sbuf!("Remaining: MV ", mv_rem, " · TV ", tv_rem)
                         };
-                        k::span("badge info", txt)
+                        d::span_t("badge info", txt)
                     })),
-                    hk::input_ex(hk::InputCfg {
+                    d::input_ex(d::InputCfg {
                         id: "",
                         cls: "input-sm portal-search-input",
-                        style: "",
                         min: "",
                         step: "",
                         ty: Box::new(|| "search"),
@@ -524,9 +496,10 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
                         on_input: Box::new(move |v| st.discover_q.set(v)),
                         on_enter: Some(Box::new(move || st.run_discover(app))),
                     }),
-                    k::btn(
+                    d::btn_boxed(
                         "btn sm primary",
-                        "Search",
+                        "Search".to_string(),
+                        false,
                         Box::new(move || st.run_discover(app)),
                     ),
                 ],
@@ -534,43 +507,43 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
         ],
     );
 
-    let page_wrap = k::div(
+    let page_wrap = d::el(
         "page-wrap",
         vec![
-            k::show_if(
+            d::show_if_boxed(
                 Box::new(move || tab.get() == RequestsTab::Discover),
                 Box::new(move || render_discover_tab(st)),
             ),
-            k::show_if(
+            d::show_if_boxed(
                 Box::new(move || tab.get() == RequestsTab::Requests),
                 Box::new(move || render_requests_tab(app, st)),
             ),
-            k::show_if(
+            d::show_if_boxed(
                 Box::new(move || tab.get() == RequestsTab::Issues),
                 Box::new(move || render_issues_tab(app, st)),
             ),
-            k::show_if(
+            d::show_if_boxed(
                 Box::new(move || tab.get() == RequestsTab::Users && is_admin(app)),
                 Box::new(move || render_users_invites_tab(app, st)),
             ),
-            k::show_if(
+            d::show_if_boxed(
                 Box::new(move || tab.get() == RequestsTab::Notifications && is_admin(app)),
                 Box::new(move || render_notifications_workspace(app)),
             ),
         ],
     );
 
-    k::div(
+    d::el(
         "",
         vec![subnav, page_wrap, render_discover_detail_modal(app, st)],
     )
 }
 
 fn render_discover_tab(st: ReqState) -> AnyView {
-    k::dyn_v(Box::new(move || {
+    d::dyn_v_boxed(Box::new(move || {
         let list = st.discover_items.get();
         if list.is_empty() {
-            return sk::empty_state("Search or browse trending media", "");
+            return d::empty_state("Search or browse trending media", "");
         }
         let cards = list
             .into_iter()
@@ -585,11 +558,11 @@ fn render_discover_tab(st: ReqState) -> AnyView {
                 .to_string();
                 let show_status = !status.is_empty() && status != "not_requested";
                 let art = if poster_src.is_empty() {
-                    k::div_text("poster-fallback", title.clone())
+                    d::div_t("poster-fallback", title.clone())
                 } else {
                     rk::img_el("", poster_src, title.clone(), true)
                 };
-                let mut corner = vec![k::span(
+                let mut corner = vec![d::span_t(
                     "badge info",
                     if kind.is_empty() {
                         "media".to_string()
@@ -598,23 +571,23 @@ fn render_discover_tab(st: ReqState) -> AnyView {
                     },
                 )];
                 if show_status {
-                    corner.push(k::span(status_badge_cls(&status), status));
+                    corner.push(d::span_t(status_badge_cls(&status), status));
                 }
                 rk::poster_card(
                     Box::new(move || st.open_discover_detail(it.clone())),
                     vec![
-                        k::div("poster-art", vec![art, k::div("poster-corner", corner)]),
-                        k::div("poster-meta", vec![k::div_text("poster-title", title)]),
+                        d::el("poster-art", vec![art, d::el("poster-corner", corner)]),
+                        d::el("poster-meta", vec![d::div_t("poster-title", title)]),
                     ],
                 )
             })
             .collect();
-        k::div("poster-grid", cards)
+        d::el("poster-grid", cards)
     }))
 }
 
 fn render_requests_tab(app: AppState, st: ReqState) -> AnyView {
-    let sync_btn = k::show_if(
+    let sync_btn = d::show_if_boxed(
         Box::new(move || is_admin(app)),
         Box::new(move || {
             rk::btn_ex(
@@ -645,20 +618,26 @@ fn render_requests_tab(app: AppState, st: ReqState) -> AnyView {
         }),
     );
 
-    k::div(
+    d::el(
         "card",
         vec![
-            k::card_head("Media Requests".to_string(), sync_btn),
-            k::dyn_v(Box::new(move || {
+            d::el(
+                "card-head",
+                vec![
+                    d::div_t("card-title", "Media Requests".to_string()),
+                    sync_btn,
+                ],
+            ),
+            d::dyn_v_boxed(Box::new(move || {
                 if !app.module_active("requests") {
-                    return sk::empty_state(
+                    return d::empty_state(
                         "Requests module is disabled",
                         "Enable [modules] requests in Settings → Setup & Modules to manage media requests.",
                     );
                 }
                 let list = st.req_items.get();
                 if list.is_empty() {
-                    return sk::empty_state("No media requests yet", "");
+                    return d::empty_state("No media requests yet", "");
                 }
                 let rows = list
                     .into_iter()
@@ -676,12 +655,12 @@ fn render_requests_tab(app: AppState, st: ReqState) -> AnyView {
                         let tone = request_status_tone(&status);
                         let id_sv = StoredValue::new(id);
 
-                        let mut title_cell = vec![k::span("sensitive-text", title)];
+                        let mut title_cell = vec![d::span_t("sensitive-text", title)];
                         if !reason.is_empty() {
-                            title_cell.push(k::div_text("field-hint", reason));
+                            title_cell.push(d::div_t("field-hint", reason));
                         }
 
-                        let actions = k::dyn_v(Box::new(move || {
+                        let actions = d::dyn_v_boxed(Box::new(move || {
                             let mut btns = Vec::new();
                             if can_manage(app) {
                                 if show_approve {
@@ -710,9 +689,10 @@ fn render_requests_tab(app: AppState, st: ReqState) -> AnyView {
                                             run_toast_api(
                                                 app,
                                                 "POST",
-                                                format!(
-                                                    "/api/v1/request/{}/approve",
-                                                    url_encode(&i)
+                                                crate::api::fmt_wrap(
+                                                    "/api/v1/request/",
+                                                    &(url_encode(&i)),
+                                                    "/approve",
                                                 ),
                                                 json!({}),
                                                 "Request approved",
@@ -739,9 +719,10 @@ fn render_requests_tab(app: AppState, st: ReqState) -> AnyView {
                                             run_toast_api(
                                                 app,
                                                 "POST",
-                                                format!(
-                                                    "/api/v1/request/{}/decline",
-                                                    url_encode(&i)
+                                                crate::api::fmt_wrap(
+                                                    "/api/v1/request/",
+                                                    &(url_encode(&i)),
+                                                    "/decline",
                                                 ),
                                                 json!({}),
                                                 "Request declined",
@@ -766,7 +747,7 @@ fn render_requests_tab(app: AppState, st: ReqState) -> AnyView {
                                     run_toast_api(
                                         app,
                                         "DELETE",
-                                        format!("/api/v1/request/{}", url_encode(&i)),
+                                        crate::api::fmt_pre("/api/v1/request/", &(url_encode(&i))),
                                         Value::Null,
                                         "Request removed",
                                         Some(Box::new(move || {
@@ -775,34 +756,34 @@ fn render_requests_tab(app: AppState, st: ReqState) -> AnyView {
                                     );
                                 }),
                             ));
-                            k::div("flex wrap", btns)
+                            d::el("flex wrap", btns)
                         }));
 
-                        sk::tr_cells(vec![
-                            hk::td_ex("", "", String::new(), title_cell),
-                            sk::td_v("", k::span("badge", kind)),
-                            sk::td_t("sensitive-text", user),
-                            sk::td_v("", sk::status_badge(tone, status)),
-                            sk::td_v("", actions),
+                        d::tr_cells(vec![
+                            d::td_ex("", String::new(), title_cell),
+                            d::td_v("", d::span_t("badge", kind)),
+                            d::td_t("sensitive-text", user),
+                            d::td_v("", d::status_badge(tone, status)),
+                            d::td_v("", actions),
                         ])
                     })
                     .collect();
-                sk::table_view(&["Title", "Kind", "Requester", "Status", "Actions"], rows)
+                d::table_view(&["Title", "Kind", "Requester", "Status", "Actions"], rows)
             })),
         ],
     )
 }
 
 fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
-    let report_card = k::div(
+    let report_card = d::el(
         "card",
         vec![
-            k::div_text(
+            d::div_t(
                 "card-title",
                 "Report Playback or Subtitle Issue".to_string(),
             ),
-            sk::input_sig("text", "", "", "Title or episode affected", st.issue_title),
-            sk::textarea_sig(
+            d::input_sig("text", "", "Title or episode affected", st.issue_title),
+            d::textarea_sig(
                 "3",
                 "",
                 "Describe missing audio, wrong video, or subtitle sync...",
@@ -843,20 +824,20 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
         ],
     );
 
-    let list_card = k::div(
+    let list_card = d::el(
         "card",
         vec![
-            k::div_text("card-title", "Open & Resolved Issues".to_string()),
-            k::dyn_v(Box::new(move || {
+            d::div_t("card-title", "Open & Resolved Issues".to_string()),
+            d::dyn_v_boxed(Box::new(move || {
                 if !app.module_active("requests") {
-                    return sk::empty_state(
+                    return d::empty_state(
                         "Requests module is disabled",
                         "Enable [modules] requests in Settings → Setup & Modules to track playback issues.",
                     );
                 }
                 let list = st.issues.get();
                 if list.is_empty() {
-                    return sk::empty_state("No issues reported", "");
+                    return d::empty_state("No issues reported", "");
                 }
                 let rows = list
                     .into_iter()
@@ -868,17 +849,17 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
                         let is_resolved = status.eq_ignore_ascii_case("resolved");
                         let id_sv = StoredValue::new(id);
 
-                        let mut left = vec![k::div(
+                        let mut left = vec![d::el(
                             "flex wrap",
                             vec![
-                                k::strong(t),
-                                sk::status_badge(if is_resolved { "ok" } else { "warn" }, status),
+                                d::strong_t(t),
+                                d::status_badge(if is_resolved { "ok" } else { "warn" }, status),
                             ],
                         )];
                         if !msg.is_empty() {
-                            left.push(k::div_text("field-hint", msg));
+                            left.push(d::div_t("field-hint", msg));
                         }
-                        let resolve_btn = k::show_if(
+                        let resolve_btn = d::show_if_boxed(
                             Box::new(move || can_manage(app) && !is_resolved),
                             Box::new(move || {
                                 rk::btn_ex(
@@ -906,7 +887,11 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
                                         run_toast_api(
                                             app,
                                             "POST",
-                                            format!("/api/v1/issues/{}/resolve", url_encode(&i)),
+                                            crate::api::fmt_wrap(
+                                                "/api/v1/issues/",
+                                                &(url_encode(&i)),
+                                                "/resolve",
+                                            ),
                                             json!({}),
                                             "Issue resolved",
                                             Some(Box::new(move || {
@@ -917,60 +902,67 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
                                 )
                             }),
                         );
-                        k::div(
-                            "subbox row",
-                            vec![sk::el_s("", "min-width:0;", left), resolve_btn],
-                        )
+                        d::el("subbox row", vec![d::el("mw-0", left), resolve_btn])
                     })
                     .collect();
-                k::div("stack", rows)
+                d::el("stack", rows)
             })),
         ],
     );
 
-    k::div("two-col", vec![report_card, list_card])
+    d::el("two-col", vec![report_card, list_card])
 }
 
 fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
-    let users_card = k::div(
+    let users_card = d::el(
         "card",
         vec![
-            k::card_head(
-                "Users & Quotas".to_string(),
-                rk::btn_ex(
-                    "btn sm",
-                    Box::new(move || st.import_plex_busy.get()),
-                    None,
-                    Box::new(move || {
-                        if st.import_plex_busy.get() {
-                            "Importing..."
-                        } else {
-                            "Import Plex Friends"
-                        }
-                    }),
-                    Box::new(move || {
-                        st.import_plex_busy.set(true);
-                        run_api(
-                            "POST",
-                            "/api/v1/auth/plex/import-friends".to_string(),
-                            json!({}),
-                            Box::new(move |v| {
-                                let cnt = i_field(&v, &["imported_count", "friends_imported"]);
-                                app.toast("ok", format!("Imported {cnt} Plex friend(s)"));
-                                app.trigger_refresh();
-                            }),
-                            Box::new(move |e| app.toast("danger", e)),
-                            Some(Box::new(move || {
-                                let _ = st.import_plex_busy.try_set(false);
-                            })),
-                        );
-                    }),
-                ),
+            d::el(
+                "card-head",
+                vec![
+                    d::div_t("card-title", "Users & Quotas".to_string()),
+                    rk::btn_ex(
+                        "btn sm",
+                        Box::new(move || st.import_plex_busy.get()),
+                        None,
+                        Box::new(move || {
+                            if st.import_plex_busy.get() {
+                                "Importing..."
+                            } else {
+                                "Import Plex Friends"
+                            }
+                        }),
+                        Box::new(move || {
+                            st.import_plex_busy.set(true);
+                            run_api(
+                                "POST",
+                                "/api/v1/auth/plex/import-friends".to_string(),
+                                json!({}),
+                                Box::new(move |v| {
+                                    let cnt = i_field(&v, &["imported_count", "friends_imported"]);
+                                    app.toast(
+                                        "ok",
+                                        crate::api::fmt_wrap(
+                                            "Imported ",
+                                            &(cnt),
+                                            " Plex friend(s)",
+                                        ),
+                                    );
+                                    app.trigger_refresh();
+                                }),
+                                Box::new(move |e| app.toast("danger", e)),
+                                Some(Box::new(move || {
+                                    let _ = st.import_plex_busy.try_set(false);
+                                })),
+                            );
+                        }),
+                    ),
+                ],
             ),
-            k::dyn_v(Box::new(move || {
+            d::dyn_v_boxed(Box::new(move || {
                 let list = st.users.get();
                 if list.is_empty() {
-                    return sk::empty_state("No portal users yet", "");
+                    return d::empty_state("No portal users yet", "");
                 }
                 let rows = list
                     .into_iter()
@@ -993,26 +985,26 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                         };
                         let mv_q = u.get("movie_quota_limit").and_then(Value::as_u64);
                         let tv_q = u.get("tv_quota_limit").and_then(Value::as_u64);
-                        let q_summary = format!(
-                            "Quota: MV {} · TV {}",
+                        let q_summary = crate::api::sbuf!(
+                            "Quota: MV ",
                             mv_q.map_or_else(|| "∞".to_string(), |n| n.to_string()),
-                            tv_q.map_or_else(|| "∞".to_string(), |n| n.to_string()),
+                            " · TV ",
+                            tv_q.map_or_else(|| "∞".to_string(), |n| n.to_string())
                         );
                         let id_sv = StoredValue::new(id);
 
-                        let mut kids = vec![sk::el_s(
-                            "",
-                            "min-width:0;",
+                        let mut kids = vec![d::el(
+                            "mw-0",
                             vec![
-                                k::div(
+                                d::el(
                                     "flex wrap",
                                     vec![
-                                        sk::strong_cls("sensitive-text", name),
-                                        k::span("badge", role),
-                                        sk::status_badge(aa_tone, aa_lbl.to_string()),
+                                        d::strong_cls("sensitive-text", name),
+                                        d::span_t("badge", role),
+                                        d::status_badge(aa_tone, aa_lbl.to_string()),
                                     ],
                                 ),
-                                k::div_text("field-hint", q_summary),
+                                d::div_t("field-hint", q_summary),
                             ],
                         )];
                         if !is_u_admin {
@@ -1042,7 +1034,10 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                     run_toast_api(
                                         app,
                                         "PATCH",
-                                        format!("/api/v1/auth/users/{}", url_encode(&i)),
+                                        crate::api::fmt_pre(
+                                            "/api/v1/auth/users/",
+                                            &(url_encode(&i)),
+                                        ),
                                         json!({
                                             "auto_approve_movies": next,
                                             "auto_approve_tv": next
@@ -1059,31 +1054,31 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                 }),
                             ));
                         }
-                        k::div("subbox row", kids)
+                        d::el("subbox row", kids)
                     })
                     .collect();
-                k::div("stack", rows)
+                d::el("stack", rows)
             })),
         ],
     );
 
-    let invites_card = k::div(
+    let invites_card = d::el(
         "card",
         vec![
-            k::div(
+            d::el(
                 "card-head",
                 vec![
-                    k::div(
+                    d::el(
                         "",
                         vec![
-                            k::div_text("card-title", "Invite Links".to_string()),
-                            k::div_text(
+                            d::div_t("card-title", "Invite Links".to_string()),
+                            d::div_t(
                                 "field-hint",
                                 "Share the link below — recipients open it to set a username & password.".to_string(),
                             ),
                         ],
                     ),
-                    k::div(
+                    d::el(
                         "flex wrap",
                         vec![
                             rk::select_aria_static(
@@ -1093,8 +1088,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                 &[("requester", "Requester"), ("manager", "Manager")],
                             ),
                             rk::num_input_ex(
-                                "input-sm",
-                                "width:74px;",
+                                "input-sm w-74",
                                 "1",
                                 "100",
                                 "Max uses",
@@ -1146,13 +1140,13 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                     ),
                 ],
             ),
-            k::dyn_v(Box::new(move || {
+            d::dyn_v_boxed(Box::new(move || {
                 if !app.is_module_compiled("requests") {
-                    return sk::empty_state("Invites not compiled in this build", "");
+                    return d::empty_state("Invites not compiled in this build", "");
                 }
                 let list = st.invites.get();
                 if list.is_empty() {
-                    return sk::empty_state(
+                    return d::empty_state(
                         "No active invite links",
                         "Create an invite link to onboard family or friends.",
                     );
@@ -1166,44 +1160,44 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                         let role = s_field(&inv, &["assigned_role", "role"]).to_string();
                         let uses = i_field(&inv, &["uses", "used_count", "use_count"]);
                         let max_uses = i_field(&inv, &["max_uses"]);
-                        let share_url = format!("{origin}/requests?invite={}", url_encode(&code));
+                        let share_url = crate::api::sbuf!(origin, "/requests?invite=", url_encode(&code));
                         let link_copy = share_url.clone();
                         let code_copy = code.clone();
                         let id_sv = StoredValue::new(id);
                         let meta = if max_uses > 0 {
                             if role.is_empty() {
-                                format!("{uses}/{max_uses} uses")
+                                crate::api::sbuf!(uses, "/", max_uses, " uses")
                             } else {
-                                format!("{role} · {uses}/{max_uses} uses")
+                                crate::api::sbuf!(role, " · ", uses, "/", max_uses, " uses")
                             }
                         } else {
                             role
                         };
 
-                        let mut top = vec![k::span("mono sensitive-text", code)];
+                        let mut top = vec![d::span_t("mono sensitive-text", code)];
                         if !meta.is_empty() {
-                            top.push(k::span("field-hint", meta));
+                            top.push(d::span_t("field-hint", meta));
                         }
-                        k::div(
+                        d::el(
                             "subbox row",
                             vec![
-                                sk::el_s(
-                                    "",
-                                    "min-width:0;flex:1;",
+                                d::el(
+                                    "mw-0 f-1",
                                     vec![
-                                        k::div("flex wrap", top),
-                                        k::div_text(
+                                        d::el("flex wrap", top),
+                                        d::div_t(
                                             "field-hint mono trunc sensitive-text",
                                             share_url,
                                         ),
                                     ],
                                 ),
-                                k::div(
+                                d::el(
                                     "flex wrap",
                                     vec![
-                                        k::btn(
+                                        d::btn_boxed(
                                             "btn xs primary",
-                                            "Copy Invite Link",
+                                            "Copy Invite Link".to_string(),
+                                            false,
                                             Box::new(move || {
                                                 copy_to_clipboard(
                                                     app,
@@ -1212,9 +1206,10 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                                 );
                                             }),
                                         ),
-                                        k::btn(
+                                        d::btn_boxed(
                                             "btn xs",
-                                            "Copy Code",
+                                            "Copy Code".to_string(),
+                                            false,
                                             Box::new(move || {
                                                 copy_to_clipboard(
                                                     app,
@@ -1248,10 +1243,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                                 run_toast_api(
                                                     app,
                                                     "DELETE",
-                                                    format!(
-                                                        "/api/v1/auth/invites/{}",
-                                                        url_encode(&i)
-                                                    ),
+                                                    crate::api::fmt_pre("/api/v1/auth/invites/", &(url_encode(&i))),
                                                     Value::Null,
                                                     "Invite revoked",
                                                     Some(Box::new(move || {
@@ -1266,12 +1258,12 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                         )
                     })
                     .collect();
-                k::div("stack", rows)
+                d::el("stack", rows)
             })),
         ],
     );
 
-    k::div("two-col", vec![users_card, invites_card])
+    d::el("two-col", vec![users_card, invites_card])
 }
 
 fn split_csv(raw: &str) -> Vec<String> {
@@ -1285,7 +1277,7 @@ fn split_csv(raw: &str) -> Vec<String> {
 fn tmdb_img(raw: &str, size: &str) -> String {
     let t = raw.trim();
     if t.starts_with('/') {
-        format!("https://image.tmdb.org/t/p/{size}{t}")
+        crate::api::sbuf!("https://image.tmdb.org/t/p/", size, t)
     } else if t.starts_with("https://") || t.starts_with("http://") {
         t.to_string()
     } else {
@@ -1346,9 +1338,9 @@ fn valid_imdb_id(raw: &str) -> Option<String> {
 
 fn fmt_runtime(mins: i64) -> String {
     if mins >= 60 {
-        format!("{}h {}m", mins / 60, mins % 60)
+        crate::api::sbuf!(mins / 60, "h ", mins % 60, "m")
     } else {
-        format!("{mins}m")
+        crate::api::fmt_suf(&(mins), "m")
     }
 }
 
@@ -1365,7 +1357,7 @@ fn modal_status_label(status: &str) -> &'static str {
 }
 
 fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
-    k::show_if(
+    d::show_if_boxed(
         Box::new(move || !st.selected_item.get().is_null()),
         Box::new(move || {
             let it = st.selected_item.get();
@@ -1444,12 +1436,12 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                 .collect();
 
             let heading = if year > 0 {
-                format!("{title} ({year})")
+                crate::api::sbuf!(title, " (", year, ")")
             } else {
                 title.clone()
             };
             let runtime_lbl = if kind == "tv" && seasons > 0 {
-                format!("{seasons} Season{}", if seasons == 1 { "" } else { "s" })
+                crate::api::sbuf!(seasons, " Season", if seasons == 1 { "" } else { "s" })
             } else if runtime > 0 {
                 fmt_runtime(runtime)
             } else {
@@ -1468,15 +1460,12 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                 ));
             }
             if poster_src.is_empty() {
-                hero_kids.push(k::div_text(
-                    "req-detail-poster poster-fallback",
-                    title.clone(),
-                ));
+                hero_kids.push(d::div_t("req-detail-poster poster-fallback", title.clone()));
             } else {
                 hero_kids.push(rk::img_el("req-detail-poster", poster_src, title, false));
             }
 
-            let mut meta_badges = vec![k::span(
+            let mut meta_badges = vec![d::span_t(
                 "badge accent",
                 if kind == "tv" {
                     "TV Series".to_string()
@@ -1485,24 +1474,27 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                 },
             )];
             if vote > 0.0 {
-                meta_badges.push(k::span("badge info", format!("★ {vote:.1}")));
+                meta_badges.push(d::span_t(
+                    "badge info",
+                    crate::api::fmt_pre("★ ", &(fmt_fixed1(vote))),
+                ));
             }
             if !runtime_lbl.is_empty() {
-                meta_badges.push(k::span("badge", runtime_lbl));
+                meta_badges.push(d::span_t("badge", runtime_lbl));
             }
             if !tmdb_status.is_empty() {
-                meta_badges.push(k::span("badge", tmdb_status));
+                meta_badges.push(d::span_t("badge", tmdb_status));
             }
-            meta_badges.push(sk::status_badge(
+            meta_badges.push(d::status_badge(
                 request_status_tone(&monarr_status),
                 modal_status_label(&monarr_status).to_string(),
             ));
 
             let mut head_meta = vec![
-                k::div(
+                d::el(
                     "row",
                     vec![
-                        hk::h3_dyn(Box::new(move || heading.clone())),
+                        d::h3_dyn(Box::new(move || heading.clone())),
                         rk::btn_ex(
                             "btn sm",
                             Box::new(move || st.req_submitting.get()),
@@ -1512,36 +1504,37 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                         ),
                     ],
                 ),
-                k::div("flex wrap", meta_badges),
+                d::el("flex wrap", meta_badges),
             ];
             if !tagline.is_empty() {
-                head_meta.push(k::div_text("req-detail-tagline", tagline));
+                head_meta.push(d::div_t("req-detail-tagline", tagline));
             }
             if !genres.is_empty() {
-                let genre_badges = genres.into_iter().map(|g| k::span("badge", g)).collect();
-                head_meta.push(k::div("flex wrap", genre_badges));
+                let genre_badges = genres.into_iter().map(|g| d::span_t("badge", g)).collect();
+                head_meta.push(d::el("flex wrap", genre_badges));
             }
-            hero_kids.push(k::div("req-detail-head-meta", head_meta));
+            hero_kids.push(d::el("req-detail-head-meta", head_meta));
 
             let mut link_kids = Vec::new();
             if tmdb_id > 0 {
                 link_kids.push(rk::ext_a(
                     "btn xs",
-                    format!("https://www.themoviedb.org/{kind}/{tmdb_id}"),
+                    crate::api::sbuf!("https://www.themoviedb.org/", kind, "/", tmdb_id),
                     "TMDB",
                 ));
             }
             if let Some(id) = imdb_id {
                 link_kids.push(rk::ext_a(
                     "btn xs",
-                    format!("https://www.imdb.com/title/{id}/"),
+                    crate::api::fmt_wrap("https://www.imdb.com/title/", &(id), "/"),
                     "IMDb",
                 ));
             }
             if !catalog_item_id.is_empty() && is_admin(app) {
-                link_kids.push(k::btn(
+                link_kids.push(d::btn_boxed(
                     "btn xs",
-                    "Open in Library",
+                    "Open in Library".to_string(),
+                    false,
                     Box::new(move || {
                         st.selected_item.set(Value::Null);
                         app.detail_target.set(Some(DetailTarget {
@@ -1552,18 +1545,16 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                 ));
             }
 
-            let body = k::div(
+            let body = d::el(
                 "modal-body",
                 vec![
-                    k::show_if(
+                    d::show_if_boxed(
                         Box::new(move || st.detail_loading.get()),
-                        Box::new(|| {
-                            k::div_text("field-hint", "Loading TMDB details...".to_string())
-                        }),
+                        Box::new(|| d::div_t("field-hint", "Loading TMDB details...".to_string())),
                     ),
-                    k::show_if(
+                    d::show_if_boxed(
                         Box::new(move || !st.detail_err.get().is_empty()),
-                        Box::new(move || k::div_text("field-hint", st.detail_err.get())),
+                        Box::new(move || d::div_t("field-hint", st.detail_err.get())),
                     ),
                     rk::p_cls(
                         "req-detail-overview",
@@ -1573,12 +1564,14 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                             overview
                         },
                     ),
-                    k::div("req-detail-links", link_kids),
-                    k::show_if(
+                    d::el("req-detail-links", link_kids),
+                    d::show_if_boxed(
                         Box::new(move || {
                             (st.allow_4k.get() || is_admin(app)) && !is_available && !is_requested
                         }),
-                        Box::new(move || k::check("Request 4K quality", st.req_is_4k)),
+                        Box::new(move || {
+                            d::checkbox_row("check-row", "Request 4K quality", st.req_is_4k)
+                        }),
                     ),
                 ],
             );
@@ -1638,7 +1631,7 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                 )
             };
 
-            let foot = k::div(
+            let foot = d::el(
                 "modal-foot",
                 vec![
                     rk::btn_ex(
@@ -1658,7 +1651,7 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                         st.selected_item.set(Value::Null);
                     }
                 }),
-                vec![k::div("req-detail-hero", hero_kids), body, foot],
+                vec![d::el("req-detail-hero", hero_kids), body, foot],
             )
         }),
     )
@@ -1688,10 +1681,10 @@ fn busy_btn(
 }
 
 fn render_email_feedback(fb_sig: RwSignal<Value>) -> AnyView {
-    k::dyn_v(Box::new(move || {
+    d::dyn_v_boxed(Box::new(move || {
         let fb = fb_sig.get();
         if fb.is_null() {
-            return sk::empty();
+            return d::empty();
         }
         let cls = match s_field(&fb, &["tone"]) {
             "ok" => "banner ok stack",
@@ -1703,11 +1696,11 @@ fn render_email_feedback(fb_sig: RwSignal<Value>) -> AnyView {
         let detail = s_field(&fb, &["detail"]).to_string();
         let checks = arr_field(&fb, &["checks"]).to_vec();
 
-        let mut head = vec![k::strong(title)];
+        let mut head = vec![d::strong_t(title)];
         if !detail.is_empty() {
-            head.push(k::span("field-hint", detail));
+            head.push(d::span_t("field-hint", detail));
         }
-        let mut kids = vec![sk::el_s("row", "width:100%;", head)];
+        let mut kids = vec![d::el("row w-full", head)];
         if !checks.is_empty() {
             let check_rows = checks
                 .into_iter()
@@ -1716,7 +1709,7 @@ fn render_email_feedback(fb_sig: RwSignal<Value>) -> AnyView {
                     let lbl = s_field(&c, &["label", "name"]).to_string();
                     let det = s_field(&c, &["detail"]).to_string();
                     let mut row = vec![
-                        sk::status_badge(
+                        d::status_badge(
                             if ok { "ok" } else { "danger" },
                             if ok {
                                 "PASS".to_string()
@@ -1724,52 +1717,52 @@ fn render_email_feedback(fb_sig: RwSignal<Value>) -> AnyView {
                                 "FAIL".to_string()
                             },
                         ),
-                        k::strong(lbl),
+                        d::strong_t(lbl),
                     ];
                     if !det.is_empty() {
-                        row.push(k::span("field-hint", det));
+                        row.push(d::span_t("field-hint", det));
                     }
-                    sk::el_s("flex wrap", "font-size:12.5px;", row)
+                    d::el("flex wrap fs-125", row)
                 })
                 .collect();
-            kids.push(sk::el_s("stack", "width:100%;gap:6px;", check_rows));
+            kids.push(d::el("stack w-full g-6", check_rows));
         }
-        hk::div_role(cls, "", "status", "", kids)
+        d::el_role(cls, "status", String::new(), false, kids)
     }))
 }
 
 fn render_notifications_workspace(app: AppState) -> AnyView {
-    let email_st = hk::sig_null();
+    let email_st = d::sig_null();
     let email_busy = RwSignal::new(Option::<&'static str>::None);
-    let email_feedback = hk::sig_null();
-    let em_enabled = hk::sig_bool(false);
-    let em_notify = hk::sig_bool(true);
-    let em_mode = hk::sig_str("imap_pop");
-    let em_addr = hk::sig_str("");
-    let em_name = hk::sig_str("");
-    let em_to = hk::sig_str("");
-    let em_user = hk::sig_str("");
-    let em_pass = hk::sig_str("");
-    let em_smtp_host = hk::sig_str("");
-    let em_smtp_port = hk::sig_str("587");
-    let em_smtp_tls = hk::sig_bool(true);
-    let em_in_proto = hk::sig_str("imap");
-    let em_in_host = hk::sig_str("");
-    let em_in_port = hk::sig_str("993");
-    let em_in_tls = hk::sig_bool(true);
-    let em_mm_url = hk::sig_str("");
-    let em_mm_domain = hk::sig_str("");
-    let em_mm_tok = hk::sig_str("");
+    let email_feedback = d::sig_null();
+    let em_enabled = d::sig_bool(false);
+    let em_notify = d::sig_bool(true);
+    let em_mode = d::sig_str("imap_pop");
+    let em_addr = d::sig_str("");
+    let em_name = d::sig_str("");
+    let em_to = d::sig_str("");
+    let em_user = d::sig_str("");
+    let em_pass = d::sig_str("");
+    let em_smtp_host = d::sig_str("");
+    let em_smtp_port = d::sig_str("587");
+    let em_smtp_tls = d::sig_bool(true);
+    let em_in_proto = d::sig_str("imap");
+    let em_in_host = d::sig_str("");
+    let em_in_port = d::sig_str("993");
+    let em_in_tls = d::sig_bool(true);
+    let em_mm_url = d::sig_str("");
+    let em_mm_domain = d::sig_str("");
+    let em_mm_tok = d::sig_str("");
 
-    let send_to = hk::sig_str("");
-    let send_subj = hk::sig_str("Monarr Test Alert");
-    let send_body = hk::sig_str("Test notification from Monarr.");
+    let send_to = d::sig_str("");
+    let send_subj = d::sig_str("Monarr Test Alert");
+    let send_body = d::sig_str("Test notification from Monarr.");
 
-    let channels = hk::sig_vals();
-    let ch_name = hk::sig_str("");
-    let ch_kind = hk::sig_str("discord");
-    let ch_target = hk::sig_str("");
-    let ch_secret = hk::sig_str("");
+    let channels = d::sig_vals();
+    let ch_name = d::sig_str("");
+    let ch_kind = d::sig_str("discord");
+    let ch_target = d::sig_str("");
+    let ch_secret = d::sig_str("");
 
     let local_tick = RwSignal::new(0u64);
 
@@ -1829,7 +1822,7 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
             "/api/v1/email/status".to_string(),
             Box::new(move |v| hydrate_email(&v)),
             Some(Box::new(move |e| {
-                app.toast("danger", format!("Email status failed: {e}"));
+                app.toast("danger", crate::api::fmt_pre("Email status failed: ", &(e)));
             })),
             None,
         );
@@ -1840,7 +1833,10 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                     let _ = channels.try_set(arr_field(&v, &["channels", "items"]).to_vec());
                 }),
                 Some(Box::new(move |e| {
-                    app.toast("danger", format!("Channels load failed: {e}"));
+                    app.toast(
+                        "danger",
+                        crate::api::fmt_pre("Channels load failed: ", &(e)),
+                    );
                 })),
                 None,
             );
@@ -1915,9 +1911,10 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                 let _ = em_pass.try_set(String::new());
                 let _ = em_mm_tok.try_set(String::new());
                 hydrate_email(&v);
-                let detail = format!(
-                    "Mode: {} · From: {}",
+                let detail = crate::api::sbuf!(
+                    "Mode: ",
                     s_field(&v, &["mode"]),
+                    " · From: ",
                     s_field(&v, &["address"])
                 );
                 let _ = email_feedback.try_set(
@@ -1936,7 +1933,7 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
         );
     };
 
-    let mode_panel = k::dyn_v(Box::new(move || {
+    let mode_panel = d::dyn_v_boxed(Box::new(move || {
         if em_mode.get() == "muddlemail" {
             let has_tok = b_field(&email_st.get(), &["has_muddlemail_provision_token"]);
             let tok_lbl = if has_tok {
@@ -1944,22 +1941,22 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
             } else {
                 "Provision Token"
             };
-            k::div(
+            d::el(
                 "subbox stack",
                 vec![
-                    k::div(
+                    d::el(
                         "two-col",
                         vec![
-                            k::input(
+                            d::field_input_ty(
                                 "MuddleMail URL",
                                 "url",
                                 "https://mail.example.com",
                                 em_mm_url,
                             ),
-                            k::input("Domain", "text", "example.com", em_mm_domain),
+                            d::field_input_ty("Domain", "text", "example.com", em_mm_domain),
                         ],
                     ),
-                    k::input(
+                    d::field_input_ty(
                         tok_lbl,
                         "password",
                         "MuddleMail MCP bearer token",
@@ -1999,14 +1996,20 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                     let addr = s_field(em, &["address"]);
                                     let smtp = s_field(em, &["smtp_host"]);
                                     let imap = s_field(em, &["imap_host"]);
-                                    let summary =
-                                        format!("Mailbox: {addr} · IMAP: {imap} · SMTP: {smtp}");
+                                    let summary = crate::api::sbuf!(
+                                        "Mailbox: ",
+                                        addr,
+                                        " · IMAP: ",
+                                        imap,
+                                        " · SMTP: ",
+                                        smtp
+                                    );
                                     let _ = email_feedback.try_set(json!({
                                         "tone": "ok",
                                         "title": "MuddleMail mailbox provisioned",
                                         "detail": summary,
                                     }));
-                                    app.toast("ok", format!("Provisioned {addr}"));
+                                    app.toast("ok", crate::api::fmt_pre("Provisioned ", &(addr)));
                                     local_tick.update(|n| *n += 1);
                                 }),
                                 Box::new(move |msg| {
@@ -2026,33 +2029,43 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                 ],
             )
         } else {
-            k::div(
+            d::el(
                 "subbox stack",
                 vec![
-                    k::div(
+                    d::el(
                         "two-col",
                         vec![
-                            k::input("SMTP Host", "text", "smtp.example.com", em_smtp_host),
-                            k::input("SMTP Port", "number", "587", em_smtp_port),
+                            d::field_input_ty(
+                                "SMTP Host",
+                                "text",
+                                "smtp.example.com",
+                                em_smtp_host,
+                            ),
+                            d::field_input_ty("SMTP Port", "number", "587", em_smtp_port),
                         ],
                     ),
-                    k::check("SMTP TLS / STARTTLS", em_smtp_tls),
-                    k::div(
+                    d::checkbox_row("check-row", "SMTP TLS / STARTTLS", em_smtp_tls),
+                    d::el(
                         "two-col",
                         vec![
-                            k::select(
+                            d::field_select(
                                 "Incoming Protocol",
                                 em_in_proto,
                                 &[("imap", "IMAP"), ("pop3", "POP3")],
                             ),
-                            k::input("Incoming Host", "text", "imap.example.com", em_in_host),
+                            d::field_input_ty(
+                                "Incoming Host",
+                                "text",
+                                "imap.example.com",
+                                em_in_host,
+                            ),
                         ],
                     ),
-                    k::div(
+                    d::el(
                         "two-col",
                         vec![
-                            k::input("Incoming Port", "number", "993", em_in_port),
-                            k::check("Incoming TLS", em_in_tls),
+                            d::field_input_ty("Incoming Port", "number", "993", em_in_port),
+                            d::checkbox_row("check-row", "Incoming TLS", em_in_tls),
                         ],
                     ),
                 ],
@@ -2060,34 +2073,31 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
         }
     }));
 
-    let email_card = k::div(
+    let email_card = d::el(
         "card",
         vec![
-            k::div(
+            d::el(
                 "card-head",
                 vec![
-                    k::div(
+                    d::el(
                         "",
                         vec![
-                            k::div_text(
-                                "card-title",
-                                "Email Alerts (SMTP / MuddleMail)".to_string(),
-                            ),
-                            k::div_text(
+                            d::div_t("card-title", "Email Alerts (SMTP / MuddleMail)".to_string()),
+                            d::div_t(
                                 "field-hint",
                                 "Active on NAS & Full builds; secrets sealed in AES-256-GCM Vault."
                                     .to_string(),
                             ),
                         ],
                     ),
-                    k::dyn_v(Box::new(move || {
+                    d::dyn_v_boxed(Box::new(move || {
                         let st = email_st.get();
                         let on = b_field(&st, &["enabled"]);
                         let has_pw = b_field(&st, &["has_password"]);
-                        k::div(
+                        d::el(
                             "flex wrap",
                             vec![
-                                k::span(
+                                d::span_t(
                                     if on { "badge ok" } else { "badge info" },
                                     if on {
                                         "Enabled".to_string()
@@ -2095,7 +2105,7 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                         "Disabled".to_string()
                                     },
                                 ),
-                                k::span(
+                                d::span_t(
                                     if has_pw { "badge ok" } else { "badge warn" },
                                     if has_pw {
                                         "Password Sealed".to_string()
@@ -2108,17 +2118,17 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                     })),
                 ],
             ),
-            k::div(
+            d::el(
                 "flex wrap",
                 vec![
-                    k::check("Enable Email", em_enabled),
-                    k::check("Notify on Events", em_notify),
+                    d::checkbox_row("check-row", "Enable Email", em_enabled),
+                    d::checkbox_row("check-row", "Notify on Events", em_notify),
                 ],
             ),
-            k::div(
+            d::el(
                 "two-col",
                 vec![
-                    k::select(
+                    d::field_select(
                         "Mode",
                         em_mode,
                         &[
@@ -2126,14 +2136,14 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                             ("muddlemail", "MuddleMail Self-Provision"),
                         ],
                     ),
-                    k::input("From Address", "email", "monarr@example.com", em_addr),
+                    d::field_input_ty("From Address", "email", "monarr@example.com", em_addr),
                 ],
             ),
-            k::div(
+            d::el(
                 "two-col",
                 vec![
-                    k::input("Display Name", "text", "Monarr", em_name),
-                    k::input(
+                    d::field_input_ty("Display Name", "text", "Monarr", em_name),
+                    d::field_input_ty(
                         "Notify Recipients (CSV)",
                         "text",
                         "admin@example.com",
@@ -2141,11 +2151,11 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                     ),
                 ],
             ),
-            k::div(
+            d::el(
                 "two-col",
                 vec![
-                    k::input("Username", "text", "SMTP/IMAP username", em_user),
-                    k::input(
+                    d::field_input_ty("Username", "text", "SMTP/IMAP username", em_user),
+                    d::field_input_ty(
                         "Password (Vault write-only)",
                         "password",
                         "Leave blank to keep existing",
@@ -2154,7 +2164,7 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                 ],
             ),
             mode_panel,
-            k::div(
+            d::el(
                 "flex wrap",
                 vec![
                     busy_btn(
@@ -2235,18 +2245,18 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                 ],
             ),
             render_email_feedback(email_feedback),
-            k::div(
+            d::el(
                 "subbox stack",
                 vec![
-                    k::div_text("field-label", "Send Test Email".to_string()),
-                    k::input(
+                    d::div_t("field-label", "Send Test Email".to_string()),
+                    d::field_input_ty(
                         "",
                         "text",
                         "To (optional CSV; defaults to Notify Recipients)",
                         send_to,
                     ),
-                    k::input("", "text", "Subject", send_subj),
-                    k::input("", "text", "Message body...", send_body),
+                    d::field_input_ty("", "text", "Subject", send_subj),
+                    d::field_input_ty("", "text", "Message body...", send_body),
                     busy_btn(
                         "btn sm",
                         "Send Email",
@@ -2279,16 +2289,19 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                         .join(", ");
                                     let reply = s_field(&v, &["smtp_reply"]);
                                     let detail = if reply.is_empty() {
-                                        format!("Delivered to {to_csv}")
+                                        crate::api::fmt_pre("Delivered to ", &(to_csv))
                                     } else {
-                                        format!("To: {to_csv} · {reply}")
+                                        crate::api::sbuf!("To: ", to_csv, " · ", reply)
                                     };
                                     let _ = email_feedback.try_set(json!({
                                         "tone": "ok",
                                         "title": "Test email sent",
                                         "detail": detail,
                                     }));
-                                    app.toast("ok", format!("Test email sent to {to_csv}"));
+                                    app.toast(
+                                        "ok",
+                                        crate::api::fmt_pre("Test email sent to ", &(to_csv)),
+                                    );
                                     local_tick.update(|n| *n += 1);
                                 }),
                                 Box::new(move |msg| {
@@ -2310,17 +2323,17 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
         ],
     );
 
-    let channels_card = k::div(
+    let channels_card = d::el(
         "card",
         vec![
-            k::div_text(
+            d::div_t(
                 "card-title",
                 "Notification Channels (Webhooks & Push)".to_string(),
             ),
-            k::dyn_v(Box::new(move || {
+            d::dyn_v_boxed(Box::new(move || {
                 if !app.is_module_running("notifications") {
                     let compiled = app.is_module_compiled("notifications");
-                    return sk::empty_state(
+                    return d::empty_state(
                         if compiled {
                             "Notifications module disabled"
                         } else {
@@ -2333,15 +2346,15 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                         },
                     );
                 }
-                let add_form = k::div(
+                let add_form = d::el(
                     "subbox stack",
                     vec![
-                        k::div_text("field-label", "Add Notification Channel".to_string()),
-                        k::div(
+                        d::div_t("field-label", "Add Notification Channel".to_string()),
+                        d::el(
                             "two-col",
                             vec![
-                                k::input("", "text", "Channel name", ch_name),
-                                k::select(
+                                d::field_input_ty("", "text", "Channel name", ch_name),
+                                d::field_select(
                                     "",
                                     ch_kind,
                                     &[
@@ -2356,11 +2369,12 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                 ),
                             ],
                         ),
-                        k::input("", "url", "Webhook URL or target endpoint", ch_target),
-                        k::input("", "password", "Optional secret / token", ch_secret),
-                        k::btn(
+                        d::field_input_ty("", "url", "Webhook URL or target endpoint", ch_target),
+                        d::field_input_ty("", "password", "Optional secret / token", ch_secret),
+                        d::btn_boxed(
                             "btn sm primary",
-                            "+ Add Channel",
+                            "+ Add Channel".to_string(),
+                            false,
                             Box::new(move || {
                                 let name = ch_name.get_untracked().trim().to_string();
                                 let target = ch_target.get_untracked().trim().to_string();
@@ -2397,7 +2411,7 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                 );
                 let list = channels.get();
                 let items = if list.is_empty() {
-                    sk::empty_state("No notification channels configured", "")
+                    d::empty_state("No notification channels configured", "")
                 } else {
                     let rows: Vec<AnyView> = list
                         .into_iter()
@@ -2416,12 +2430,12 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                 o.insert("enabled".into(), json!(!enabled));
                                 o.remove("secret");
                             }
-                            let mut left = vec![k::div(
+                            let mut left = vec![d::el(
                                 "flex wrap",
                                 vec![
-                                    k::strong(name),
-                                    k::span("badge", kind),
-                                    k::span(
+                                    d::strong_t(name),
+                                    d::span_t("badge", kind),
+                                    d::span_t(
                                         if enabled { "badge ok" } else { "badge info" },
                                         if enabled {
                                             "On".to_string()
@@ -2432,23 +2446,22 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                 ],
                             )];
                             if !target.is_empty() {
-                                left.push(k::div_text(
-                                    "field-hint trunc mono sensitive-text",
-                                    target,
-                                ));
+                                left.push(d::div_t("field-hint trunc mono sensitive-text", target));
                             }
-                            let acts = k::div(
+                            let acts = d::el(
                                 "flex",
                                 vec![
-                                    k::btn(
+                                    d::btn_boxed(
                                         "btn xs",
-                                        "Test",
+                                        "Test".to_string(),
+                                        false,
                                         Box::new(move || {
                                             run_api(
                                                 "POST",
-                                                format!(
-                                                    "/api/v1/notifications/channels/{}/test",
-                                                    url_encode(&id_t)
+                                                crate::api::fmt_wrap(
+                                                    "/api/v1/notifications/channels/",
+                                                    &(url_encode(&id_t)),
+                                                    "/test",
                                                 ),
                                                 json!({}),
                                                 Box::new(move |v| {
@@ -2476,16 +2489,17 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                             );
                                         }),
                                     ),
-                                    k::btn(
+                                    d::btn_boxed(
                                         "btn xs",
-                                        if enabled { "Disable" } else { "Enable" },
+                                        if enabled { "Disable" } else { "Enable" }.to_string(),
+                                        false,
                                         Box::new(move || {
                                             spawn_mutation(
                                                 app,
                                                 "PATCH",
-                                                format!(
-                                                    "/api/v1/notifications/channels/{}",
-                                                    url_encode(&id_tog)
+                                                crate::api::fmt_pre(
+                                                    "/api/v1/notifications/channels/",
+                                                    &(url_encode(&id_tog)),
                                                 ),
                                                 Some(tog_payload.clone()),
                                                 if enabled {
@@ -2497,16 +2511,17 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                             );
                                         }),
                                     ),
-                                    k::btn(
+                                    d::btn_boxed(
                                         "btn xs danger",
-                                        "Delete",
+                                        "Delete".to_string(),
+                                        false,
                                         Box::new(move || {
                                             spawn_mutation(
                                                 app,
                                                 "DELETE",
-                                                format!(
-                                                    "/api/v1/notifications/channels/{}",
-                                                    url_encode(&id_del)
+                                                crate::api::fmt_pre(
+                                                    "/api/v1/notifications/channels/",
+                                                    &(url_encode(&id_del)),
                                                 ),
                                                 None,
                                                 "Channel deleted",
@@ -2516,15 +2531,15 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                     ),
                                 ],
                             );
-                            k::div("subbox row", vec![k::div("", left), acts])
+                            d::el("subbox row", vec![d::el("", left), acts])
                         })
                         .collect();
-                    k::div("stack", rows)
+                    d::el("stack", rows)
                 };
-                k::div("stack", vec![add_form, items])
+                d::el("stack", vec![add_form, items])
             })),
         ],
     );
 
-    k::div("two-col", vec![email_card, channels_card])
+    d::el("two-col", vec![email_card, channels_card])
 }

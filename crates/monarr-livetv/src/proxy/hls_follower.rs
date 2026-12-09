@@ -1,6 +1,8 @@
 use bytes::Bytes;
 use monarr_core::{MonarrError, Result};
-use monarr_kernel::{send_with_ssrf_redirects, HttpClientPool, MAX_SSRF_REDIRECT_HOPS};
+use monarr_kernel::{
+    send_with_ssrf_redirects_with_policy, HttpClientPool, IpScopePolicy, MAX_SSRF_REDIRECT_HOPS,
+};
 use reqwest::Method;
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -107,13 +109,18 @@ where
             seen.push_back(*seq);
             fetched_any = true;
 
+            let policy = if allow_private {
+                IpScopePolicy::AllowPrivateButBlockMetadata
+            } else {
+                IpScopePolicy::PublicOnly
+            };
             let mut resp = tokio::time::timeout(
                 read_timeout,
-                send_with_ssrf_redirects(
+                send_with_ssrf_redirects_with_policy(
                     http,
                     Method::GET,
                     seg_url,
-                    allow_private,
+                    policy,
                     true,
                     MAX_SSRF_REDIRECT_HOPS,
                     |mut rb, _| {
@@ -300,11 +307,16 @@ async fn fetch_text(
     allow_private: bool,
     user_agent: Option<&str>,
 ) -> Result<String> {
-    let mut resp = send_with_ssrf_redirects(
+    let policy = if allow_private {
+        IpScopePolicy::AllowPrivateButBlockMetadata
+    } else {
+        IpScopePolicy::PublicOnly
+    };
+    let mut resp = send_with_ssrf_redirects_with_policy(
         http,
         Method::GET,
         url,
-        allow_private,
+        policy,
         false,
         MAX_SSRF_REDIRECT_HOPS,
         |mut rb, _| {

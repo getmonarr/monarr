@@ -1,6 +1,86 @@
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+use std::cell::RefCell;
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+pub(crate) const SECRET_REF_PREFIX: &str = "__MONARR_SECRET_REF_";
+
+struct SecretStash {
+    nonce: String,
+    secrets: Vec<SecretString>,
+}
+
+thread_local! {
+    static SECRET_STASH: RefCell<Option<SecretStash>> = const { RefCell::new(None) };
+}
+
+/// Scoped thread-local stash allowing `MonarrConfig::apply_json_patch` to round-trip
+/// redacted `SecretString` fields structurally without ever materializing plaintext into
+/// unzeroized `serde_json::Value` trees.
+pub(crate) struct SecretRoundtripScope {
+    prev: Option<SecretStash>,
+}
+
+impl SecretRoundtripScope {
+    pub(crate) fn enter() -> crate::Result<Self> {
+        let mut nonce_bytes = [0u8; 16];
+        SystemRandom::new().fill(&mut nonce_bytes).map_err(|_| {
+            crate::MonarrError::Internal("CSPRNG failure creating secret roundtrip scope".into())
+        })?;
+        let nonce = hex::encode(nonce_bytes);
+        let prev = SECRET_STASH.with(|cell| {
+            cell.borrow_mut().replace(SecretStash {
+                nonce,
+                secrets: Vec::new(),
+            })
+        });
+        Ok(Self { prev })
+    }
+}
+
+impl Drop for SecretRoundtripScope {
+    fn drop(&mut self) {
+        let popped = SECRET_STASH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            std::mem::replace(&mut *guard, self.prev.take())
+        });
+        if let Some(mut stash) = popped {
+            stash.nonce.zeroize();
+            for secret in &mut stash.secrets {
+                secret.zeroize();
+            }
+            stash.secrets.clear();
+        }
+    }
+}
+
+#[inline(never)]
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(std::hint::black_box(x ^ y));
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn resolve_stashed_secret(rest: &str) -> Option<SecretString> {
+    let body = rest.strip_suffix("__")?;
+    let (nonce, idx_str) = body.split_once('_')?;
+    let idx: usize = idx_str.parse().ok()?;
+    SECRET_STASH.with(|cell| {
+        let guard = cell.borrow();
+        let stash = guard.as_ref()?;
+        if constant_time_eq(stash.nonce.as_bytes(), nonce.as_bytes()) {
+            stash.secrets.get(idx).cloned()
+        } else {
+            None
+        }
+    })
+}
 
 /// Wrapper for sensitive material (passkeys, API keys, passwords, cookies).
 /// Zeroizes memory on drop and always redacts in `Debug`, `Display`, and default `Serialize`.
@@ -35,17 +115,7 @@ impl From<&str> for SecretString {
 
 impl PartialEq for SecretString {
     fn eq(&self, other: &Self) -> bool {
-        // Constant-length XOR check to reduce trivial timing leakage.
-        let a = self.0.as_bytes();
-        let b = other.0.as_bytes();
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (x, y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
-        }
-        diff == 0
+        constant_time_eq(self.0.as_bytes(), other.0.as_bytes())
     }
 }
 
@@ -69,9 +139,19 @@ impl Serialize for SecretString {
         S: Serializer,
     {
         if self.0.is_empty() {
-            serializer.serialize_str("")
-        } else {
-            serializer.serialize_str("[REDACTED]")
+            return serializer.serialize_str("");
+        }
+        let token = SECRET_STASH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            guard.as_mut().map(|stash| {
+                let idx = stash.secrets.len();
+                stash.secrets.push(self.clone());
+                format!("{SECRET_REF_PREFIX}{}_{idx}__", stash.nonce)
+            })
+        });
+        match token {
+            Some(tok) => serializer.serialize_str(&tok),
+            None => serializer.serialize_str("[REDACTED]"),
         }
     }
 }
@@ -82,6 +162,10 @@ impl<'de> Deserialize<'de> for SecretString {
         D: Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
+        if let Some(rest) = raw.strip_prefix(SECRET_REF_PREFIX) {
+            return resolve_stashed_secret(rest)
+                .ok_or_else(|| D::Error::custom("invalid or expired secret reference"));
+        }
         Ok(Self(raw))
     }
 }
@@ -1042,5 +1126,23 @@ mod tests {
         let paren_json = redact_audit_detail(r#"Approval ({"password":"pw_hidden","ok":true})"#);
         assert!(!paren_json.contains("pw_hidden"));
         assert!(paren_json.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn secret_string_constant_time_equality() {
+        assert_eq!(SecretString::new(""), SecretString::new(""));
+        assert_eq!(
+            SecretString::new("alpha-123"),
+            SecretString::new("alpha-123")
+        );
+        assert_ne!(
+            SecretString::new("alpha-123"),
+            SecretString::new("alpha-124")
+        );
+        assert_ne!(
+            SecretString::new("alpha-123"),
+            SecretString::new("alpha-12")
+        );
+        assert_ne!(SecretString::new(""), SecretString::new("x"));
     }
 }

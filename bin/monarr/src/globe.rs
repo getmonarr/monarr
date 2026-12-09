@@ -1,7 +1,4 @@
-#![cfg_attr(
-    not(any(feature = "bt-native", feature = "bt-external")),
-    allow(dead_code)
-)]
+#![cfg_attr(not(feature = "bt-external"), allow(dead_code))]
 
 use chrono::{Datelike, Duration as ChronoDuration, Utc};
 use flate2::read::GzDecoder;
@@ -87,22 +84,39 @@ pub struct GlobeService {
 
 pub fn parse_backend_filter(raw: Option<&str>) -> Option<TransferBackendKind> {
     let s = raw?.trim().to_ascii_lowercase();
-    match s.as_str() {
+    let head = s.split(':').next().unwrap_or(s.as_str());
+    match head {
         "" | "all" => None,
         "qbittorrent" | "qbit" => Some(TransferBackendKind::Qbittorrent),
-        "native_bt" | "native-bt" | "monarr_bt" | "monarr-bt" | "monarrbt" => {
-            Some(TransferBackendKind::NativeBt)
-        }
         "transmission" => Some(TransferBackendKind::Transmission),
         "usenet" | "sabnzbd" | "nzbget" => Some(TransferBackendKind::Usenet),
         _ => None,
     }
 }
 
+pub fn parse_instance_filter(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("all") {
+        return None;
+    }
+    if let Some((_, inst)) = s.split_once(':') {
+        let trimmed = inst.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let low = s.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "qbittorrent" | "qbit" | "transmission" | "usenet" | "sabnzbd" | "nzbget"
+    ) {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
 pub fn backend_key(kind: TransferBackendKind) -> &'static str {
     match kind {
         TransferBackendKind::Qbittorrent => "qbittorrent",
-        TransferBackendKind::NativeBt => "native_bt",
         TransferBackendKind::Transmission => "transmission",
         TransferBackendKind::Usenet => "usenet",
     }
@@ -111,10 +125,36 @@ pub fn backend_key(kind: TransferBackendKind) -> &'static str {
 fn backend_display_label(kind: TransferBackendKind) -> &'static str {
     match kind {
         TransferBackendKind::Qbittorrent => "qBittorrent",
-        TransferBackendKind::NativeBt => "Monarr BT",
         TransferBackendKind::Transmission => "Transmission",
         TransferBackendKind::Usenet => "Usenet",
     }
+}
+
+fn instance_display_label(
+    cfg: &MonarrConfig,
+    kind: TransferBackendKind,
+    instance_id: &str,
+    multi_qbit: bool,
+) -> String {
+    if kind == TransferBackendKind::Qbittorrent {
+        let norm = instance_id.trim();
+        if !norm.is_empty() {
+            if let Some(qcfg) = cfg
+                .clients
+                .all_qbittorrent_configs()
+                .into_iter()
+                .find(|q| q.effective_instance_id().eq_ignore_ascii_case(norm))
+            {
+                let dn = qcfg.effective_display_name();
+                if multi_qbit || !norm.eq_ignore_ascii_case("primary") {
+                    return dn;
+                }
+            } else if multi_qbit || !norm.eq_ignore_ascii_case("primary") {
+                return format!("qBittorrent · {norm}");
+            }
+        }
+    }
+    backend_display_label(kind).to_string()
 }
 
 impl GlobeService {
@@ -361,10 +401,20 @@ impl GlobeService {
         clients: &[ClientVersionInfo],
         info_hash_filter: Option<&str>,
         backend_filter: Option<TransferBackendKind>,
+        instance_filter: Option<&str>,
     ) -> GlobeSnapshot {
         let filter_norm = info_hash_filter
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
+        let instance_norm = instance_filter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let qbit_client_count = clients
+            .iter()
+            .filter(|c| c.backend == TransferBackendKind::Qbittorrent)
+            .count();
+        let multi_qbit = qbit_client_count > 1 || cfg.clients.all_qbittorrent_configs().len() > 1;
 
         let max_peers = cfg.globe.max_peers_per_frame.clamp(50, 2000);
         let mut stats = GlobeStats::default();
@@ -373,9 +423,11 @@ impl GlobeService {
         let mut pulses = Vec::new();
 
         let mut backends_out: Vec<GlobeBackendSummary> = Vec::new();
-        let mut backend_idx: HashMap<String, usize> = HashMap::new();
+        let mut backend_idx: HashMap<(String, String), usize> = HashMap::new();
         for c in clients {
-            let k = backend_key(c.backend).to_string();
+            let inst_raw = c.instance_id.trim();
+            let inst_key = inst_raw.to_ascii_lowercase();
+            let k = (backend_key(c.backend).to_string(), inst_key);
             if let Some(&idx) = backend_idx.get(&k) {
                 backends_out[idx].reachable |= c.reachable;
                 backends_out[idx].read_only &= c.read_only;
@@ -383,7 +435,8 @@ impl GlobeService {
                 backend_idx.insert(k, backends_out.len());
                 backends_out.push(GlobeBackendSummary {
                     backend: c.backend,
-                    label: backend_display_label(c.backend).to_string(),
+                    instance_id: (!inst_raw.is_empty()).then(|| inst_raw.to_string()),
+                    label: instance_display_label(cfg, c.backend, inst_raw, multi_qbit),
                     reachable: c.reachable,
                     read_only: c.read_only,
                     active_torrents: 0,
@@ -399,7 +452,11 @@ impl GlobeService {
         let prev_live = self.prev_live.lock().map(|g| g.clone()).unwrap_or_default();
 
         for batch in batches {
-            let bk_key = backend_key(batch.backend).to_string();
+            let inst_raw = batch.instance_id.trim();
+            let bk_key = (
+                backend_key(batch.backend).to_string(),
+                inst_raw.to_ascii_lowercase(),
+            );
             let b_idx = if let Some(&idx) = backend_idx.get(&bk_key) {
                 idx
             } else {
@@ -407,7 +464,8 @@ impl GlobeService {
                 backend_idx.insert(bk_key, idx);
                 backends_out.push(GlobeBackendSummary {
                     backend: batch.backend,
-                    label: backend_display_label(batch.backend).to_string(),
+                    instance_id: (!inst_raw.is_empty()).then(|| inst_raw.to_string()),
+                    label: instance_display_label(cfg, batch.backend, inst_raw, multi_qbit),
                     reachable: true,
                     read_only: false,
                     active_torrents: 0,
@@ -447,6 +505,11 @@ impl GlobeService {
 
             if let Some(bf) = backend_filter {
                 if batch.backend != bf {
+                    continue;
+                }
+            }
+            if let Some(ref inst_f) = instance_norm {
+                if !batch.instance_id.trim().eq_ignore_ascii_case(inst_f) {
                     continue;
                 }
             }
@@ -798,12 +861,7 @@ impl GlobeService {
         max_raw_bytes: usize,
         geoip_dir: &Path,
     ) -> Result<(PathBuf, MmdbReader)> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(300))
-            .user_agent("Monarr/0.1.0")
-            .build()
-            .map_err(|e| MonarrError::Network(e.to_string()))?;
+        let http_pool = monarr_kernel::HttpClientPool::try_shared()?;
 
         let now = Utc::now();
         let prev_month = now - ChronoDuration::days(now.day() as i64 + 1);
@@ -829,7 +887,17 @@ impl GlobeService {
         let mut downloaded_gz = false;
         let mut last_err = String::new();
         for url in &candidates {
-            match http.get(url).send().await {
+            match monarr_kernel::send_with_ssrf_redirects_with_policy(
+                http_pool,
+                reqwest::Method::GET,
+                url,
+                monarr_kernel::IpScopePolicy::PublicOnly,
+                true,
+                3,
+                |req, _| req.timeout(std::time::Duration::from_secs(300)),
+            )
+            .await
+            {
                 Ok(mut resp) if resp.status().is_success() => {
                     if let Some(len) = resp.content_length() {
                         if len as usize > max_gz_bytes {
@@ -924,14 +992,15 @@ impl GlobeService {
             return Ok(Vec::new());
         }
 
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(8))
-            .user_agent("Monarr/0.1.0 (https://getmonarr.com)")
-            .build()
-            .map_err(|e| MonarrError::Network(e.to_string()))?;
+        let http = monarr_kernel::HttpClientPool::try_shared()?.no_redirect_ssrf();
 
         let resp = http
             .get("https://nominatim.openstreetmap.org/search")
+            .header(
+                reqwest::header::USER_AGENT,
+                "Monarr/0.1.0 (https://getmonarr.com)",
+            )
+            .timeout(std::time::Duration::from_secs(8))
             .query(&[
                 ("format", "jsonv2"),
                 ("limit", "6"),

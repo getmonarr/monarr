@@ -5,11 +5,13 @@ use crate::subtitles::{
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use futures::future::join_all;
-use monarr_core::{MediaInfoSummary, MediaKind, MediaSubtitleTrack, MonarrError, Result};
+use monarr_core::{
+    MediaInfoSummary, MediaKind, MediaSubtitleTrack, MonarrError, Result, SecretString,
+};
 use monarr_db::rusqlite::{params, OptionalExtension, Row};
 use monarr_db::Database;
 use monarr_kernel::{
-    validate_http_url, HostRateLimiter, HttpClientPool, SharedAdmissionController,
+    redact_error, validate_http_url, HostRateLimiter, HttpClientPool, SharedAdmissionController,
 };
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
@@ -18,8 +20,10 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use zip::ZipArchive;
 
@@ -2011,8 +2015,67 @@ pub fn rank_candidates(
 // Bounded HTTP & Zip-Slip-Safe Archive Helpers
 // ---------------------------------------------------------------------------
 
+fn provider_http_client(pool: &HttpClientPool, allow_private: bool) -> &reqwest::Client {
+    if allow_private {
+        pool.no_redirect_lan_safe()
+    } else {
+        pool.no_redirect_ssrf()
+    }
+}
+
+fn validate_opensubtitles_login_base_url(
+    raw: &str,
+    configured_base: &str,
+    allow_private: bool,
+) -> std::result::Result<String, ProviderError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(ProviderError::InvalidPayload(
+            "OpenSubtitles /login returned empty base_url".into(),
+        ));
+    }
+    let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.contains("://") {
+        return Err(ProviderError::InvalidPayload(
+            "OpenSubtitles /login base_url rejected: unsupported scheme".into(),
+        ));
+    } else {
+        format!("https://{trimmed}/api/v1")
+    };
+    let parsed = reqwest::Url::parse(&candidate).map_err(|e| {
+        ProviderError::InvalidPayload(format!("OpenSubtitles /login invalid base_url: {e}"))
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ProviderError::InvalidPayload(
+            "OpenSubtitles /login base_url must not contain userinfo".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .ok_or_else(|| {
+            ProviderError::InvalidPayload("OpenSubtitles /login base_url missing host".into())
+        })?;
+    let is_official_opensubtitles = parsed.scheme() == "https"
+        && (host == "opensubtitles.com" || host.ends_with(".opensubtitles.com"));
+    if is_official_opensubtitles {
+        return Ok(candidate);
+    }
+    if allow_private {
+        if let Ok(cfg_url) = reqwest::Url::parse(configured_base) {
+            if parsed.origin() == cfg_url.origin() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(ProviderError::InvalidPayload(format!(
+        "OpenSubtitles /login base_url host '{host}' is not an allowed https://*.opensubtitles.com endpoint"
+    )))
+}
+
 async fn read_response_capped(
-    resp: reqwest::Response,
+    mut resp: reqwest::Response,
     cap: usize,
 ) -> std::result::Result<Vec<u8>, ProviderError> {
     if let Some(len) = resp.content_length() {
@@ -2022,17 +2085,25 @@ async fn read_response_capped(
             )));
         }
     }
-    let bytes = resp
-        .bytes()
+    let initial = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map(|l| l.min(cap).min(64 * 1024))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(initial);
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| ProviderError::Network(e.to_string()))?;
-    if bytes.len() > cap {
-        return Err(ProviderError::InvalidPayload(format!(
-            "response body {} bytes exceeds {cap} byte cap",
-            bytes.len()
-        )));
+        .map_err(|e| ProviderError::Network(redact_error(&e)))?
+    {
+        if out.len().saturating_add(chunk.len()) > cap {
+            return Err(ProviderError::InvalidPayload(format!(
+                "response body exceeds {cap} byte cap"
+            )));
+        }
+        out.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(out)
 }
 
 fn is_safe_zip_entry_name(name: &str) -> bool {
@@ -2160,12 +2231,23 @@ pub fn extract_subtitle_payload(
 // OpenSubtitles REST API v1 Provider
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct CachedJwt {
-    api_key: String,
-    token: String,
+    api_key: SecretString,
+    token: SecretString,
     base_url: Option<String>,
     expires_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for CachedJwt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedJwt")
+            .field("api_key", &"[REDACTED]")
+            .field("token", &"[REDACTED]")
+            .field("base_url", &self.base_url)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -2249,10 +2331,13 @@ impl OpenSubtitlesV1Provider {
 
         if let Ok(guard) = self.jwt_cache.read() {
             if let Some(ref cached) = *guard {
-                if cached.api_key == api_key
+                if cached.api_key == SecretString::new(api_key.to_string())
                     && cached.expires_at > Utc::now() + ChronoDuration::minutes(5)
                 {
-                    return Ok(Some((cached.token.clone(), cached.base_url.clone())));
+                    return Ok(Some((
+                        cached.token.expose_secret().to_string(),
+                        cached.base_url.clone(),
+                    )));
                 }
             }
         }
@@ -2262,9 +2347,7 @@ impl OpenSubtitlesV1Provider {
             .map_err(|e| ProviderError::Network(e.to_string()))?;
         self.rate_limiter.acquire_for_url(&parsed).await;
 
-        let resp = self
-            .pool
-            .no_proxy()
+        let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .post(parsed)
             .header("Api-Key", api_key)
             .header(USER_AGENT, concat!("Monarr v", env!("CARGO_PKG_VERSION")))
@@ -2273,8 +2356,14 @@ impl OpenSubtitlesV1Provider {
             .json(&json!({ "username": username, "password": password }))
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| ProviderError::Network(redact_error(&e)))?;
 
+        if resp.status().is_redirection() {
+            return Err(ProviderError::Network(format!(
+                "OpenSubtitles /login refused HTTP redirect {}",
+                resp.status().as_u16()
+            )));
+        }
         if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
             return Err(ProviderError::AuthFailed(
                 "OpenSubtitles /login rejected credentials".into(),
@@ -2295,18 +2384,19 @@ impl OpenSubtitlesV1Provider {
             .and_then(Value::as_str)
             .ok_or_else(|| ProviderError::AuthFailed("OpenSubtitles /login missing token".into()))?
             .to_string();
-        let base_url = val.get("base_url").and_then(Value::as_str).map(|b| {
-            if b.starts_with("http") {
-                b.trim_end_matches('/').to_string()
-            } else {
-                format!("https://{}/api/v1", b.trim_end_matches('/'))
-            }
-        });
+        let base_url = match val.get("base_url").and_then(Value::as_str) {
+            Some(b) => Some(validate_opensubtitles_login_base_url(
+                b,
+                &self.base_url,
+                self.allow_private_endpoints,
+            )?),
+            None => None,
+        };
 
         if let Ok(mut guard) = self.jwt_cache.write() {
             *guard = Some(CachedJwt {
-                api_key: api_key.to_string(),
-                token: token.clone(),
+                api_key: SecretString::new(api_key.to_string()),
+                token: SecretString::new(token.clone()),
                 base_url: base_url.clone(),
                 expires_at: Utc::now() + ChronoDuration::hours(23),
             });
@@ -2463,9 +2553,7 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
             .map_err(|e| ProviderError::Network(e.to_string()))?;
         self.rate_limiter.acquire_for_url(&validated).await;
 
-        let resp = self
-            .pool
-            .no_proxy()
+        let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(validated)
             .header("Api-Key", &api_key)
             .header(USER_AGENT, concat!("Monarr v", env!("CARGO_PKG_VERSION")))
@@ -2473,7 +2561,7 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
             .timeout(PROVIDER_SEARCH_TIMEOUT)
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| ProviderError::Network(redact_error(&e)))?;
 
         let status = resp.status();
         let (hdr_rem, hdr_reset) = Self::parse_rate_limit_headers(resp.headers());
@@ -2627,7 +2715,11 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
             .parse()
             .map_err(|_| ProviderError::InvalidPayload("invalid opensubtitles file_id".into()))?;
 
-        let jwt = self.ensure_jwt_token(&api_key).await.ok().flatten();
+        let jwt = match self.ensure_jwt_token(&api_key).await {
+            Ok(v) => v,
+            Err(e @ ProviderError::InvalidPayload(_)) => return Err(e),
+            Err(_) => None,
+        };
         let dl_base = jwt
             .as_ref()
             .and_then(|(_, b)| b.as_deref())
@@ -2637,9 +2729,7 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
             .map_err(|e| ProviderError::Network(e.to_string()))?;
         self.rate_limiter.acquire_for_url(&validated_dl).await;
 
-        let mut req = self
-            .pool
-            .no_proxy()
+        let mut req = provider_http_client(&self.pool, self.allow_private_endpoints)
             .post(validated_dl)
             .header("Api-Key", &api_key)
             .header(USER_AGENT, concat!("Monarr v", env!("CARGO_PKG_VERSION")))
@@ -2716,14 +2806,12 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
         };
         let link_url = validate_http_url(&resolved_link, self.allow_private_endpoints)
             .map_err(|e| ProviderError::Network(e.to_string()))?;
-        let file_resp = self
-            .pool
-            .no_proxy()
+        let file_resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(link_url)
             .header(USER_AGENT, concat!("Monarr v", env!("CARGO_PKG_VERSION")))
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| ProviderError::Network(redact_error(&e)))?;
         if !file_resp.status().is_success() {
             return Err(ProviderError::Network(format!(
                 "OpenSubtitles file fetch HTTP {}",
@@ -2887,14 +2975,12 @@ impl SubtitleProvider for SubdlProvider {
             .map_err(|e| ProviderError::Network(e.to_string()))?;
         self.rate_limiter.acquire_for_url(&validated).await;
 
-        let resp = self
-            .pool
-            .no_proxy()
+        let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(validated)
             .timeout(PROVIDER_SEARCH_TIMEOUT)
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| ProviderError::Network(redact_error(&e)))?;
         if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
             return Err(ProviderError::AuthFailed(format!(
                 "Subdl search rejected API key (HTTP {})",
@@ -2995,13 +3081,11 @@ impl SubtitleProvider for SubdlProvider {
         };
         let validated = validate_http_url(&full_url, self.allow_private_endpoints)
             .map_err(|e| ProviderError::Network(e.to_string()))?;
-        let resp = self
-            .pool
-            .no_proxy()
+        let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(validated)
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| ProviderError::Network(redact_error(&e)))?;
         if !resp.status().is_success() {
             return Err(ProviderError::Network(format!(
                 "Subdl download HTTP {}",
@@ -3183,14 +3267,12 @@ impl SubtitleProvider for PodnapisiProvider {
             .map_err(|e| ProviderError::Network(e.to_string()))?;
         self.rate_limiter.acquire_for_url(&validated).await;
 
-        let resp = self
-            .pool
-            .no_proxy()
+        let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(validated)
             .timeout(PROVIDER_SEARCH_TIMEOUT)
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| ProviderError::Network(redact_error(&e)))?;
         if resp.status().as_u16() == 429 {
             return Err(ProviderError::RateLimited {
                 provider: "podnapisi".into(),
@@ -3228,13 +3310,11 @@ impl SubtitleProvider for PodnapisiProvider {
         );
         let validated = validate_http_url(&dl_url, self.allow_private_endpoints)
             .map_err(|e| ProviderError::Network(e.to_string()))?;
-        let resp = self
-            .pool
-            .no_proxy()
+        let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(validated)
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| ProviderError::Network(redact_error(&e)))?;
         if !resp.status().is_success() {
             return Err(ProviderError::Network(format!(
                 "Podnapisi download HTTP {}",
@@ -3313,15 +3393,13 @@ impl GestdownProvider {
             .map_err(|e| ProviderError::Network(e.to_string()))?;
         self.rate_limiter.acquire_for_url(&validated).await;
 
-        let resp = self
-            .pool
-            .no_proxy()
+        let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(validated)
             .header(ACCEPT, "application/json")
             .timeout(PROVIDER_SEARCH_TIMEOUT)
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| ProviderError::Network(redact_error(&e)))?;
 
         if resp.status().as_u16() == 429 {
             return Err(ProviderError::RateLimited {
@@ -3433,15 +3511,13 @@ impl SubtitleProvider for GestdownProvider {
             .map_err(|e| ProviderError::Network(e.to_string()))?;
         self.rate_limiter.acquire_for_url(&validated).await;
 
-        let resp = self
-            .pool
-            .no_proxy()
+        let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(validated)
             .header(ACCEPT, "application/json")
             .timeout(PROVIDER_SEARCH_TIMEOUT)
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| ProviderError::Network(redact_error(&e)))?;
 
         if resp.status().as_u16() == 429 {
             return Err(ProviderError::RateLimited {
@@ -3568,14 +3644,12 @@ impl SubtitleProvider for GestdownProvider {
             .map_err(|e| ProviderError::Network(e.to_string()))?;
         self.rate_limiter.acquire_for_url(&validated).await;
 
-        let resp = self
-            .pool
-            .no_proxy()
+        let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(validated)
             .timeout(PROVIDER_SEARCH_TIMEOUT)
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| ProviderError::Network(redact_error(&e)))?;
         if resp.status().as_u16() == 429 {
             return Err(ProviderError::RateLimited {
                 provider: "gestdown".into(),
@@ -3610,15 +3684,13 @@ impl SubtitleProvider for GestdownProvider {
         let url = format!("{}/shows/external/tvdb/81189", self.base_url);
         let validated = validate_http_url(&url, self.allow_private_endpoints)
             .map_err(|e| ProviderError::Network(e.to_string()))?;
-        let resp = self
-            .pool
-            .no_proxy()
+        let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(validated)
             .header(ACCEPT, "application/json")
             .timeout(PROVIDER_SEARCH_TIMEOUT)
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| ProviderError::Network(redact_error(&e)))?;
         let ok = resp.status().is_success() || resp.status().as_u16() == 404;
         Ok(ProviderHealth {
             provider: "gestdown".to_string(),
@@ -3709,36 +3781,89 @@ impl EmbeddedTrackExtractor {
     ) -> Result<DownloadedSubtitle> {
         let _permit = self.admission.acquire_subtitle_transcode().await?;
         let map_arg = format!("0:{stream_index}");
-        let output = tokio::time::timeout(
-            Duration::from_secs(20),
-            Command::new(&self.ffmpeg_bin)
-                .args(["-v", "error", "-i"])
-                .arg(video_path)
-                .args(["-map", &map_arg, "-f", "srt", "pipe:1"])
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .map_err(|_| {
-            MonarrError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "embedded subtitle extraction timed out",
-            ))
-        })??;
+        let mut child = Command::new(&self.ffmpeg_bin)
+            .args(["-v", "error", "-i"])
+            .arg(video_path)
+            .args(["-map", &map_arg, "-f", "srt", "pipe:1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
 
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(MonarrError::Internal(format!(
-                "ffmpeg embedded subtitle extract failed: {}",
-                err.trim()
-            )));
-        }
-        if output.stdout.len() > MAX_SUBTITLE_BYTES {
-            return Err(MonarrError::Policy(format!(
-                "extracted embedded subtitle exceeds {MAX_SUBTITLE_BYTES} byte cap"
-            )));
-        }
-        let decoded = decode_subtitle_bytes_to_utf8(&output.stdout, Some(language))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| MonarrError::Internal("ffmpeg stdout pipe missing".into()))?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| MonarrError::Internal("ffmpeg stderr pipe missing".into()))?;
+
+        const MAX_FFMPEG_STDERR_BYTES: usize = 16 * 1024;
+        let run_fut = async move {
+            let stdout_fut = async move {
+                let mut buf = Vec::with_capacity(8192);
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let n = stdout.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len().saturating_add(n) > MAX_SUBTITLE_BYTES {
+                        return Err(MonarrError::Policy(format!(
+                            "extracted embedded subtitle exceeds {MAX_SUBTITLE_BYTES} byte cap"
+                        )));
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Ok::<Vec<u8>, MonarrError>(buf)
+            };
+            let stderr_fut = async move {
+                let mut buf = Vec::with_capacity(512);
+                let mut chunk = [0u8; 2048];
+                loop {
+                    let n = stderr.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    let remaining = MAX_FFMPEG_STDERR_BYTES.saturating_sub(buf.len());
+                    if remaining > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+                Ok::<Vec<u8>, std::io::Error>(buf)
+            };
+            let (out_res, err_res) = tokio::join!(stdout_fut, stderr_fut);
+            let stdout_bytes = match out_res {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(e);
+                }
+            };
+            let status = child.wait().await?;
+            let stderr_bytes = err_res.unwrap_or_default();
+            if !status.success() {
+                let err = String::from_utf8_lossy(&stderr_bytes);
+                return Err(MonarrError::Internal(format!(
+                    "ffmpeg embedded subtitle extract failed: {}",
+                    err.trim()
+                )));
+            }
+            Ok::<Vec<u8>, MonarrError>(stdout_bytes)
+        };
+
+        let stdout_bytes = tokio::time::timeout(Duration::from_secs(20), run_fut)
+            .await
+            .map_err(|_| {
+                MonarrError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "embedded subtitle extraction timed out",
+                ))
+            })??;
+        let decoded = decode_subtitle_bytes_to_utf8(&stdout_bytes, Some(language))?;
         validate_subtitle_content(&decoded.content, SidecarSubtitleFormat::Srt)?;
         Ok(DownloadedSubtitle {
             content: decoded.content,
@@ -4799,5 +4924,200 @@ mod tests {
         assert!(st3.last_error.is_none());
 
         srv.abort();
+    }
+
+    #[test]
+    fn cached_jwt_debug_redacts_secrets_and_opensubtitles_base_url_is_pinned() {
+        let jwt = CachedJwt {
+            api_key: SecretString::new("os-api-key-sentinel-999"),
+            token: SecretString::new("os-jwt-token-sentinel-888"),
+            base_url: Some("https://vip-api.opensubtitles.com/api/v1".into()),
+            expires_at: Utc::now() + ChronoDuration::hours(1),
+        };
+        let dbg = format!("{jwt:?}");
+        assert!(!dbg.contains("os-api-key-sentinel-999"));
+        assert!(!dbg.contains("os-jwt-token-sentinel-888"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        assert_eq!(
+            validate_opensubtitles_login_base_url(
+                "vip-api.opensubtitles.com",
+                DEFAULT_OPENSUBTITLES_BASE,
+                false,
+            )
+            .unwrap(),
+            "https://vip-api.opensubtitles.com/api/v1"
+        );
+        assert_eq!(
+            validate_opensubtitles_login_base_url(
+                "https://opensubtitles.com/api/v1",
+                DEFAULT_OPENSUBTITLES_BASE,
+                false,
+            )
+            .unwrap(),
+            "https://opensubtitles.com/api/v1"
+        );
+        for bad in [
+            "https://evil.example/api/v1",
+            "https://opensubtitles.com.evil.example/api/v1",
+            "http://api.opensubtitles.com/api/v1",
+            "https://user:pass@api.opensubtitles.com/api/v1",
+            "http://127.0.0.1:8080/api/v1",
+            "ftp://api.opensubtitles.com/api/v1",
+        ] {
+            assert!(
+                validate_opensubtitles_login_base_url(bad, DEFAULT_OPENSUBTITLES_BASE, false)
+                    .is_err(),
+                "expected rejection for '{bad}'"
+            );
+        }
+        // Even with allow_private=true (local mock tests), cross-origin base_url is rejected.
+        assert!(validate_opensubtitles_login_base_url(
+            "https://evil.example/api/v1",
+            "http://127.0.0.1:12345",
+            true,
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn read_response_capped_aborts_chunked_overflow_and_providers_refuse_redirects() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Chunked response with NO Content-Length exceeding cap must be rejected while streaming.
+        let chunk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chunk_addr = chunk_listener.local_addr().unwrap();
+        let chunk_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = chunk_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let piece = vec![b'A'; 1024];
+                for _ in 0..8 {
+                    let hdr = format!("{:x}\r\n", piece.len());
+                    if s.write_all(hdr.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if s.write_all(&piece).await.is_err() {
+                        break;
+                    }
+                    if s.write_all(b"\r\n").await.is_err() {
+                        break;
+                    }
+                }
+                let _ = s.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let pool = HttpClientPool::shared().clone();
+        let resp = provider_http_client(&pool, true)
+            .get(format!("http://{chunk_addr}/stream"))
+            .send()
+            .await
+            .unwrap();
+        let cap_err = read_response_capped(resp, 2048)
+            .await
+            .expect_err("chunked overflow must error");
+        assert!(matches!(cap_err, ProviderError::InvalidPayload(_)));
+        chunk_srv.abort();
+
+        // Redirect from mock Podnapisi download endpoint must NOT be followed to trap server.
+        let trap_hit = Arc::new(AtomicBool::new(false));
+        let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_addr = trap_listener.local_addr().unwrap();
+        let trap_flag = Arc::clone(&trap_hit);
+        let trap_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = trap_listener.accept().await {
+                trap_flag.store(true, Ordering::SeqCst);
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let redir_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = redir_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{trap_addr}/internal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let pod = PodnapisiProvider::new(pool).with_base_url(format!("http://{redir_addr}"), true);
+        let cand = SubtitleCandidate {
+            provider: "podnapisi".into(),
+            provider_sub_id: "p1".into(),
+            language: "en".into(),
+            format: "srt".into(),
+            forced: false,
+            hearing_impaired: false,
+            release_name: "Demo".into(),
+            uploader: None,
+            download_count: 1,
+            moviehash_match: false,
+            imdb_match: false,
+            tmdb_match: false,
+            season: None,
+            episode: None,
+            year: None,
+            download_ref: "/en/subtitles/p1/download".into(),
+            metadata_json: json!({}),
+        };
+        let dl_err = pod.download(&cand, None, None).await;
+        assert!(dl_err.is_err(), "redirect must not succeed as 200");
+        assert!(
+            !trap_hit.load(Ordering::SeqCst),
+            "provider followed HTTP redirect into trap server"
+        );
+        redir_srv.abort();
+        trap_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn embedded_track_extractor_caps_stdout_without_buffering_unbounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let dummy_video = dir.path().join("demo.mkv");
+        std::fs::write(&dummy_video, b"x").unwrap();
+        // On macOS, spawning a freshly-written executable script in tempdir can stall
+        // behind `syspolicyd` verification; BSD `/usr/bin/yes` is OS-signed and streams
+        // `-v\n` continuously past `MAX_SUBTITLE_BYTES` in milliseconds.
+        let fake_bin = if cfg!(target_os = "macos") && Path::new("/usr/bin/yes").exists() {
+            "/usr/bin/yes".to_string()
+        } else {
+            let script = dir.path().join("fake-ffmpeg.sh");
+            // Emit > MAX_SUBTITLE_BYTES (4 MiB) to stdout using dd from /dev/zero.
+            std::fs::write(
+                &script,
+                "#!/bin/sh\nexec dd if=/dev/zero bs=65536 count=80 2>/dev/null\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            script.to_string_lossy().to_string()
+        };
+        let db = Database::open_in_memory().unwrap();
+        let budget = monarr_kernel::ContainerMemoryBudget::from_cgroup_limit(None);
+        let admission = SharedAdmissionController::new(&budget);
+        let extractor = EmbeddedTrackExtractor::new(db, admission, fake_bin);
+        let err = extractor
+            .extract_track_to_srt(&dummy_video, 0, "en")
+            .await
+            .expect_err("oversized ffmpeg stdout must be rejected");
+        assert!(
+            matches!(err, MonarrError::Policy(_)),
+            "expected Policy cap error, got {err:?}"
+        );
     }
 }

@@ -526,10 +526,51 @@ impl ProwlarrCompatService {
     }
 
     pub async fn upsert_indexer_from_config(&self, cfg: IndexerConfig) -> ProwlarrIndexerResource {
+        let fallback_cfg = cfg.clone();
         let id = self.hub.upsert_runtime_indexer(cfg).await;
-        self.get_indexer(&id)
-            .await
-            .expect("just-upserted indexer must exist")
+        if let Some(res) = self.get_indexer(&id).await {
+            return res;
+        }
+        // Defensive fallback if the indexer was removed concurrently between upsert and read.
+        let label = format!("{:?}", fallback_cfg.kind);
+        ProwlarrIndexerResource {
+            id: stable_numeric_id(&id),
+            monarr_id: id,
+            name: fallback_cfg.name.clone(),
+            definition_name: label.clone(),
+            implementation: label.clone(),
+            implementation_name: label.clone(),
+            config_contract: format!("{label}Settings"),
+            protocol: "torrent".to_string(),
+            privacy: "private".to_string(),
+            enable: fallback_cfg.enabled,
+            redirect: false,
+            supports_rss: fallback_cfg.enabled,
+            supports_search: fallback_cfg.enabled,
+            supports_redirect: false,
+            app_profile_id: 1,
+            priority: fallback_cfg.priority,
+            added: Utc::now(),
+            tags: Vec::new(),
+            fields: vec![ProwlarrFieldResource {
+                name: "baseUrl".to_string(),
+                label: Some("Base URL".to_string()),
+                value: Some(Value::String(redact_url_secrets(&fallback_cfg.url))),
+                field_type: Some("textbox".to_string()),
+            }],
+            capabilities: ProwlarrIndexerCapabilities {
+                limits_max: 250,
+                limits_default: 100,
+                categories: build_prowlarr_categories(&fallback_cfg.categories),
+                supports_raw_search: true,
+                search_params: vec!["q".into()],
+                tv_search_params: vec!["q".into(), "tvdbId".into(), "season".into(), "ep".into()],
+                movie_search_params: vec!["q".into(), "imdbId".into(), "tmdbId".into()],
+                music_search_params: vec!["q".into()],
+                book_search_params: vec!["q".into()],
+            },
+            sort_name: fallback_cfg.name.to_ascii_lowercase(),
+        }
     }
 
     pub async fn delete_indexer(&self, id_or_num: &str) -> bool {

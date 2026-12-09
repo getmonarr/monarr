@@ -9,11 +9,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-ab_glyph.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 futures.workspace = true
-hex.workspace = true
 image.workspace = true
 monarr-core.workspace = true
 monarr-db.workspace = true
@@ -25,8 +23,6 @@ reqwest.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_yaml_ng.workspace = true
-sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

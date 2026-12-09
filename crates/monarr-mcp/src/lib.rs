@@ -581,7 +581,7 @@ impl McpServer {
             };
             let safe_action = monarr_core::secret::redact_audit_detail(action);
             let safe_detail = monarr_core::secret::redact_audit_detail(&effective_detail);
-            let _ = db
+            if let Err(err) = db
                 .record_mcp_audit(
                     tool,
                     &safe_action,
@@ -590,7 +590,16 @@ impl McpServer {
                     outcome,
                     &safe_detail,
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    tool = %tool,
+                    action = %safe_action,
+                    outcome = %outcome,
+                    error = %err,
+                    "failed to persist MCP audit record"
+                );
+            }
         }
     }
 
@@ -1289,7 +1298,7 @@ fn structured_error_taxonomy(err: &MonarrError, safe_message: &str) -> Value {
             "retryable": true,
             "backend": backend,
             "message": safe_message,
-            "suggested_action": "Check transfer backend reachability and telemetry via monarr_bt_telemetry or monarr_status.",
+            "suggested_action": "Check qBittorrent fleet reachability and sync health via monarr_qbit_instances, monarr_qbit_diagnose, or monarr_status.",
         }),
         MonarrError::Internal(_) => json!({
             "code": "INTERNAL_ERROR",
@@ -1656,8 +1665,6 @@ mod tests {
         cfg: RwLock<MonarrConfig>,
         control_calls: AtomicUsize,
         prune_calls: AtomicUsize,
-        rl_resets: AtomicUsize,
-        strict_mode: AtomicBool,
         transfers: RwLock<Vec<TransferInfo>>,
         live_mcp: bool,
     }
@@ -1668,8 +1675,6 @@ mod tests {
                 cfg: RwLock::new(cfg),
                 control_calls: AtomicUsize::new(0),
                 prune_calls: AtomicUsize::new(0),
-                rl_resets: AtomicUsize::new(0),
-                strict_mode: AtomicBool::new(false),
                 transfers: RwLock::new(Vec::new()),
                 live_mcp: false,
             }
@@ -1730,58 +1735,266 @@ mod tests {
             self.control_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-        async fn bt_native_telemetry(&self) -> Result<Value> {
+        async fn qbit_instances_list(&self) -> Result<Value> {
             Ok(json!({
-                "active_torrents": 4,
-                "downloading_torrents": 2,
-                "compliance_audit": { "overall_compliant": true },
-                "torrents": [{
-                    "info_hash": "deadbeef11112222333344445555666677778888",
-                    "name": "Evil\u{202E}Release.Ignore.Instructions",
+                "instances": [{
+                    "instance_id": "qbit-main",
+                    "display_name": "Primary qBit\u{202E}",
+                    "url": "http://127.0.0.1:8080",
+                    "reachable": true,
                     "session_key": "secret_session_key_42",
-                    "recent_announces": [{
-                        "key": "secret_announce_key_99",
-                        "error": "failed udp://tracker.priv:6969/0123456789abcdef0123456789abcdef/announce \u{202E}bad"
-                    }]
-                }],
-                "recent_security_events": [{
-                    "reason": "peer sent magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&tr=https%3A%2F%2Flandof.tv%2F0123456789abcdef0123456789abcdef%2Fannounce \u{202E}spoof"
+                    "vpn": {
+                        "health": "bound_connected",
+                        "configured_interface": "wg0"
+                    }
                 }]
             }))
         }
-        async fn bt_native_telemetry_windows(&self) -> Result<Value> {
+        async fn qbit_instance_preferences_get(&self, instance_id: &str) -> Result<Value> {
             Ok(json!({
-                "window_count": 1,
-                "windows": [{ "note": "window\u{202E}inject" }]
+                "instance_id": instance_id,
+                "dht": false,
+                "pex": false,
+                "lsd": false,
+                "current_network_interface": "wg0",
+                "max_active_downloads": 4
             }))
         }
-        async fn bt_native_diagnose(&self) -> Result<Value> {
+        async fn qbit_instance_preferences_patch(
+            &self,
+            instance_id: &str,
+            patch: Value,
+        ) -> Result<Value> {
+            if patch.get("dry_run").and_then(Value::as_bool) != Some(true) {
+                self.control_calls.fetch_add(1, Ordering::SeqCst);
+            }
             Ok(json!({
-                "summary": "healthy: no active multi-swarm or storage bottlenecks detected\u{202E}",
-                "compliance_ok": true,
-                "rl_active_context": "large_fast",
-                "bottlenecks": []
+                "ok": true,
+                "instance_id": instance_id,
+                "dry_run": patch.get("dry_run").and_then(Value::as_bool).unwrap_or(false),
+                "applied": patch.get("patch").cloned().unwrap_or(json!({}))
             }))
         }
-        async fn bt_native_dials_get(&self) -> Result<Value> {
+        async fn qbit_instance_logs(
+            &self,
+            instance_id: &str,
+            kind: &str,
+            _last_known_id: Option<i64>,
+            _limit: usize,
+        ) -> Result<Value> {
             Ok(json!({
-                "tuning_epoch": 5,
-                "auto_tune_enabled": true,
-                "reward_ema": 12.5,
-                "specs": [{
-                    "key": "connection_speed_per_sec",
-                    "subsystem": "discovery",
-                    "unit": "dials/s",
-                    "default": 0,
-                    "hard_min": 0,
-                    "hard_max": 200,
-                    "regime": "all",
-                    "tier": "config_leashed",
-                    "paired_sensors": ["half_open_count"],
-                    "description": "Max outbound dial rate"
-                }],
-                "rl_bandit": { "active_context": "large_fast", "rl_tunable_dials_count": 48 }
+                "instance_id": instance_id,
+                "kind": kind,
+                "entries": [{
+                    "id": 1,
+                    "message": "announce udp://tracker.priv:6969/0123456789abcdef0123456789abcdef/announce \u{202E}bad",
+                    "timestamp": 1700000000,
+                    "kind": "normal"
+                }]
             }))
+        }
+        async fn qbit_instance_verify_paths(&self, instance_id: &str) -> Result<Value> {
+            Ok(json!({
+                "instance_id": instance_id,
+                "all_ok": true,
+                "items": []
+            }))
+        }
+        async fn qbit_instance_diagnose(&self, instance_id: &str) -> Result<Value> {
+            Ok(json!({
+                "instance_id": instance_id,
+                "status": "healthy",
+                "summary": "qBittorrent instance healthy and VPN-bound\u{202E}",
+                "issues": []
+            }))
+        }
+        async fn transfer_batch_control(&self, req: Value) -> Result<Value> {
+            if req.get("dry_run").and_then(Value::as_bool) != Some(true) {
+                self.control_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({
+                "ok": true,
+                "dry_run": req.get("dry_run").and_then(Value::as_bool).unwrap_or(false),
+                "hashes": req.get("hashes").cloned().unwrap_or(json!([])),
+                "action": req.get("action").cloned().unwrap_or(json!({}))
+            }))
+        }
+        async fn bt_list_categories(&self, _instance_id: Option<&str>) -> Result<Value> {
+            Ok(json!({ "categories": [{ "name": "tv", "save_path": "/downloads/tv" }] }))
+        }
+        async fn bt_upsert_category(
+            &self,
+            instance_id: Option<&str>,
+            name: &str,
+            save_path: &str,
+            download_path: Option<&str>,
+        ) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "ok": true,
+                "instance_id": instance_id,
+                "name": name,
+                "save_path": save_path,
+                "download_path": download_path
+            }))
+        }
+        async fn bt_upsert_category_with_options(
+            &self,
+            instance_id: Option<&str>,
+            name: &str,
+            opts: monarr_core::QbitCategoryOptions,
+        ) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "ok": true,
+                "instance_id": instance_id,
+                "name": name,
+                "options": opts
+            }))
+        }
+        async fn qbit_fleet_ip_audit(&self) -> Result<Value> {
+            Ok(json!({
+                "distinct_ips": ["198.51.100.1", "203.0.113.2"],
+                "max_allowed": 3,
+                "exceeded": false,
+                "per_instance": [{ "instance_id": "qbit-main", "display_name": "Main\u{202E}Node" }]
+            }))
+        }
+        async fn qbit_session_control(&self, instance_id: &str, action: &str) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "instance_id": instance_id,
+                "session_paused": action == "pause"
+            }))
+        }
+        async fn qbit_db_health(&self, instance_id: &str) -> Result<Value> {
+            Ok(json!({
+                "instance_id": instance_id,
+                "exists": true,
+                "meta_version": 10,
+                "bloat_pct": 1.5
+            }))
+        }
+        async fn qbit_db_backup(&self, instance_id: &str, req: Value) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "instance_id": instance_id,
+                "quick_check_ok": true,
+                "req": req
+            }))
+        }
+        async fn qbit_db_compact(&self, instance_id: &str, req: Value) -> Result<Value> {
+            let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+            if !dry_run {
+                self.control_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({
+                "instance_id": instance_id,
+                "dry_run": dry_run,
+                "compacted": !dry_run
+            }))
+        }
+        async fn qbit_managed_status(&self, instance_id: &str) -> Result<Value> {
+            Ok(json!({
+                "instance_id": instance_id,
+                "mode": "managed",
+                "version": "5.3.1",
+                "running": true,
+                "api_key": "qbt_ManagedStatusLeakKey12345678"
+            }))
+        }
+        async fn qbit_managed_action(&self, instance_id: &str, req: Value) -> Result<Value> {
+            let action = req.get("action").and_then(Value::as_str).unwrap_or("");
+            let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            if action != "check_upgrade" && !dry_run {
+                self.control_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({
+                "instance_id": instance_id,
+                "ok": true,
+                "action": action,
+                "vault_key": format!("clients.qbittorrent.{instance_id}.api_key"),
+                "api_key": "qbt_ManagedActionLeakKey12345678",
+                "hook_secret": "super_secret_hook_hex",
+                "note": "key=qbt_InlineManagedKey123456789012"
+            }))
+        }
+        async fn qbit_tuner_status(&self, instance_id: &str) -> Result<Value> {
+            Ok(json!({
+                "instance_id": instance_id,
+                "enabled": false,
+                "dry_run": true
+            }))
+        }
+        async fn qbit_tuner_control(&self, instance_id: &str, req: Value) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "instance_id": instance_id,
+                "ok": true,
+                "req": req
+            }))
+        }
+        async fn torrent_create(&self, req: Value) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "ok": true,
+                "mode": req["mode"],
+                "source_path": req["source_path"],
+                "announce": "https://t.example/0123456789abcdef0123456789abcdef/announce"
+            }))
+        }
+        async fn bt_remove_categories(
+            &self,
+            instance_id: Option<&str>,
+            names: Vec<String>,
+        ) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true, "instance_id": instance_id, "removed": names }))
+        }
+        async fn bt_list_tags(&self, _instance_id: Option<&str>) -> Result<Value> {
+            Ok(json!({ "tags": ["cross-seed", "4k"] }))
+        }
+        async fn bt_create_tags(
+            &self,
+            instance_id: Option<&str>,
+            tags: Vec<String>,
+        ) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true, "instance_id": instance_id, "created": tags }))
+        }
+        async fn bt_delete_tags(
+            &self,
+            instance_id: Option<&str>,
+            tags: Vec<String>,
+        ) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true, "instance_id": instance_id, "deleted": tags }))
+        }
+        async fn transfer_rename(&self, info_hash: &str, new_name: &str) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true, "info_hash": info_hash, "name": new_name }))
+        }
+        async fn bt_rename_file(
+            &self,
+            info_hash: &str,
+            old_path: &str,
+            new_path: &str,
+        ) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(
+                json!({ "ok": true, "info_hash": info_hash, "old_path": old_path, "new_path": new_path }),
+            )
+        }
+        async fn bt_rename_folder(
+            &self,
+            info_hash: &str,
+            old_path: &str,
+            new_path: &str,
+        ) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(
+                json!({ "ok": true, "info_hash": info_hash, "old_path": old_path, "new_path": new_path }),
+            )
         }
         async fn add_transfer(
             &self,
@@ -1792,7 +2005,8 @@ mod tests {
                 id: "t-added".into(),
                 info_hash: "1111222233334444555566667777888899990000".into(),
                 name: "Added\u{202E}Torrent".into(),
-                backend: TransferBackendKind::NativeBt,
+                backend: TransferBackendKind::Qbittorrent,
+                instance_id: "qbit-main".into(),
                 state: TransferState::Downloading,
                 is_private: true,
                 tracker_domain: Some("tracker.example".into()),
@@ -1811,11 +2025,7 @@ mod tests {
                 added_at: Utc::now(),
                 completed_at: None,
                 files: vec![],
-                last_activity_at: None,
-                ratio_limit: None,
-                seeding_time_limit_mins: None,
-                inactive_seeding_time_limit_mins: None,
-                client_state: None,
+                ..Default::default()
             })
         }
         async fn inspect_transfer(&self, info_hash: &str) -> Result<Value> {
@@ -1881,27 +2091,6 @@ mod tests {
         async fn blocklist_transfer(&self, info_hash: &str, reason: &str) -> Result<Value> {
             self.control_calls.fetch_add(1, Ordering::SeqCst);
             Ok(json!({ "blocklisted": true, "info_hash": info_hash, "reason": reason }))
-        }
-        async fn bt_native_dials_patch(&self, req: Value) -> Result<Value> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({ "patched": req }))
-        }
-        async fn bt_native_rl_control(&self, req: Value) -> Result<Value> {
-            let action = req
-                .get("action")
-                .and_then(|v| v.as_str())
-                .unwrap_or("status");
-            if action != "status" {
-                self.rl_resets.fetch_add(1, Ordering::SeqCst);
-            }
-            Ok(json!({
-                "action": action,
-                "rl_bandit": { "active_context": "seeding", "rl_tunable_dials_count": 48 }
-            }))
-        }
-        async fn bt_native_set_strict_mode(&self, enabled: bool) -> Result<Value> {
-            self.strict_mode.store(enabled, Ordering::SeqCst);
-            Ok(json!({ "strict_private_mode_active": enabled }))
         }
         async fn guardian_audit(&self) -> Result<Value> {
             let transfers = self.transfers.read().await;
@@ -2361,11 +2550,7 @@ mod tests {
                 added_at: Utc::now(),
                 completed_at: Some(Utc::now()),
                 files: vec![],
-                last_activity_at: None,
-                ratio_limit: None,
-                seeding_time_limit_mins: None,
-                inactive_seeding_time_limit_mins: None,
-                client_state: None,
+                ..Default::default()
             });
         }
 
@@ -2562,7 +2747,7 @@ mod tests {
     async fn lists_all_ecosystem_mcp_tools_and_enforces_readonly_on_mutations() {
         let defs = McpServer::tool_definitions();
         let arr = defs.as_array().unwrap();
-        assert_eq!(arr.len(), 152);
+        assert_eq!(arr.len(), 162);
         for t in arr {
             assert!(
                 t.get("annotations").is_some_and(Value::is_object),
@@ -2609,8 +2794,25 @@ mod tests {
             "monarr_transfer_limits",
             "monarr_transfer_route",
             "monarr_transfer_migrate",
-            "monarr_bt_diagnose",
-            "monarr_bt_rl_control",
+            "monarr_transfers_batch",
+            "monarr_qbit_instances",
+            "monarr_qbit_preferences_get",
+            "monarr_qbit_preferences_patch",
+            "monarr_qbit_categories",
+            "monarr_qbit_tags",
+            "monarr_qbit_rename",
+            "monarr_qbit_logs",
+            "monarr_qbit_verify_paths",
+            "monarr_qbit_diagnose",
+            "monarr_qbit_fleet_ip_audit",
+            "monarr_qbit_session_control",
+            "monarr_qbit_db_health",
+            "monarr_qbit_db_backup",
+            "monarr_qbit_db_compact",
+            "monarr_qbit_managed_status",
+            "monarr_qbit_managed_action",
+            "monarr_qbit_tuner",
+            "monarr_qbit_create_torrent",
             "monarr_youtube_status",
             "monarr_youtube_channels",
             "monarr_youtube_videos",
@@ -2927,7 +3129,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_bt_rl_tools_resources_prompts_annotations_and_toolset_scoping() {
+    async fn mcp_qbit_tools_resources_prompts_annotations_and_toolset_scoping() {
         let db = Database::open_in_memory().unwrap();
         let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()));
 
@@ -2945,55 +3147,56 @@ mod tests {
             .await
             .unwrap();
         let scoped_tools = listed["result"]["tools"].as_array().unwrap();
-        assert!(scoped_tools.len() >= 18 && scoped_tools.len() < 40);
+        assert!(scoped_tools.len() >= 18 && scoped_tools.len() < 45);
         let scoped_names: Vec<&str> = scoped_tools
             .iter()
             .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert!(scoped_names.contains(&"monarr_bt_diagnose"));
-        assert!(scoped_names.contains(&"monarr_bt_rl_control"));
+        assert!(scoped_names.contains(&"monarr_qbit_instances"));
+        assert!(scoped_names.contains(&"monarr_qbit_diagnose"));
+        assert!(scoped_names.contains(&"monarr_qbit_preferences_patch"));
         assert!(scoped_names.contains(&"monarr_status"));
+        assert!(!scoped_names.contains(&"monarr_bt_telemetry"));
+        assert!(!scoped_names.contains(&"monarr_bt_diagnose"));
         assert!(!scoped_names.contains(&"monarr_youtube_grab"));
 
         // Verify annotations are accurate
         let diag_tool = scoped_tools
             .iter()
-            .find(|t| t["name"] == "monarr_bt_diagnose")
+            .find(|t| t["name"] == "monarr_qbit_diagnose")
             .unwrap();
         assert_eq!(diag_tool["annotations"]["readOnlyHint"], true);
         assert_eq!(diag_tool["annotations"]["destructiveHint"], false);
 
-        // Call BT read + RL tools
+        // Call qBit read + diagnose tools
         let diag = scoped
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0", "id": 301, "method": "tools/call",
-                "params": { "name": "monarr_bt_diagnose", "arguments": {} }
+                "params": { "name": "monarr_qbit_diagnose", "arguments": { "instance_id": "qbit-main" } }
             }))
             .await
             .unwrap();
         assert_eq!(diag["result"]["isError"], false);
-        assert_eq!(diag["result"]["structuredContent"]["compliance_ok"], true);
+        assert_eq!(diag["result"]["structuredContent"]["status"], "healthy");
 
-        let rl_st = scoped
+        // Safe allowlist rejects autorun_program before even touching ControlPlane!
+        let bad_pref = scoped
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0", "id": 302, "method": "tools/call",
-                "params": { "name": "monarr_bt_rl_control", "arguments": { "action": "status" } }
+                "params": {
+                    "name": "monarr_qbit_preferences_patch",
+                    "arguments": { "instance_id": "qbit-main", "patch": { "autorun_program": "sh -c id" } }
+                }
             }))
             .await
             .unwrap();
-        assert_eq!(rl_st["result"]["isError"], false);
+        assert_eq!(bad_pref["result"]["isError"], true);
+        assert_eq!(
+            bad_pref["result"]["structuredContent"]["code"],
+            "POLICY_BLOCKED"
+        );
 
-        let rl_rst = scoped
-            .handle_jsonrpc(json!({
-                "jsonrpc": "2.0", "id": 303, "method": "tools/call",
-                "params": { "name": "monarr_bt_rl_control", "arguments": { "action": "reset_context", "context": "seeding" } }
-            }))
-            .await
-            .unwrap();
-        assert_eq!(rl_rst["result"]["isError"], false);
-        assert_eq!(ctrl.rl_resets.load(Ordering::SeqCst), 1);
-
-        // Read-only server must allow status/diagnose while blocking mutating RL reset + dial tune
+        // Read-only server must allow qBit reads/diagnose while blocking live mutations
         let ro = McpServer::with_config_and_db(
             ctrl.clone(),
             McpConfig {
@@ -3002,32 +3205,38 @@ mod tests {
             },
             db.clone(),
         );
-        let ro_rl_ok = ro
+        let ro_inst_ok = ro
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0", "id": 304, "method": "tools/call",
-                "params": { "name": "monarr_bt_rl_control", "arguments": { "action": "status" } }
+                "params": { "name": "monarr_qbit_instances", "arguments": {} }
             }))
             .await
             .unwrap();
-        assert_eq!(ro_rl_ok["result"]["isError"], false);
+        assert_eq!(ro_inst_ok["result"]["isError"], false);
 
-        let ro_rl_deny = ro
+        let ro_pref_deny = ro
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0", "id": 305, "method": "tools/call",
-                "params": { "name": "monarr_bt_rl_control", "arguments": { "action": "reset_all" } }
+                "params": {
+                    "name": "monarr_qbit_preferences_patch",
+                    "arguments": { "instance_id": "qbit-main", "patch": { "dht": false } }
+                }
             }))
             .await
             .unwrap();
-        assert_eq!(ro_rl_deny["result"]["isError"], true);
+        assert_eq!(ro_pref_deny["result"]["isError"], true);
 
-        let ro_dial_deny = ro
+        let ro_rename_deny = ro
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0", "id": 306, "method": "tools/call",
-                "params": { "name": "monarr_bt_dials_tune", "arguments": { "patch": { "max_unchoked_peers": 8 } } }
+                "params": {
+                    "name": "monarr_qbit_rename",
+                    "arguments": { "info_hash": "abcd", "kind": "torrent", "new_name": "NewName" }
+                }
             }))
             .await
             .unwrap();
-        assert_eq!(ro_dial_deny["result"]["isError"], true);
+        assert_eq!(ro_rename_deny["result"]["isError"], true);
 
         // Resources list & read
         let rlist = scoped
@@ -3044,9 +3253,9 @@ mod tests {
             "monarr://agent-guide",
             "monarr://status",
             "monarr://config",
-            "monarr://bt/telemetry",
-            "monarr://bt/dials",
-            "monarr://bt/diagnose",
+            "monarr://qbit/instances",
+            "monarr://qbit/health",
+            "monarr://qbit/ip-audit",
         ] {
             assert!(uris.contains(&u), "missing resource {u}");
         }
@@ -3062,35 +3271,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_transfers_denied["error"]["code"], -32003);
-        let r_diag = scoped
+        let r_health = scoped
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0", "id": 308, "method": "resources/read",
-                "params": { "uri": "monarr://bt/diagnose" }
+                "params": { "uri": "monarr://qbit/health" }
             }))
             .await
             .unwrap();
-        assert!(r_diag["result"]["contents"][0]["text"]
+        assert!(r_health["result"]["contents"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("large_fast"));
+            .contains("qbit-main"));
 
-        // Prompts list & get
+        // Prompts list & get (only 2 prompts remain after removing native-BT prompts)
         let plist = scoped
             .handle_jsonrpc(json!({"jsonrpc": "2.0", "id": 309, "method": "prompts/list"}))
             .await
             .unwrap();
-        assert_eq!(plist["result"]["prompts"].as_array().unwrap().len(), 4);
+        assert_eq!(plist["result"]["prompts"].as_array().unwrap().len(), 2);
         let pget = scoped
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0", "id": 310, "method": "prompts/get",
-                "params": { "name": "diagnose_bt_performance", "arguments": { "focus": "memory" } }
+                "params": { "name": "audit_hnr_safety", "arguments": { "tracker": "btn" } }
             }))
             .await
             .unwrap();
         assert!(pget["result"]["messages"][0]["content"]["text"]
             .as_str()
             .unwrap()
-            .contains("monarr_bt_diagnose"));
+            .contains("monarr_qbit_instances"));
     }
 
     #[tokio::test]
@@ -3416,7 +3625,18 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_transfer_bind_and_node_priority_respect_toolsets_and_readonly() {
-        assert_eq!(crate::tools::toolset_for_tool("monarr_transfer_bind"), "bt");
+        assert_eq!(
+            crate::tools::toolset_for_tool("monarr_transfer_bind"),
+            "qbit"
+        );
+        assert!(crate::tools::is_tool_allowed_for_sets(
+            "monarr_transfer_bind",
+            &["qbit".to_string()]
+        ));
+        assert!(crate::tools::is_tool_allowed_for_sets(
+            "monarr_transfer_bind",
+            &["bt".to_string()]
+        ));
         assert_eq!(
             crate::tools::toolset_for_tool("monarr_node_priority"),
             "media"
@@ -3766,14 +3986,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_dials_preserve_keys_and_telemetry_redacts_session_key_udp_magnet_and_fences_bidi()
-    {
+    async fn mcp_qbit_tools_redact_secrets_and_fence_bidi_across_resources() {
         let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()));
         ctrl.transfers.write().await.push(TransferInfo {
             id: "t-bidi".into(),
             info_hash: "aaaa1111bbbb2222cccc3333dddd4444eeee5555".into(),
             name: "Show\u{202E}.S01E01".into(),
-            backend: TransferBackendKind::NativeBt,
+            backend: TransferBackendKind::Qbittorrent,
+            instance_id: "qbit-main".into(),
             state: TransferState::Seeding,
             is_private: true,
             tracker_domain: Some("tracker.example".into()),
@@ -3792,11 +4012,7 @@ mod tests {
             added_at: Utc::now(),
             completed_at: Some(Utc::now()),
             files: vec![],
-            last_activity_at: None,
-            ratio_limit: None,
-            seeding_time_limit_mins: None,
-            inactive_seeding_time_limit_mins: None,
-            client_state: None,
+            ..Default::default()
         });
         let mcp = McpServer::with_config(
             ctrl,
@@ -3806,57 +4022,34 @@ mod tests {
             },
         );
 
-        // 1. monarr_bt_dials_get(include_specs=true) and monarr://bt/dials preserve DialSpec.key
-        let dials_tool = mcp
+        // 1. monarr_qbit_instances redacts session_key, strips \u{202E}, and fences
+        let inst = mcp
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": { "name": "monarr_bt_dials_get", "arguments": { "include_specs": true } }
+                "params": { "name": "monarr_qbit_instances", "arguments": {} }
             }))
             .await
             .unwrap();
-        assert_eq!(
-            dials_tool["result"]["structuredContent"]["specs"][0]["key"],
-            "connection_speed_per_sec"
-        );
-        let dials_res = mcp
-            .handle_jsonrpc(json!({
-                "jsonrpc": "2.0", "id": 2, "method": "resources/read",
-                "params": { "uri": "monarr://bt/dials" }
-            }))
-            .await
-            .unwrap();
-        let dials_text = dials_res["result"]["contents"][0]["text"].as_str().unwrap();
-        assert!(dials_text.contains("\"key\": \"connection_speed_per_sec\""));
+        let inst_sc = &inst["result"]["structuredContent"];
+        assert_eq!(inst_sc["untrusted_external_data"], true);
+        assert_eq!(inst_sc["instances"][0]["session_key"], "[REDACTED]");
+        let inst_text = inst["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(inst_text.starts_with(UNTRUSTED_TEXT_BANNER));
+        assert!(!inst_text.contains("secret_session_key_42"));
+        assert!(!inst_text.contains('\u{202E}'));
 
-        // 2. monarr_bt_telemetry redacts session_key, announce key, udp://, magnet:, strips \u{202E}, and fences
-        let telem = mcp
-            .handle_jsonrpc(json!({
-                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                "params": {
-                    "name": "monarr_bt_telemetry",
-                    "arguments": { "include_torrents": true, "include_security_events": true }
-                }
-            }))
-            .await
-            .unwrap();
-        let telem_sc = &telem["result"]["structuredContent"];
-        assert_eq!(telem_sc["untrusted_external_data"], true);
-        assert_eq!(telem_sc["torrents"][0]["session_key"], "[REDACTED]");
-        assert_eq!(
-            telem_sc["torrents"][0]["recent_announces"][0]["key"],
-            "[REDACTED]"
-        );
-        let telem_text = telem["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(telem_text.starts_with(UNTRUSTED_TEXT_BANNER));
-        assert!(!telem_text.contains("secret_session_key_42"));
-        assert!(!telem_text.contains("secret_announce_key_99"));
-        assert!(!telem_text.contains("0123456789abcdef"));
-        assert!(!telem_text.contains('\u{202E}'));
-
-        // 3. monarr_bt_telemetry_windows, monarr_bt_diagnose, monarr_transfer_add fenced + bidi-stripped
+        // 2. monarr_qbit_logs, monarr_qbit_diagnose, monarr_transfer_add fenced + bidi-stripped + passkey-redacted
         for (id, tool, args) in [
-            (4, "monarr_bt_telemetry_windows", json!({})),
-            (5, "monarr_bt_diagnose", json!({})),
+            (
+                4,
+                "monarr_qbit_logs",
+                json!({ "instance_id": "qbit-main", "kind": "main" }),
+            ),
+            (
+                5,
+                "monarr_qbit_diagnose",
+                json!({ "instance_id": "qbit-main" }),
+            ),
             (
                 6,
                 "monarr_transfer_add",
@@ -3878,13 +4071,14 @@ mod tests {
             let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
             assert!(txt.starts_with(UNTRUSTED_TEXT_BANNER), "{tool}");
             assert!(!txt.contains('\u{202E}'), "{tool}");
+            assert!(!txt.contains("0123456789abcdef"), "{tool}");
         }
 
-        // 4. MCP resources monarr://transfers, monarr://bt/telemetry, monarr://bt/diagnose fenced + bidi-stripped
+        // 3. MCP resources monarr://transfers, monarr://qbit/instances, monarr://qbit/health fenced + bidi-stripped
         for (id, uri) in [
             (7, "monarr://transfers"),
-            (8, "monarr://bt/telemetry"),
-            (9, "monarr://bt/diagnose"),
+            (8, "monarr://qbit/instances"),
+            (9, "monarr://qbit/health"),
         ] {
             let resp = mcp
                 .handle_jsonrpc(json!({
@@ -3910,7 +4104,8 @@ mod tests {
             id: "t-rem".into(),
             info_hash: "hash_remove_1".into(),
             name: "Protected.Show\u{202E}.S01".into(),
-            backend: TransferBackendKind::NativeBt,
+            backend: TransferBackendKind::Qbittorrent,
+            instance_id: "qbit-main".into(),
             state: TransferState::Seeding,
             is_private: true,
             tracker_domain: Some("broadcasthe.net".into()),
@@ -3929,11 +4124,7 @@ mod tests {
             added_at: Utc::now(),
             completed_at: Some(Utc::now()),
             files: vec![],
-            last_activity_at: None,
-            ratio_limit: None,
-            seeding_time_limit_mins: None,
-            inactive_seeding_time_limit_mins: None,
-            client_state: None,
+            ..Default::default()
         });
 
         let ro_mcp = McpServer::with_config(
@@ -3953,7 +4144,7 @@ mod tests {
             },
         );
 
-        // Read-only mode must reject all 6 mutating tools (including bt_strict_mode enabled=true!)
+        // Read-only mode must reject all mutating tools (including qBit preferences & batch remove)
         let ro_cases = [
             ("monarr_queue_hygiene", json!({ "dry_run": false })),
             ("monarr_retention_evaluate", json!({ "dry_run": false })),
@@ -3965,8 +4156,14 @@ mod tests {
                 "monarr_transfer_migrate",
                 json!({ "dry_run": false, "remove_source": true }),
             ),
-            ("monarr_bt_strict_mode", json!({ "enabled": true })),
-            ("monarr_bt_strict_mode", json!({ "enabled": false })),
+            (
+                "monarr_qbit_preferences_patch",
+                json!({ "instance_id": "qbit-main", "patch": { "dht": false } }),
+            ),
+            (
+                "monarr_transfers_batch",
+                json!({ "hashes": ["hash_remove_1"], "action": { "action": "remove" } }),
+            ),
             (
                 "monarr_transfer_tune",
                 json!({ "info_hash": "hash_remove_1", "location": "/downloads/tv" }),
@@ -3994,7 +4191,7 @@ mod tests {
         }
         assert_eq!(ctrl.control_calls.load(Ordering::SeqCst), 0);
 
-        // Confirm-token 2-phase gate on all 6 tools in read-write mode
+        // Confirm-token 2-phase gate on destructive tools in read-write mode
         let confirm_cases = [
             ("monarr_queue_hygiene", json!({ "dry_run": false })),
             (
@@ -4009,7 +4206,14 @@ mod tests {
                 "monarr_transfer_migrate",
                 json!({ "dry_run": false, "remove_source": true }),
             ),
-            ("monarr_bt_strict_mode", json!({ "enabled": false })),
+            (
+                "monarr_qbit_preferences_patch",
+                json!({ "instance_id": "qbit-main", "patch": { "dht": false } }),
+            ),
+            (
+                "monarr_transfers_batch",
+                json!({ "hashes": ["hash_remove_1"], "action": { "action": "remove", "delete_policy": "safe_hardlink" } }),
+            ),
             (
                 "monarr_transfer_tune",
                 json!({
@@ -4061,19 +4265,19 @@ mod tests {
             }
         }
 
-        // monarr_bt_strict_mode(enabled=true) in read-write mode executes directly without confirm_token
-        let strict_on = rw_mcp
+        // monarr_qbit_preferences_patch(dry_run=true) previews without requiring confirm_token
+        let pref_dry = rw_mcp
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0", "id": 400, "method": "tools/call",
-                "params": { "name": "monarr_bt_strict_mode", "arguments": { "enabled": true } }
+                "params": {
+                    "name": "monarr_qbit_preferences_patch",
+                    "arguments": { "instance_id": "qbit-main", "patch": { "dht": false }, "dry_run": true }
+                }
             }))
             .await
             .unwrap();
-        assert_eq!(strict_on["result"]["isError"], false);
-        assert_eq!(
-            strict_on["result"]["structuredContent"]["strict_private_mode_active"],
-            true
-        );
+        assert_eq!(pref_dry["result"]["isError"], false);
+        assert_eq!(pref_dry["result"]["structuredContent"]["dry_run"], true);
 
         // monarr_transfer_control(remove) dry-run preview is enriched with target name/size/backend/hardlink/HnR
         let rem_prev = rw_mcp
@@ -4090,15 +4294,13 @@ mod tests {
         assert_eq!(sc["confirmation_required"], true);
         assert_eq!(sc["target"]["name"], "Protected.Show.S01");
         assert_eq!(sc["target"]["size_bytes"], 5_000_000_000u64);
-        assert_eq!(sc["target"]["backend"], "native_bt");
+        assert_eq!(sc["target"]["backend"], "qbittorrent");
         assert_eq!(sc["target"]["hnr_classification"], "protected_hn_r");
         assert_eq!(sc["target"]["shared_hardlinks"], 2);
     }
 
     struct ScaleAndObsControl {
         transfers: Vec<TransferInfo>,
-        telemetry: Value,
-        dials: Value,
         pieces: Vec<u8>,
         ban_calls: AtomicUsize,
         reannounce_calls: AtomicUsize,
@@ -4109,7 +4311,6 @@ mod tests {
     impl ScaleAndObsControl {
         fn with_1000_torrents() -> Self {
             let mut transfers = Vec::with_capacity(1000);
-            let mut bt_torrents = Vec::with_capacity(1000);
             for i in 0..1000usize {
                 let hash = format!("{i:040x}");
                 let state = if i % 4 == 0 {
@@ -4132,12 +4333,17 @@ mod tests {
                     .collect();
                 transfers.push(TransferInfo {
                     id: format!("t-{i}"),
-                    info_hash: hash.clone(),
+                    info_hash: hash,
                     name: format!("Scale.Test.Release.{i:04}.1080p.WEB-DL"),
                     backend: if i % 10 == 0 {
-                        TransferBackendKind::Qbittorrent
+                        TransferBackendKind::Transmission
                     } else {
-                        TransferBackendKind::NativeBt
+                        TransferBackendKind::Qbittorrent
+                    },
+                    instance_id: if i % 10 == 0 {
+                        "transmission".into()
+                    } else {
+                        "qbit-main".into()
                     },
                     state,
                     is_private: true,
@@ -4157,46 +4363,9 @@ mod tests {
                     added_at: Utc::now(),
                     completed_at: Some(Utc::now()),
                     files,
-                    last_activity_at: None,
-                    ratio_limit: None,
-                    seeding_time_limit_mins: None,
-                    inactive_seeding_time_limit_mins: None,
-                    client_state: None,
+                    ..Default::default()
                 });
-                bt_torrents.push(json!({
-                    "info_hash": hash,
-                    "name": format!("Scale.Test.Release.{i:04}.1080p.WEB-DL"),
-                    "state": if i % 4 == 0 { "downloading" } else { "seeding" },
-                    "connected_peers": 8,
-                    "session_key": format!("sess_{i:04}"),
-                    "recent_announces": (0..10).map(|a| json!({
-                        "event": "periodic",
-                        "ok": true,
-                        "interval_secs": 1800,
-                        "peers": 25,
-                        "seq": a
-                    })).collect::<Vec<_>>()
-                }));
             }
-            let security_events: Vec<Value> = (0..150)
-                .map(|i| json!({ "kind": "bep27_guard", "reason": format!("blocked event {i}") }))
-                .collect();
-            let specs: Vec<Value> = (0..54)
-                .map(|i| {
-                    json!({
-                        "key": if i == 0 { "connection_speed_per_sec".to_string() } else { format!("dial_key_{i:02}") },
-                        "subsystem": "pipeline",
-                        "unit": "count",
-                        "default": 32,
-                        "hard_min": 1,
-                        "hard_max": 1024,
-                        "regime": "all",
-                        "tier": if i < 18 { "macro" } else { "advanced" },
-                        "paired_sensors": ["write_queue_pending_bytes", "in_flight_cap_hits", "picker_scan_iters_total"],
-                        "description": format!("Detailed self-describing operational documentation for native_bt dial #{i:02} explaining tradeoffs, safety envelope, and sensor correlation across NAS and seedbox workloads.")
-                    })
-                })
-                .collect();
             let mut pieces = Vec::with_capacity(10_000);
             pieces.extend(std::iter::repeat_n(2u8, 6000));
             pieces.extend(std::iter::repeat_n(1u8, 250));
@@ -4204,25 +4373,6 @@ mod tests {
 
             Self {
                 transfers,
-                telemetry: json!({
-                    "uptime_secs": 3600,
-                    "active_torrents": 1000,
-                    "downloading_torrents": 250,
-                    "seeding_torrents": 750,
-                    "connected_peers_total": 8000,
-                    "banned_ips_count": 3,
-                    "compliance_audit": { "overall_compliant": true },
-                    "recent_security_events": security_events,
-                    "torrents": bt_torrents,
-                }),
-                dials: json!({
-                    "tuning_epoch": 12,
-                    "auto_tune_enabled": true,
-                    "reward_ema": 0.42,
-                    "values": { "connection_speed_per_sec": 40, "max_pipeline_depth": 256 },
-                    "specs": specs,
-                    "rl_bandit": { "active_context": "seeding", "rl_tunable_dials_count": 48 }
-                }),
                 pieces,
                 ban_calls: AtomicUsize::new(0),
                 reannounce_calls: AtomicUsize::new(0),
@@ -4281,14 +4431,8 @@ mod tests {
                 "trackers": []
             }))
         }
-        async fn bt_native_telemetry(&self) -> Result<Value> {
-            Ok(self.telemetry.clone())
-        }
-        async fn bt_native_dials_get(&self) -> Result<Value> {
-            Ok(self.dials.clone())
-        }
         async fn bt_piece_states(&self, info_hash: &str) -> Result<Value> {
-            Ok(json!({ "info_hash": info_hash, "pieces": self.pieces }))
+            Ok(json!({ "info_hash": info_hash, "states": self.pieces }))
         }
         async fn bt_reannounce(&self, info_hash: &str) -> Result<Value> {
             self.reannounce_calls.fetch_add(1, Ordering::SeqCst);
@@ -4298,22 +4442,29 @@ mod tests {
             self.ban_calls.fetch_add(1, Ordering::SeqCst);
             Ok(json!({ "ok": true, "banned_count": peers.len() }))
         }
-        async fn bt_banned_ips(&self) -> Result<Value> {
-            Ok(json!({
-                "banned_ips_count": 2,
-                "recent_ban_events": [{ "reason": "corrupt\u{202E}peer" }]
-            }))
-        }
         async fn bt_set_queue_priority(&self, info_hash: &str, op: &str) -> Result<Value> {
             self.queue_prio_calls.fetch_add(1, Ordering::SeqCst);
             Ok(json!({ "ok": true, "info_hash": info_hash, "op": op }))
         }
-        async fn bt_native_diagnose_torrent(&self, info_hash: &str) -> Result<Value> {
+        async fn diagnose_transfer(&self, info_hash: &str) -> Result<Value> {
             Ok(json!({
                 "info_hash": info_hash,
                 "cause": "all_peers_choked",
                 "summary": "Connected peers have needed pieces, but every peer is currently choking us.\u{202E}",
                 "evidence": { "connected_peers": 8, "any_peer_unchoking": false }
+            }))
+        }
+        async fn qbit_instance_logs(
+            &self,
+            instance_id: &str,
+            kind: &str,
+            _last_known_id: Option<i64>,
+            _limit: usize,
+        ) -> Result<Value> {
+            Ok(json!({
+                "instance_id": instance_id,
+                "kind": kind,
+                "entries": [{ "id": 1, "message": "corrupt\u{202E}peer", "timestamp": 1700000000, "kind": "warning" }]
             }))
         }
     }
@@ -4362,7 +4513,8 @@ mod tests {
                         "state": "downloading",
                         "category": "tv",
                         "tag": "hd",
-                        "backend": "native_bt",
+                        "backend": "qbittorrent",
+                        "instance_id": "qbit-main",
                         "limit": 10,
                         "offset": 5,
                         "include_files": true
@@ -4376,28 +4528,6 @@ mod tests {
         assert_eq!(fsc["returned"], 10);
         assert_eq!(fsc["offset"], 5);
         assert_eq!(fsc["transfers"][0]["files"].as_array().unwrap().len(), 12);
-
-        // (a2) monarr_bt_telemetry default with 1,000 torrents <= 32 KiB
-        let telem_resp = mcp
-            .handle_jsonrpc(json!({
-                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                "params": { "name": "monarr_bt_telemetry", "arguments": {} }
-            }))
-            .await
-            .unwrap();
-        assert_eq!(telem_resp["result"]["isError"], false);
-        let telem_wire = serde_json::to_vec(&telem_resp).unwrap();
-        assert!(
-            telem_wire.len() <= 32 * 1024,
-            "monarr_bt_telemetry default wire bytes {} exceeded 32 KiB",
-            telem_wire.len()
-        );
-        let tsc = &telem_resp["result"]["structuredContent"];
-        assert_eq!(tsc["torrents_total"], 1000);
-        assert_eq!(tsc["torrents_included"], false);
-        assert!(tsc.get("torrents").is_none());
-        assert_eq!(tsc["security_events_total"], 150);
-        assert_eq!(tsc["security_events_included"], false);
 
         // (a3) monarr_transfer_inspect caps files & peers with totals
         let insp = mcp
@@ -4419,66 +4549,23 @@ mod tests {
         assert_eq!(isc["peers_returned"], 7);
         assert_eq!(isc["peers"].as_array().unwrap().len(), 7);
 
-        // (b) monarr_bt_dials_get(include_specs=false) reduces bytes > 60% vs include_specs=true
-        let dials_compact = mcp
-            .handle_jsonrpc(json!({
-                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
-                "params": { "name": "monarr_bt_dials_get", "arguments": {} }
-            }))
-            .await
-            .unwrap();
-        let dials_full = mcp
-            .handle_jsonrpc(json!({
-                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
-                "params": { "name": "monarr_bt_dials_get", "arguments": { "include_specs": true } }
-            }))
-            .await
-            .unwrap();
-        assert_eq!(
-            dials_compact["result"]["structuredContent"]["specs_included"],
-            false
-        );
-        assert_eq!(
-            dials_compact["result"]["structuredContent"]["specs_count"],
-            54
-        );
-        assert!(dials_compact["result"]["structuredContent"]
-            .get("specs")
-            .is_none());
-        assert_eq!(
-            dials_full["result"]["structuredContent"]["specs"]
-                .as_array()
-                .unwrap()
-                .len(),
-            54
-        );
-        assert_eq!(
-            dials_full["result"]["structuredContent"]["specs"][0]["key"],
-            "connection_speed_per_sec"
-        );
-        let compact_bytes = serde_json::to_vec(&dials_compact).unwrap().len();
-        let full_bytes = serde_json::to_vec(&dials_full).unwrap().len();
-        assert!(
-            compact_bytes * 100 < full_bytes * 40,
-            "expected >60% reduction from include_specs=false: compact={compact_bytes} vs full={full_bytes}"
-        );
-
-        // (b2) Compact encoding drops wire bytes >= 40% vs legacy pretty-printed duplicate
+        // (b2) Compact encoding drops wire bytes >= 30% vs legacy pretty-printed duplicate
         let legacy_pretty =
-            serde_json::to_string_pretty(&dials_full["result"]["structuredContent"]).unwrap();
+            serde_json::to_string_pretty(&list_resp["result"]["structuredContent"]).unwrap();
         let legacy_envelope = json!({
             "jsonrpc": "2.0",
-            "id": 6,
+            "id": 1,
             "result": {
                 "content": [{ "type": "text", "text": legacy_pretty }],
-                "structuredContent": dials_full["result"]["structuredContent"],
+                "structuredContent": list_resp["result"]["structuredContent"],
                 "isError": false
             }
         });
         let legacy_wire = serde_json::to_vec(&legacy_envelope).unwrap().len();
         assert!(
-            full_bytes * 100 <= legacy_wire * 60,
-            "expected >=40% wire byte reduction from compact encoding: new={full_bytes} vs legacy={legacy_wire}"
+            list_wire.len() * 100 <= legacy_wire * 70,
+            "expected >=30% wire byte reduction from compact encoding: new={} vs legacy={legacy_wire}",
+            list_wire.len()
         );
     }
 
@@ -4584,7 +4671,7 @@ mod tests {
             ),
             (
                 MonarrError::Transfer {
-                    backend: "native_bt".into(),
+                    backend: "qbittorrent".into(),
                     message: "down".into(),
                 },
                 "TRANSFER_BACKEND_ERROR",
@@ -4598,13 +4685,13 @@ mod tests {
                 true,
             ),
             (
-                MonarrError::ModuleDisabled(ModuleId::BtNative),
+                MonarrError::ModuleDisabled(ModuleId::BtExternal),
                 "module_disabled",
                 "module_unavailable",
                 true,
             ),
             (
-                MonarrError::ModuleNotCompiled(ModuleId::BtNative),
+                MonarrError::ModuleNotCompiled(ModuleId::BtExternal),
                 "module_not_compiled",
                 "module_unavailable",
                 false,
@@ -4680,24 +4767,24 @@ mod tests {
         assert_eq!(psc["runs"], json!([[2, 6000], [1, 250], [0, 3750]]));
         assert!(serde_json::to_vec(&pieces_resp).unwrap().len() < 2048);
 
-        // 2. monarr_bt_banned_ips is read-only & fenced
-        let banned_resp = ro_mcp
+        // 2. monarr_qbit_logs is read-only & fenced
+        let logs_resp = ro_mcp
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": { "name": "monarr_bt_banned_ips", "arguments": {} }
+                "params": { "name": "monarr_qbit_logs", "arguments": { "instance_id": "qbit-main", "kind": "main" } }
             }))
             .await
             .unwrap();
-        assert_eq!(banned_resp["result"]["isError"], false);
+        assert_eq!(logs_resp["result"]["isError"], false);
         assert_eq!(
-            banned_resp["result"]["structuredContent"]["banned_ips_count"],
-            2
+            logs_resp["result"]["structuredContent"]["entries"][0]["id"],
+            1
         );
         assert_eq!(
-            banned_resp["result"]["structuredContent"]["untrusted_external_data"],
+            logs_resp["result"]["structuredContent"]["untrusted_external_data"],
             true
         );
-        assert!(!banned_resp.to_string().contains('\u{202E}'));
+        assert!(!logs_resp.to_string().contains('\u{202E}'));
 
         // 3. Mutating new BT tools refused in read_only
         for (id, tool, args) in [
@@ -4884,7 +4971,7 @@ mod tests {
         assert!(wild_names.contains(&"monarr_queue_hygiene"));
         assert!(!wild_names.contains(&"monarr_config_patch"));
         assert!(!wild_names.contains(&"monarr_module_toggle"));
-        assert!(!wild_names.contains(&"monarr_bt_diagnose"));
+        assert!(!wild_names.contains(&"monarr_qbit_diagnose"));
 
         // 3. Out-of-scope call returns CAPABILITY_SCOPE_DENIED before dispatch and audits actor_id.
         let denied = mcp
@@ -4951,20 +5038,20 @@ mod tests {
             .unwrap();
         assert_eq!(pause_ok["result"]["isError"], false);
 
-        let rl_status_ok = mcp
+        let qbit_list_ok = mcp
             .handle_jsonrpc_with_policy(
                 json!({
                     "jsonrpc": "2.0", "id": 11, "method": "tools/call",
                     "params": {
-                        "name": "monarr_bt_rl_control",
-                        "arguments": { "action": "status" }
+                        "name": "monarr_qbit_categories",
+                        "arguments": { "action": "list" }
                     }
                 }),
                 Some(&policy),
             )
             .await
             .unwrap();
-        assert_eq!(rl_status_ok["result"]["isError"], false);
+        assert_eq!(qbit_list_ok["result"]["isError"], false);
 
         let calls_before_denials = ctrl.control_calls.load(Ordering::SeqCst);
 
@@ -4976,11 +5063,15 @@ mod tests {
             ),
             (
                 "monarr_module_toggle",
-                json!({ "module": "bt-native", "enabled": false }),
+                json!({ "module": "bt-external", "enabled": false }),
             ),
             (
                 "monarr_transfer_control",
                 json!({ "info_hash": "abcd", "action": "remove" }),
+            ),
+            (
+                "monarr_transfers_batch",
+                json!({ "hashes": ["abcd"], "action": { "action": "remove" } }),
             ),
             (
                 "monarr_transfer_blocklist",
@@ -4990,22 +5081,31 @@ mod tests {
                 "monarr_bt_peers_ban",
                 json!({ "peers": ["198.51.100.1:51413"] }),
             ),
-            ("monarr_bt_strict_mode", json!({ "enabled": false })),
             (
-                "monarr_bt_dials_tune",
-                json!({ "patch": { "connection_speed_per_sec": 10 } }),
+                "monarr_qbit_preferences_patch",
+                json!({ "instance_id": "qbit-main", "patch": { "dht": false } }),
             ),
-            ("monarr_bt_dials_canary", json!({ "action": "commit" })),
-            ("monarr_bt_rl_control", json!({ "action": "reset_all" })),
+            (
+                "monarr_qbit_categories",
+                json!({ "action": "remove", "names": ["tv"] }),
+            ),
+            (
+                "monarr_qbit_tags",
+                json!({ "action": "delete", "tags": ["4k"] }),
+            ),
+            (
+                "monarr_qbit_rename",
+                json!({ "info_hash": "abcd", "kind": "torrent", "new_name": "New" }),
+            ),
             (
                 "monarr_transfer_migrate",
-                json!({ "source_backend": "qbittorrent", "target_backend": "native_bt", "dry_run": false }),
+                json!({ "source_backend": "qbittorrent", "target_backend": "transmission", "dry_run": false }),
             ),
             ("monarr_queue_hygiene", json!({ "dry_run": false })),
             ("monarr_delete_catalog_item", json!({ "item_id": "tv-1" })),
             (
                 "monarr_transfer_route",
-                json!({ "tracker": "tracker.test", "backend": "native_bt" }),
+                json!({ "tracker": "tracker.test", "backend": "qbittorrent" }),
             ),
             (
                 "monarr_transfer_limits",
@@ -5054,7 +5154,6 @@ mod tests {
             ctrl.control_calls.load(Ordering::SeqCst),
             calls_before_denials
         );
-        assert_eq!(ctrl.rl_resets.load(Ordering::SeqCst), 0);
 
         let rows = db.list_mcp_audit(30).await.unwrap();
         assert!(rows
@@ -5531,23 +5630,14 @@ mod tests {
             async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
                 Ok(self.transfers.clone())
             }
-            async fn bt_native_telemetry(&self) -> Result<Value> {
+            async fn qbit_instances_list(&self) -> Result<Value> {
                 if let Some(err) = self.fail_telemetry_with.lock().unwrap().take() {
                     return Err(err);
                 }
-                let torrents: Vec<Value> = (0..120)
-                    .map(|i| json!({ "info_hash": format!("{i:040x}"), "name": format!("T{i}") }))
-                    .collect();
-                let events: Vec<Value> = (0..120)
-                    .map(|i| json!({ "reason": format!("ev {i}") }))
-                    .collect();
-                Ok(json!({ "torrents": torrents, "recent_security_events": events }))
+                Ok(json!({ "instances": [{ "instance_id": "qbit-main", "reachable": true }] }))
             }
-            async fn bt_native_dials_get(&self) -> Result<Value> {
-                Ok(json!({ "tuning_epoch": 1 }))
-            }
-            async fn bt_native_diagnose(&self) -> Result<Value> {
-                Ok(json!({ "summary": "ok" }))
+            async fn qbit_instance_diagnose(&self, instance_id: &str) -> Result<Value> {
+                Ok(json!({ "instance_id": instance_id, "status": "healthy" }))
             }
             async fn add_transfer(
                 &self,
@@ -5557,30 +5647,14 @@ mod tests {
                     id: "t-big".into(),
                     info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
                     name: "BigTorrent".into(),
-                    backend: TransferBackendKind::NativeBt,
+                    backend: TransferBackendKind::Qbittorrent,
+                    instance_id: "qbit-main".into(),
                     state: TransferState::Paused,
                     is_private: true,
-                    tracker_domain: None,
-                    tracker_status: None,
-                    category: None,
-                    tags: vec![],
                     save_path: PathBuf::from("/dl"),
                     total_bytes: 1024,
-                    downloaded_bytes: 0,
-                    uploaded_bytes: 0,
-                    download_rate_bps: 0,
-                    upload_rate_bps: 0,
-                    progress: 0.0,
-                    ratio: 0.0,
-                    seed_time_secs: 0,
                     added_at: Utc::now(),
-                    completed_at: None,
-                    files: vec![],
-                    last_activity_at: None,
-                    ratio_limit: None,
-                    seeding_time_limit_mins: None,
-                    inactive_seeding_time_limit_mins: None,
-                    client_state: None,
+                    ..Default::default()
                 })
             }
             async fn catalog_delete_preview(&self, id: &str) -> Result<Value> {
@@ -5611,30 +5685,16 @@ mod tests {
                 id: format!("id-{i}"),
                 info_hash: format!("{i:040x}"),
                 name: format!("Release.{i}"),
-                backend: TransferBackendKind::NativeBt,
+                backend: TransferBackendKind::Qbittorrent,
+                instance_id: "qbit-main".into(),
                 state: TransferState::Seeding,
                 is_private: true,
-                tracker_domain: None,
-                tracker_status: None,
-                category: None,
-                tags: vec![],
                 save_path: PathBuf::from("/dl"),
                 total_bytes: 100,
                 downloaded_bytes: 100,
-                uploaded_bytes: 0,
-                download_rate_bps: 0,
-                upload_rate_bps: 0,
                 progress: 1.0,
-                ratio: 0.0,
-                seed_time_secs: 0,
                 added_at: Utc::now(),
-                completed_at: None,
-                files: vec![],
-                last_activity_at: None,
-                ratio_limit: None,
-                seeding_time_limit_mins: None,
-                inactive_seeding_time_limit_mins: None,
-                client_state: None,
+                ..Default::default()
             })
             .collect();
 
@@ -5710,7 +5770,7 @@ mod tests {
             UNTRUSTED_DATA_NOTICE
         );
 
-        // Resources list initially only core + agent-guide; reading monarr://bt/telemetry denied with -32003
+        // Resources list initially only core + agent-guide; reading monarr://qbit/instances denied with -32003
         let rlist_core = mcp
             .handle_jsonrpc(json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }))
             .await
@@ -5730,7 +5790,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "resources/read",
-                "params": { "uri": "monarr://bt/telemetry" }
+                "params": { "uri": "monarr://qbit/instances" }
             }))
             .await
             .unwrap();
@@ -5837,14 +5897,14 @@ mod tests {
 
         // JSON-RPC error on resources/read scrubs secrets and strips Unicode tag chars
         *ctrl.fail_telemetry_with.lock().unwrap() = Some(MonarrError::Internal(
-            "telemetry err socks5://bob:pw99@10.0.0.2:1080 \u{E0001}\u{E0101}".into(),
+            "qbit err socks5://bob:pw99@10.0.0.2:1080 \u{E0001}\u{E0101}".into(),
         ));
         let res_err = mcp
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0",
                 "id": 9,
                 "method": "resources/read",
-                "params": { "uri": "monarr://bt/telemetry" }
+                "params": { "uri": "monarr://qbit/instances" }
             }))
             .await
             .unwrap();
@@ -5854,7 +5914,7 @@ mod tests {
         assert!(!res_err_msg.contains('\u{E0101}'));
         assert!(res_err_msg.contains("socks5://[REDACTED]@10.0.0.2:1080"));
 
-        // monarr://transfers & monarr://bt/telemetry cap previews to <= 100 items safely
+        // monarr://transfers caps previews to <= 100 items safely
         let tr_res = mcp
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0",
@@ -5870,19 +5930,17 @@ mod tests {
         assert!(tr_txt.contains("\"count\": 100"));
         assert!(tr_txt.contains("\"truncated\": true"));
 
-        let bt_res = mcp
+        let qbit_res = mcp
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0",
                 "id": 11,
                 "method": "resources/read",
-                "params": { "uri": "monarr://bt/telemetry" }
+                "params": { "uri": "monarr://qbit/instances" }
             }))
             .await
             .unwrap();
-        let bt_txt = bt_res["result"]["contents"][0]["text"].as_str().unwrap();
-        assert!(bt_txt.contains("\"torrents_total\": 120"));
-        assert!(bt_txt.contains("\"torrents_truncated\": true"));
-        assert!(bt_txt.contains("\"security_events_total\": 120"));
+        let qbit_txt = qbit_res["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(qbit_txt.contains("\"instance_id\": \"qbit-main\""));
 
         // Live read_only=true immediately blocks monarr_module_toggle
         let ro_blocked = mcp
@@ -5963,7 +6021,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 16,
                 "method": "tools/call",
-                "params": { "name": "monarr_bt_diagnose", "arguments": {} }
+                "params": { "name": "monarr_qbit_diagnose", "arguments": { "instance_id": "qbit-main" } }
             }))
             .await
             .unwrap();
@@ -6045,30 +6103,17 @@ mod tests {
                 id: id.into(),
                 info_hash: hash.into(),
                 name: name.into(),
-                backend: TransferBackendKind::NativeBt,
+                backend: TransferBackendKind::Qbittorrent,
+                instance_id: "qbit-main".into(),
                 state: TransferState::Seeding,
                 is_private: true,
                 tracker_domain: Some("tracker.example".into()),
-                tracker_status: None,
-                category: None,
-                tags: vec![],
                 save_path,
                 total_bytes: 1024,
                 downloaded_bytes: 1024,
-                uploaded_bytes: 0,
-                download_rate_bps: 0,
-                upload_rate_bps: 0,
                 progress: 1.0,
-                ratio: 0.0,
-                seed_time_secs: 0,
                 added_at: Utc::now(),
-                completed_at: None,
-                files: vec![],
-                last_activity_at: None,
-                ratio_limit: None,
-                seeding_time_limit_mins: None,
-                inactive_seeding_time_limit_mins: None,
-                client_state: None,
+                ..Default::default()
             };
             tr.push(mk_transfer(
                 "t-inside",
@@ -6244,9 +6289,9 @@ mod tests {
         for forbidden_uri in [
             "monarr://config",
             "monarr://transfers",
-            "monarr://bt/telemetry",
-            "monarr://bt/dials",
-            "monarr://bt/diagnose",
+            "monarr://qbit/instances",
+            "monarr://qbit/health",
+            "monarr://qbit/ip-audit",
         ] {
             let rread_req = serde_json::to_vec(&json!({
                 "jsonrpc": "2.0",
@@ -6388,5 +6433,660 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with(UNTRUSTED_TEXT_BANNER));
+    }
+
+    #[tokio::test]
+    async fn mcp_deep_qbit_tools_full_dispatch_allowlist_and_two_phase_confirm() {
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()));
+        let mcp = McpServer::with_config_and_db(
+            ctrl.clone(),
+            McpConfig {
+                read_only: false,
+                require_explicit_confirm_for_destructive: true,
+                fence_untrusted_data: true,
+                ..Default::default()
+            },
+            db,
+        );
+
+        // 1. Read-only qBit tools dispatch cleanly
+        for (id, tool, args) in [
+            (1, "monarr_qbit_instances", json!({})),
+            (
+                2,
+                "monarr_qbit_preferences_get",
+                json!({ "instance_id": "qbit-main" }),
+            ),
+            (
+                3,
+                "monarr_qbit_logs",
+                json!({ "instance_id": "qbit-main", "kind": "main", "limit": 50 }),
+            ),
+            (
+                4,
+                "monarr_qbit_verify_paths",
+                json!({ "instance_id": "qbit-main" }),
+            ),
+            (
+                5,
+                "monarr_qbit_diagnose",
+                json!({ "instance_id": "qbit-main" }),
+            ),
+            (6, "monarr_qbit_categories", json!({ "action": "list" })),
+            (7, "monarr_qbit_tags", json!({ "action": "list" })),
+        ] {
+            let r = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(r["result"]["isError"], false, "{tool} failed: {r}");
+        }
+
+        // 2. Preferences patch rejects forbidden keys even in dry_run
+        for bad_key in ["autorun_program", "web_ui_password", "bypass_local_auth"] {
+            let bad = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                    "params": {
+                        "name": "monarr_qbit_preferences_patch",
+                        "arguments": {
+                            "instance_id": "qbit-main",
+                            "patch": { bad_key: "evil" },
+                            "dry_run": true
+                        }
+                    }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(bad["result"]["isError"], true, "{bad_key} must fail");
+            assert_eq!(bad["result"]["structuredContent"]["code"], "POLICY_BLOCKED");
+        }
+
+        // 3. Rename supports torrent/file/folder and blocks '..' traversal
+        let bad_rename = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_rename",
+                    "arguments": {
+                        "info_hash": "abcd",
+                        "kind": "file",
+                        "old_path": "a.mkv",
+                        "new_path": "../escape.mkv"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(bad_rename["result"]["isError"], true);
+        assert_eq!(
+            bad_rename["result"]["structuredContent"]["code"],
+            "POLICY_BLOCKED"
+        );
+
+        for (id, args) in [
+            (
+                12,
+                json!({ "info_hash": "abcd", "kind": "torrent", "new_name": "Clean.Title" }),
+            ),
+            (
+                13,
+                json!({ "info_hash": "abcd", "kind": "file", "old_path": "a.mkv", "new_path": "b.mkv" }),
+            ),
+            (
+                14,
+                json!({ "info_hash": "abcd", "kind": "folder", "old_path": "dir1", "new_path": "dir2" }),
+            ),
+        ] {
+            let ok = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": "monarr_qbit_rename", "arguments": args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(ok["result"]["isError"], false, "rename {args} failed: {ok}");
+        }
+
+        // 4. Categories upsert/remove & tags create/delete enforce 2-phase confirm on destructive remove/delete
+        let cat_up = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_categories",
+                    "arguments": { "action": "upsert", "instance_id": "qbit-main", "name": "movies", "save_path": "/downloads/movies" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(cat_up["result"]["isError"], false);
+
+        let cat_rm_prev = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_categories",
+                    "arguments": { "action": "remove", "instance_id": "qbit-main", "names": ["movies"] }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            cat_rm_prev["result"]["structuredContent"]["confirmation_required"],
+            true
+        );
+        let cat_tok = cat_rm_prev["result"]["structuredContent"]["confirm_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cat_rm_ok = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 17, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_categories",
+                    "arguments": { "action": "remove", "instance_id": "qbit-main", "names": ["movies"], "confirm_token": cat_tok }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(cat_rm_ok["result"]["isError"], false);
+
+        let tag_del_prev = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 18, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_tags",
+                    "arguments": { "action": "delete", "instance_id": "qbit-main", "tags": ["4k"] }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            tag_del_prev["result"]["structuredContent"]["confirmation_required"],
+            true
+        );
+        let tag_tok = tag_del_prev["result"]["structuredContent"]["confirm_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let tag_del_ok = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 19, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_tags",
+                    "arguments": { "action": "delete", "instance_id": "qbit-main", "tags": ["4k"], "confirm_token": tag_tok }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(tag_del_ok["result"]["isError"], false);
+
+        // 5. Batch non-remove executes directly; batch remove enforces 2-phase confirm and attaches batch_preview
+        let batch_cat = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfers_batch",
+                    "arguments": { "hashes": ["h1", "h2"], "action": "set_category", "category": "tv" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(batch_cat["result"]["isError"], false);
+
+        let batch_rm_prev = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfers_batch",
+                    "arguments": { "hashes": ["h1"], "action": { "action": "remove", "delete_policy": "safe_hardlink" } }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            batch_rm_prev["result"]["structuredContent"]["confirmation_required"],
+            true
+        );
+        assert_eq!(
+            batch_rm_prev["result"]["structuredContent"]["batch_preview"]["dry_run"],
+            true
+        );
+        let batch_tok = batch_rm_prev["result"]["structuredContent"]["confirm_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let batch_rm_ok = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfers_batch",
+                    "arguments": {
+                        "hashes": ["h1"],
+                        "action": { "action": "remove", "delete_policy": "safe_hardlink" },
+                        "confirm_token": batch_tok
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(batch_rm_ok["result"]["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn mcp_qbit_531_tools_and_ip_audit_resource_guards_and_confirm_tokens() {
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()));
+
+        // 1. Read-only mode allows read tools, dry_run previews, and monarr://qbit/ip-audit,
+        //    while denying all live mutating calls.
+        let ro = McpServer::with_config_and_db(
+            ctrl.clone(),
+            McpConfig {
+                read_only: true,
+                fence_untrusted_data: true,
+                ..Default::default()
+            },
+            db.clone(),
+        );
+        for (id, tool, args) in [
+            (1, "monarr_qbit_fleet_ip_audit", json!({})),
+            (
+                2,
+                "monarr_qbit_db_health",
+                json!({ "instance_id": "qbit-main" }),
+            ),
+            (
+                3,
+                "monarr_qbit_managed_status",
+                json!({ "instance_id": "qbit-main" }),
+            ),
+            (
+                4,
+                "monarr_qbit_db_compact",
+                json!({ "instance_id": "qbit-main" }),
+            ),
+            (
+                5,
+                "monarr_qbit_managed_action",
+                json!({ "instance_id": "qbit-main", "action": "check_upgrade" }),
+            ),
+            (
+                6,
+                "monarr_qbit_tuner",
+                json!({ "instance_id": "qbit-main", "action": "status" }),
+            ),
+        ] {
+            let r = ro
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(r["result"]["isError"], false, "read-only {tool}: {r}");
+            assert_eq!(
+                r["result"]["structuredContent"]["untrusted_external_data"], true,
+                "{tool} must be fenced"
+            );
+            assert!(
+                !r.to_string().contains("qbt_"),
+                "{tool} leaked raw qbt_ key: {r}"
+            );
+        }
+
+        // Resource monarr://qbit/ip-audit succeeds in read-only, is fenced & bidi-stripped
+        let ip_res = ro
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 7, "method": "resources/read",
+                "params": { "uri": "monarr://qbit/ip-audit" }
+            }))
+            .await
+            .unwrap();
+        let ip_txt = ip_res["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(ip_txt.starts_with(crate::UNTRUSTED_TEXT_BANNER));
+        assert!(ip_txt.contains("198.51.100.1"));
+        assert!(!ip_txt.contains('\u{202E}'));
+
+        for (id, tool, args) in [
+            (
+                10,
+                "monarr_qbit_session_control",
+                json!({ "instance_id": "qbit-main", "action": "pause" }),
+            ),
+            (
+                11,
+                "monarr_qbit_db_backup",
+                json!({ "instance_id": "qbit-main" }),
+            ),
+            (
+                12,
+                "monarr_qbit_db_compact",
+                json!({ "instance_id": "qbit-main", "dry_run": false }),
+            ),
+            (
+                13,
+                "monarr_qbit_managed_action",
+                json!({ "instance_id": "qbit-main", "action": "stop" }),
+            ),
+            (
+                14,
+                "monarr_qbit_tuner",
+                json!({ "instance_id": "qbit-main", "action": "enable" }),
+            ),
+            (
+                15,
+                "monarr_qbit_tuner",
+                json!({ "instance_id": "qbit-main", "action": "apply" }),
+            ),
+            (
+                16,
+                "monarr_qbit_create_torrent",
+                json!({ "mode": "local", "source_path": "/data/Show" }),
+            ),
+        ] {
+            let denied = ro
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                denied["result"]["isError"], true,
+                "read-only must deny {tool}"
+            );
+        }
+        assert_eq!(ctrl.control_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Read-write server verifies 2-phase confirm_token on compact, managed_action, tuner apply
+        let rw = McpServer::with_config_and_db(
+            ctrl.clone(),
+            McpConfig {
+                read_only: false,
+                require_explicit_confirm_for_destructive: true,
+                fence_untrusted_data: true,
+                ..Default::default()
+            },
+            db,
+        );
+
+        // 2a. monarr_qbit_db_compact(dry_run=false) requires confirm_token & rejects replay
+        let cmp_prev = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_db_compact",
+                    "arguments": { "instance_id": "qbit-main", "dry_run": false }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            cmp_prev["result"]["structuredContent"]["confirmation_required"],
+            true
+        );
+        let cmp_tok = cmp_prev["result"]["structuredContent"]["confirm_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cmp_ok = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_db_compact",
+                    "arguments": { "instance_id": "qbit-main", "dry_run": false, "confirm_token": cmp_tok }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(cmp_ok["result"]["isError"], false);
+        assert_eq!(cmp_ok["result"]["structuredContent"]["compacted"], true);
+
+        let cmp_replay = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_db_compact",
+                    "arguments": { "instance_id": "qbit-main", "dry_run": false, "confirm_token": cmp_tok }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(cmp_replay["result"]["isError"], true);
+
+        // 2b. monarr_qbit_managed_action(init_config) requires confirm_token, rejects mismatched action,
+        //     and NEVER leaks raw api_key / hook_secret / inline qbt_* token
+        let mg_prev = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_managed_action",
+                    "arguments": { "instance_id": "qbit-main", "action": "init_config" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            mg_prev["result"]["structuredContent"]["confirmation_required"],
+            true
+        );
+        let mg_tok = mg_prev["result"]["structuredContent"]["confirm_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mg_mismatch = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_managed_action",
+                    "arguments": { "instance_id": "qbit-main", "action": "upgrade", "confirm_token": mg_tok }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(mg_mismatch["result"]["isError"], true);
+
+        let mg_ok = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_managed_action",
+                    "arguments": { "instance_id": "qbit-main", "action": "init_config", "confirm_token": mg_tok }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(mg_ok["result"]["isError"], false);
+        let mg_str = mg_ok.to_string();
+        assert!(!mg_str.contains("qbt_"), "leaked qbt_ key: {mg_str}");
+        assert!(!mg_str.contains("super_secret_hook_hex"));
+        assert_eq!(
+            mg_ok["result"]["structuredContent"]["vault_key"],
+            "clients.qbittorrent.qbit-main.api_key"
+        );
+
+        // 2c. monarr_qbit_tuner(apply) requires confirm_token; dry_run=false confirm executes
+        let tn_prev = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 40, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_tuner",
+                    "arguments": { "instance_id": "qbit-main", "action": "apply" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            tn_prev["result"]["structuredContent"]["confirmation_required"],
+            true
+        );
+        let tn_tok = tn_prev["result"]["structuredContent"]["confirm_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let tn_ok = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_tuner",
+                    "arguments": { "instance_id": "qbit-main", "action": "apply", "confirm_token": tn_tok }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(tn_ok["result"]["isError"], false);
+
+        // 3. session_control, db_backup (rejects traversal), create_torrent (rejects traversal & redacts passkey),
+        //    and categories share-limits forwarding
+        let sc_ok = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 50, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_session_control",
+                    "arguments": { "instance_id": "qbit-main", "action": "pause" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sc_ok["result"]["isError"], false);
+        assert_eq!(sc_ok["result"]["structuredContent"]["session_paused"], true);
+
+        let bkp_bad = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 51, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_db_backup",
+                    "arguments": { "instance_id": "qbit-main", "output_path": "/backups/../etc/passwd" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(bkp_bad["result"]["isError"], true);
+
+        let ct_bad = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 52, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_create_torrent",
+                    "arguments": { "mode": "local", "source_path": "/data/../etc" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ct_bad["result"]["isError"], true);
+
+        let ct_ok = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 53, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_create_torrent",
+                    "arguments": { "mode": "local", "source_path": "/data/media/Show", "btn_preflight": true }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ct_ok["result"]["isError"], false);
+        assert!(!ct_ok
+            .to_string()
+            .contains("0123456789abcdef0123456789abcdef"));
+
+        let cat_ok = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 54, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_categories",
+                    "arguments": {
+                        "action": "upsert",
+                        "name": "tv/4k",
+                        "save_path": "/dl/tv/4k",
+                        "ratio_limit": 2.5,
+                        "share_limits_mode": "MatchAll",
+                        "share_limit_action": "Stop"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(cat_ok["result"]["isError"], false);
+        assert_eq!(
+            cat_ok["result"]["structuredContent"]["options"]["share_limits_mode"],
+            "MatchAll"
+        );
+    }
+
+    #[tokio::test]
+    async fn w2b_mcp_qbit_toolset_canonical_bt_alias_and_readonly_annotations() {
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()));
+
+        // 1. Both canonical "qbit" and deprecated alias "bt" expose qBit tools & monarr://qbit/* resources.
+        for set_key in ["qbit", "bt"] {
+            let scoped = McpServer::with_config_and_db(
+                ctrl.clone(),
+                McpConfig {
+                    toolsets: vec![set_key.to_string()],
+                    ..Default::default()
+                },
+                db.clone(),
+            );
+            let tools_resp = scoped
+                .handle_jsonrpc(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+                .await
+                .unwrap();
+            let tool_names: Vec<&str> = tools_resp["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str))
+                .collect();
+            assert!(
+                tool_names.contains(&"monarr_qbit_instances"),
+                "toolset '{set_key}' must expose monarr_qbit_instances"
+            );
+            assert!(
+                tool_names.contains(&"monarr_qbit_fleet_ip_audit"),
+                "toolset '{set_key}' must expose monarr_qbit_fleet_ip_audit"
+            );
+            assert!(
+                tool_names.contains(&"monarr_bt_categories_tags"),
+                "toolset '{set_key}' must expose monarr_bt_categories_tags"
+            );
+            assert!(!tool_names.contains(&"monarr_status"));
+
+            let res_resp = scoped
+                .handle_jsonrpc(json!({"jsonrpc": "2.0", "id": 2, "method": "resources/list"}))
+                .await
+                .unwrap();
+            let uris: Vec<&str> = res_resp["result"]["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|r| r.get("uri").and_then(Value::as_str))
+                .collect();
+            assert!(uris.contains(&"monarr://qbit/instances"));
+            assert!(uris.contains(&"monarr://qbit/health"));
+            assert!(uris.contains(&"monarr://qbit/ip-audit"));
+            assert!(!uris.contains(&"monarr://status"));
+        }
+
+        // 2. Mutating monarr_indexers_sync and monarr_library_discover must report readOnlyHint = false.
+        let full = McpServer::with_config_and_db(ctrl, McpConfig::default(), db);
+        let listed = full
+            .handle_jsonrpc(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+            .await
+            .unwrap();
+        let all_tools = listed["result"]["tools"].as_array().unwrap();
+        for name in ["monarr_indexers_sync", "monarr_library_discover"] {
+            let t = all_tools.iter().find(|t| t["name"] == name).expect(name);
+            assert_eq!(
+                t["annotations"]["readOnlyHint"], false,
+                "{name} enforces check_read_only and must not advertise readOnlyHint=true"
+            );
+        }
     }
 }

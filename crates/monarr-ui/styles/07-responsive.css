@@ -409,7 +409,7 @@
   .btn,
   .btn.sm,
   .btn.xs,
-  .bt-health-btn,
+  .qbit-fleet-btn,
   .subnav-tab,
   .seg-btn,
   .globe-seg-btn,
@@ -432,8 +432,7 @@
   .cal-today-btn,
   .cal-weekstart-toggle,
   .cal-legend-item.clickable,
-  .radar-ext-link,
-  .token-pill {
+  .radar-ext-link {
     min-height: 44px;
     height: auto;
   }
@@ -445,7 +444,7 @@
   .btn.sm,
   .btn.xs,
   .btn.icon-btn,
-  .bt-health-btn,
+  .qbit-fleet-btn,
   .globe-seg-btn,
   .globe-seg.compact .globe-seg-btn,
   .globe-exit-btn,

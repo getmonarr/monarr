@@ -305,8 +305,7 @@ pub async fn collect_tvdb(
             login_resp.status()
         )));
     }
-    let login_json: Value = login_resp
-        .json()
+    let login_json: Value = monarr_kernel::http::read_bounded_json(login_resp, 1024 * 1024)
         .await
         .map_err(|e| monarr_core::MonarrError::Network(format!("tvdb login json error: {e}")))?;
     let Some(token) = login_json.pointer("/data/token").and_then(Value::as_str) else {
@@ -345,7 +344,8 @@ pub async fn collect_tvdb(
         if !r.status().is_success() {
             continue;
         }
-        let Ok(val) = r.json::<Value>().await else {
+        let Ok(val) = monarr_kernel::http::read_bounded_json::<Value>(r, 4 * 1024 * 1024).await
+        else {
             continue;
         };
         let Some(eps) = val.pointer("/data/episodes").and_then(Value::as_array) else {

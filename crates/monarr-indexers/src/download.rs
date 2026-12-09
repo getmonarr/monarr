@@ -2,22 +2,28 @@
 //! manual redirect validation, cross-origin auth stripping, 8 MiB streaming cap,
 //! `.no_proxy()` private-tracker isolation, and BTN repeat-snatch enforcement.
 
+use crate::btn_rpc::assert_safe_btn_download_url;
 use crate::flaresolverr::{is_cloudflare_challenge, is_flaresolverr_forbidden};
 use crate::telemetry::{
     is_btn_torrent_already_snatched, record_indexer_download_telemetry, LatencyWindow,
 };
 use crate::{
     is_permanent_auth_error, validate_proxy_url, IndexerHub, ManagedIndexer,
-    PERMANENT_AUTH_BACKOFF_SECS,
+    MAX_CACHED_PROXY_CLIENTS, PERMANENT_AUTH_BACKOFF_SECS,
 };
 use monarr_core::config::IndexerKind;
-use monarr_core::{redact_url_secrets, IndexerSearchIntent, MonarrError, Result, SecretString};
-use monarr_kernel::http::validate_http_url;
+use monarr_core::{
+    is_immutable_btn_tracker_domain, redact_url_secrets, IndexerSearchIntent, MonarrError, Result,
+    SecretString,
+};
+use monarr_kernel::http::{
+    read_bounded_bytes, validate_http_url_with_policy, IpScopePolicy, SsrfValidatingResolver,
+};
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use reqwest::redirect::Policy;
 use reqwest::Client;
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -58,37 +64,6 @@ pub struct DownloadedReleasePayload {
     pub resolved_indexer_id: Option<String>,
 }
 
-#[derive(Clone)]
-pub(crate) struct DownloadClientPool {
-    pub standard: Client,
-    pub no_proxy: Client,
-}
-
-impl DownloadClientPool {
-    pub fn new() -> Result<Self> {
-        let standard = Client::builder()
-            .user_agent("Monarr/0.1.0")
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .timeout(DEFAULT_DOWNLOAD_TIMEOUT)
-            .redirect(Policy::none())
-            .pool_max_idle_per_host(4)
-            .build()
-            .map_err(|e| MonarrError::Network(format!("build download http client: {e}")))?;
-
-        let no_proxy = Client::builder()
-            .user_agent("Monarr/0.1.0")
-            .no_proxy()
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .timeout(DEFAULT_DOWNLOAD_TIMEOUT)
-            .redirect(Policy::none())
-            .pool_max_idle_per_host(4)
-            .build()
-            .map_err(|e| MonarrError::Network(format!("build download no_proxy client: {e}")))?;
-
-        Ok(Self { standard, no_proxy })
-    }
-}
-
 pub fn is_magnet_uri(raw: &str) -> bool {
     raw.trim()
         .get(..7)
@@ -103,33 +78,10 @@ fn origin_key(url: &Url) -> (String, String, u16) {
     )
 }
 
-fn is_restricted_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let oct = v4.octets();
-            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || is_cgnat
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_restricted_ip(IpAddr::V4(mapped));
-            }
-            let seg0 = v6.segments()[0];
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
-        }
-    }
-}
-
-/// Validate URL scheme, literal IP/host restrictions, and pre-connect DNS resolution.
-async fn validate_ssrf_target(
+/// Validate URL scheme and literal IP/host restrictions against `configured_origins`.
+/// DNS resolution validation occurs fail-closed at connect time via `HttpClientPool`'s
+/// `SsrfValidatingResolver`.
+fn validate_ssrf_target(
     raw_url: &str,
     configured_origins: &[(String, u16)],
 ) -> Result<(Url, bool)> {
@@ -148,34 +100,12 @@ async fn validate_ssrf_target(
     let allow_private = configured_origins
         .iter()
         .any(|(h, p)| h == &host_pre && (*p == 0 || *p == port_pre));
-
-    let parsed = validate_http_url(raw_url, allow_private)?;
-    if !allow_private {
-        let host = parsed
-            .host_str()
-            .unwrap_or_default()
-            .trim_matches(['[', ']'])
-            .to_string();
-        let port = parsed.port_or_known_default().unwrap_or(80);
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            if is_restricted_ip(ip) {
-                return Err(MonarrError::Policy(format!(
-                    "refusing non-public download target IP '{ip}'"
-                )));
-            }
-        } else if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
-            for addr in addrs {
-                if is_restricted_ip(addr.ip()) {
-                    return Err(MonarrError::Policy(format!(
-                        "refusing download host '{}' resolving to non-public IP '{}'",
-                        host,
-                        addr.ip()
-                    )));
-                }
-            }
-        }
-    }
-
+    let policy = if allow_private {
+        IpScopePolicy::AllowPrivateButBlockMetadata
+    } else {
+        IpScopePolicy::PublicOnly
+    };
+    let parsed = validate_http_url_with_policy(raw_url, policy)?;
     Ok((parsed, allow_private))
 }
 
@@ -183,13 +113,46 @@ fn is_btn_target(resolved_is_btn: bool, url: &Url) -> bool {
     if resolved_is_btn {
         return true;
     }
-    url.host_str().is_some_and(|h| {
-        let low = h.to_ascii_lowercase();
-        low == "broadcasthe.net"
-            || low.ends_with(".broadcasthe.net")
-            || low == "landof.tv"
-            || low.ends_with(".landof.tv")
-    })
+    url.host_str().is_some_and(is_immutable_btn_tracker_domain)
+}
+
+async fn enforce_btn_hop_guards(
+    db: &monarr_db::Database,
+    resolved_is_btn: bool,
+    url: &Url,
+) -> Result<()> {
+    if !is_btn_target(resolved_is_btn, url) {
+        return Ok(());
+    }
+    // Always enforce canonical URL check (handles BTN hosts + /torrents.php query rules).
+    assert_safe_btn_download_url(url.as_str())?;
+    // When the resolved indexer itself is BTN (even on custom/loopback URLs), require exact
+    // `/torrents.php` with `action=download` and no conflicting `action` values before GET.
+    let has_valid_path = url.path() == "/torrents.php";
+    let mut saw_download = false;
+    let mut conflicting_action = false;
+    for (k, v) in url.query_pairs() {
+        if k.eq_ignore_ascii_case("action") {
+            if v.eq_ignore_ascii_case("download") {
+                saw_download = true;
+            } else {
+                conflicting_action = true;
+            }
+        }
+    }
+    if !has_valid_path || !saw_download || conflicting_action {
+        return Err(MonarrError::Policy(
+            "BTN anti-scraping guard: refusing non-download BTN HTML URL".into(),
+        ));
+    }
+    if let Some(tid) = extract_btn_torrent_id(url) {
+        if is_btn_torrent_already_snatched(db, tid).await? {
+            return Err(MonarrError::Policy(format!(
+                "BTN repeat-snatch blocked (rules.php 1.11) for torrent_id {tid}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn extract_btn_torrent_id(url: &Url) -> Option<u64> {
@@ -284,41 +247,11 @@ pub fn validate_torrent_or_nzb_payload(
 }
 
 async fn read_body_capped(
-    mut resp: reqwest::Response,
+    resp: reqwest::Response,
     cap: usize,
-    url_for_err: &str,
+    _url_for_err: &str,
 ) -> Result<Vec<u8>> {
-    if let Some(len) = resp.content_length() {
-        if len > cap as u64 {
-            return Err(MonarrError::Policy(format!(
-                "download payload Content-Length ({len} bytes) exceeds {} byte cap for {}",
-                cap,
-                redact_url_secrets(url_for_err)
-            )));
-        }
-    }
-    let initial_cap = resp
-        .content_length()
-        .and_then(|l| usize::try_from(l).ok())
-        .map(|l| l.min(cap))
-        .unwrap_or(16 * 1024);
-    let mut buf = Vec::with_capacity(initial_cap);
-    while let Some(chunk) = resp.chunk().await.map_err(|e| {
-        MonarrError::Network(format!(
-            "streaming download failed ({}): {e}",
-            redact_url_secrets(url_for_err)
-        ))
-    })? {
-        if buf.len().saturating_add(chunk.len()) > cap {
-            return Err(MonarrError::Policy(format!(
-                "download payload exceeded {} byte streaming cap for {}",
-                cap,
-                redact_url_secrets(url_for_err)
-            )));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+    read_bounded_bytes(resp, cap).await
 }
 
 fn is_sensitive_auth_header(name: &str) -> bool {
@@ -454,17 +387,18 @@ impl IndexerHub {
         }
         let cap = req.max_bytes.min(DEFAULT_MAX_TORRENT_BYTES);
         let timeout = req.timeout_override.unwrap_or(DEFAULT_DOWNLOAD_TIMEOUT);
+        self.hydrate_btn_budget_from_db_if_needed().await;
 
         // Snapshot configured origins (for safe local Torznab/Prowlarr allowance) & resolve indexer.
         struct ResolvedMeta {
             id: String,
             cfg: monarr_core::config::IndexerConfig,
             auth_headers: Vec<(String, SecretString)>,
-            no_proxy: bool,
             is_btn: bool,
             bucket: monarr_kernel::TokenBucket,
             breaker: monarr_kernel::CircuitBreaker,
-            quota: crate::HourlyQuotaBudget,
+            quota: Arc<monarr_db::PersistentHourlyQuotaBudget>,
+            client_enforces_quota: bool,
             latency: LatencyWindow,
         }
 
@@ -526,32 +460,24 @@ impl IndexerHub {
                 id: m.cfg.id.clone(),
                 cfg: m.cfg.clone(),
                 auth_headers: m.client.download_auth_headers(),
-                no_proxy: managed_requires_no_proxy(m),
                 is_btn: m.cfg.kind == IndexerKind::BtnJsonRpc
                     || m.cfg.url.to_ascii_lowercase().contains("broadcasthe.net"),
                 bucket: m.bucket.clone(),
                 breaker: m.breaker.clone(),
-                quota: m.quota.clone(),
+                quota: Arc::clone(&m.quota),
+                client_enforces_quota: m.client_enforces_quota,
                 latency: m.latency.clone(),
             });
             (origins, meta)
         };
 
-        // 1. Validate initial URL against SSRF & DNS rebinding before touching network.
+        // 1. Validate initial URL against SSRF before touching network (DNS resolved at connect time).
         let (initial_url, initial_allow_private) =
-            validate_ssrf_target(req.url, &configured_origins).await?;
+            validate_ssrf_target(req.url, &configured_origins)?;
 
-        // 2. Central BTN repeat-snatch enforcement (`rules.php 1.11`).
+        // 2. Central BTN zero-HTML-crawl & repeat-snatch enforcement (`rules.php 1.11`) pre-flight.
         let resolved_is_btn = resolved.as_ref().is_some_and(|m| m.is_btn);
-        if is_btn_target(resolved_is_btn, &initial_url) {
-            if let Some(tid) = extract_btn_torrent_id(&initial_url) {
-                if is_btn_torrent_already_snatched(&self.db, tid).await? {
-                    return Err(MonarrError::Policy(format!(
-                        "BTN repeat-snatch blocked (rules.php 1.11) for torrent_id {tid}"
-                    )));
-                }
-            }
-        }
+        enforce_btn_hop_guards(&self.db, resolved_is_btn, &initial_url).await?;
 
         // 3. Concurrency semaphore + breaker + rate bucket + hourly quota.
         let _permit = self
@@ -570,10 +496,12 @@ impl IndexerHub {
                     ),
                 });
             }
-            if let Err(_msg) = m.quota.try_acquire(req.intent) {
-                return Err(MonarrError::RateLimited {
-                    retry_after_ms: 60_000,
-                });
+            if !m.client_enforces_quota {
+                if let Err(_msg) = m.quota.try_acquire(req.intent).await {
+                    return Err(MonarrError::RateLimited {
+                        retry_after_ms: 60_000,
+                    });
+                }
             }
             tokio::time::timeout(timeout, m.bucket.acquire())
                 .await
@@ -582,42 +510,53 @@ impl IndexerHub {
                 })?;
         }
 
-        // Select HTTP client (no_proxy for private trackers & local targets, optional custom proxy).
+        // Select optional cached custom proxy HTTP client (built with SsrfValidatingResolver + Policy::none()).
         let custom_proxy_client = if let Some(ref m) = resolved {
-            let proxy_router = self.proxy_router.read().await;
-            let effective_proxy = proxy_router.resolve_proxy_for_indexer(&m.cfg, &[]);
+            let effective_proxy = {
+                let proxy_router = self.proxy_router.read().await;
+                proxy_router
+                    .resolve_proxy_for_indexer(&m.cfg, &[])
+                    .map(str::to_string)
+            };
             if let Some(purl) = effective_proxy {
-                validate_proxy_url(purl).map_err(|msg| MonarrError::Indexer {
+                validate_proxy_url(&purl).map_err(|msg| MonarrError::Indexer {
                     indexer: m.id.clone(),
                     message: msg,
                 })?;
-                let proxy = reqwest::Proxy::all(purl).map_err(|e| MonarrError::Indexer {
-                    indexer: m.id.clone(),
-                    message: format!("invalid proxy '{purl}': {e}"),
-                })?;
-                Some(
-                    Client::builder()
+                let cached = self.proxy_clients.read().await.get(&purl).cloned();
+                if let Some(client) = cached {
+                    Some(client)
+                } else {
+                    let proxy = reqwest::Proxy::all(&purl).map_err(|e| MonarrError::Indexer {
+                        indexer: m.id.clone(),
+                        message: format!("invalid proxy '{}': {e}", redact_url_secrets(&purl)),
+                    })?;
+                    let built = Client::builder()
                         .user_agent("Monarr/0.1.0")
                         .proxy(proxy)
+                        .dns_resolver(Arc::new(
+                            SsrfValidatingResolver::allow_private_block_metadata(),
+                        ))
                         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-                        .timeout(timeout)
+                        .timeout(DEFAULT_DOWNLOAD_TIMEOUT)
                         .redirect(Policy::none())
                         .build()
-                        .map_err(|e| MonarrError::Network(format!("proxy client build: {e}")))?,
-                )
+                        .map_err(|e| MonarrError::Network(format!("proxy client build: {e}")))?;
+                    let mut cache = self.proxy_clients.write().await;
+                    if cache.len() >= MAX_CACHED_PROXY_CLIENTS && !cache.contains_key(&purl) {
+                        if let Some(evict_key) = cache.keys().next().cloned() {
+                            cache.remove(&evict_key);
+                        }
+                    }
+                    cache.insert(purl, built.clone());
+                    Some(built)
+                }
             } else {
                 None
             }
         } else {
             None
         };
-
-        let use_no_proxy = initial_allow_private || resolved.as_ref().is_some_and(|m| m.no_proxy);
-        let client = custom_proxy_client.as_ref().unwrap_or(if use_no_proxy {
-            &self.download_clients.no_proxy
-        } else {
-            &self.download_clients.standard
-        });
 
         let started = Instant::now();
         let flaresolverr_guard = self.flaresolverr.read().await.clone();
@@ -638,182 +577,219 @@ impl IndexerHub {
         let mut solved_cf_once = false;
 
         let fetch_result: Result<DownloadedReleasePayload> = 'attempt: loop {
-            let mut current_url = initial_url.clone();
-            let initial_origin = origin_key(&initial_url);
+            // Single unified manual redirect loop enforcing SSRF scope, cross-origin auth stripping,
+            // BTN zero-HTML-crawl URL guard, and BTN repeat-snatch ledger check on EVERY hop.
+            let (resp, current_url): (reqwest::Response, Url) = {
+                let mut current_url = initial_url.clone();
+                let initial_origin = origin_key(&initial_url);
+                let mut allow_private_hop = initial_allow_private;
+                let mut final_pair: Option<(reqwest::Response, Url)> = None;
 
-            for hop in 0..=MAX_REDIRECT_HOPS {
-                let same_origin = origin_key(&current_url) == initial_origin;
-                let mut builder = client.get(current_url.as_str()).timeout(timeout);
+                for hop in 0..=MAX_REDIRECT_HOPS {
+                    let client = custom_proxy_client.as_ref().unwrap_or_else(|| {
+                        if allow_private_hop {
+                            self.http_pool.no_redirect_lan_safe()
+                        } else {
+                            self.http_pool.no_redirect_ssrf()
+                        }
+                    });
+                    let same_origin = origin_key(&current_url) == initial_origin;
+                    let mut builder = client.get(current_url.as_str()).timeout(timeout);
 
-                if same_origin {
-                    if let Some(ref m) = resolved {
-                        for (k, v) in &m.auth_headers {
+                    if same_origin {
+                        if let Some(ref m) = resolved {
+                            for (k, v) in &m.auth_headers {
+                                builder = builder.header(k.as_str(), v.expose_secret());
+                            }
+                        }
+                        for (k, v) in req.extra_headers {
                             builder = builder.header(k.as_str(), v.expose_secret());
                         }
-                    }
-                    for (k, v) in req.extra_headers {
-                        builder = builder.header(k.as_str(), v.expose_secret());
-                    }
-                    if let Some((ref cf_cookie, ref cf_ua)) = cf_override {
-                        builder = builder
-                            .header("Cookie", cf_cookie.expose_secret())
-                            .header("User-Agent", cf_ua.as_str());
-                    }
-                } else {
-                    // Explicit defense-in-depth: never forward extra non-sensitive headers with auth.
-                    for (k, v) in req.extra_headers {
-                        if !is_sensitive_auth_header(k) {
-                            builder = builder.header(k.as_str(), v.expose_secret());
+                        if let Some((ref cf_cookie, ref cf_ua)) = cf_override {
+                            builder = builder
+                                .header("Cookie", cf_cookie.expose_secret())
+                                .header("User-Agent", cf_ua.as_str());
                         }
-                    }
-                }
-
-                let resp = match builder.send().await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        break 'attempt Err(MonarrError::Network(format!(
-                            "download request failed ({}): {e}",
-                            redact_url_secrets(current_url.as_str())
-                        )));
-                    }
-                };
-
-                let status = resp.status();
-                if status.is_redirection() {
-                    if hop >= MAX_REDIRECT_HOPS {
-                        break 'attempt Err(MonarrError::Indexer {
-                            indexer: resolved
-                                .as_ref()
-                                .map(|m| m.id.clone())
-                                .unwrap_or_else(|| "download".into()),
-                            message: format!(
-                                "too many redirects (> {MAX_REDIRECT_HOPS}) fetching {}",
-                                redact_url_secrets(current_url.as_str())
-                            ),
-                        });
-                    }
-                    let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok())
-                    else {
-                        break 'attempt Err(MonarrError::Indexer {
-                            indexer: "download".into(),
-                            message: format!("HTTP {status} redirect missing Location header"),
-                        });
-                    };
-                    let next_url = match current_url.join(loc.trim()) {
-                        Ok(u) => u,
-                        Err(e) => {
-                            break 'attempt Err(MonarrError::Policy(format!(
-                                "invalid redirect location: {e}"
-                            )));
-                        }
-                    };
-                    if let Err(e) =
-                        validate_ssrf_target(next_url.as_str(), &configured_origins).await
-                    {
-                        break 'attempt Err(e);
-                    }
-                    current_url = next_url;
-                    continue;
-                }
-
-                let content_type = resp
-                    .headers()
-                    .get(CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.trim().to_string());
-                let filename = parse_content_disposition_filename(
-                    resp.headers()
-                        .get(CONTENT_DISPOSITION)
-                        .and_then(|v| v.to_str().ok()),
-                );
-                let headers_clone = resp.headers().clone();
-
-                if !status.is_success() {
-                    let snippet_bytes = read_body_capped(resp, 32 * 1024, current_url.as_str())
-                        .await
-                        .unwrap_or_default();
-                    let snippet = String::from_utf8_lossy(&snippet_bytes);
-
-                    if !solved_cf_once
-                        && is_cloudflare_challenge(status.as_u16(), &headers_clone, &snippet)
-                    {
-                        if let (Some(ref m), Some(ref fs)) = (&resolved, &flaresolverr_guard) {
-                            if m.cfg.flaresolverr_enabled
-                                && !is_flaresolverr_forbidden(m.cfg.kind, &m.cfg.url, &m.cfg.name)
-                                && fs.is_configured()
-                            {
-                                fs.invalidate_for_url(initial_url.as_str());
-                                let sol = fs
-                                    .solve_get(
-                                        &m.cfg,
-                                        initial_url.as_str(),
-                                        m.cfg.proxy_url.as_deref(),
-                                    )
-                                    .await?;
-                                cf_override = Some((sol.cookie_header, sol.user_agent));
-                                solved_cf_once = true;
-                                continue 'attempt;
+                    } else {
+                        // Explicit defense-in-depth: never forward extra non-sensitive headers with auth.
+                        for (k, v) in req.extra_headers {
+                            if !is_sensitive_auth_header(k) {
+                                builder = builder.header(k.as_str(), v.expose_secret());
                             }
                         }
                     }
 
-                    break 'attempt Err(MonarrError::Indexer {
-                        indexer: resolved
-                            .as_ref()
-                            .map(|m| m.id.clone())
-                            .unwrap_or_else(|| "download".into()),
-                        message: format!(
-                            "download failed with HTTP {} ({})",
-                            status,
-                            redact_url_secrets(current_url.as_str())
-                        ),
-                    });
+                    let resp = match builder.send().await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            break 'attempt Err(MonarrError::Network(format!(
+                                "download request failed ({}): {e}",
+                                redact_url_secrets(current_url.as_str())
+                            )));
+                        }
+                    };
+
+                    let status = resp.status();
+                    if status.is_redirection() {
+                        if hop >= MAX_REDIRECT_HOPS {
+                            break 'attempt Err(MonarrError::Indexer {
+                                indexer: resolved
+                                    .as_ref()
+                                    .map(|m| m.id.clone())
+                                    .unwrap_or_else(|| "download".into()),
+                                message: format!(
+                                    "too many redirects (> {MAX_REDIRECT_HOPS}) fetching {}",
+                                    redact_url_secrets(current_url.as_str())
+                                ),
+                            });
+                        }
+                        let Some(loc) =
+                            resp.headers().get("location").and_then(|v| v.to_str().ok())
+                        else {
+                            break 'attempt Err(MonarrError::Indexer {
+                                indexer: "download".into(),
+                                message: format!("HTTP {status} redirect missing Location header"),
+                            });
+                        };
+                        let next_url = match current_url.join(loc.trim()) {
+                            Ok(u) => u,
+                            Err(e) => {
+                                break 'attempt Err(MonarrError::Policy(format!(
+                                    "invalid redirect location: {e}"
+                                )));
+                            }
+                        };
+                        let validated_next = if allow_private_hop {
+                            match validate_ssrf_target(next_url.as_str(), &configured_origins) {
+                                Ok((validated, next_allow_private)) => {
+                                    allow_private_hop = next_allow_private;
+                                    validated
+                                }
+                                Err(e) => break 'attempt Err(e),
+                            }
+                        } else {
+                            match validate_http_url_with_policy(
+                                next_url.as_str(),
+                                IpScopePolicy::PublicOnly,
+                            ) {
+                                Ok(validated) => validated,
+                                Err(e) => break 'attempt Err(e),
+                            }
+                        };
+                        // Re-enforce BTN zero-HTML-crawl & repeat-snatch checks on redirect targets!
+                        if let Err(e) =
+                            enforce_btn_hop_guards(&self.db, resolved_is_btn, &validated_next).await
+                        {
+                            break 'attempt Err(e);
+                        }
+                        current_url = validated_next;
+                        continue;
+                    }
+
+                    final_pair = Some((resp, current_url));
+                    break;
                 }
 
-                // Enforce Content-Length upfront before streaming.
-                if let Some(cl) = resp
-                    .headers()
-                    .get(CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<usize>().ok())
+                match final_pair {
+                    Some(pair) => pair,
+                    None => {
+                        break 'attempt Err(MonarrError::Indexer {
+                            indexer: "download".into(),
+                            message: "redirect loop terminated unexpectedly".into(),
+                        });
+                    }
+                }
+            };
+
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string());
+            let filename = parse_content_disposition_filename(
+                resp.headers()
+                    .get(CONTENT_DISPOSITION)
+                    .and_then(|v| v.to_str().ok()),
+            );
+            let headers_clone = resp.headers().clone();
+
+            if !status.is_success() {
+                let snippet_bytes = read_body_capped(resp, 32 * 1024, current_url.as_str())
+                    .await
+                    .unwrap_or_default();
+                let snippet = String::from_utf8_lossy(&snippet_bytes);
+
+                if !solved_cf_once
+                    && is_cloudflare_challenge(status.as_u16(), &headers_clone, &snippet)
                 {
-                    if cl > cap {
-                        break 'attempt Err(MonarrError::Policy(format!(
-                            "download Content-Length ({cl} bytes) exceeds {cap} byte cap"
-                        )));
+                    if let (Some(ref m), Some(ref fs)) = (&resolved, &flaresolverr_guard) {
+                        if m.cfg.flaresolverr_enabled
+                            && !is_flaresolverr_forbidden(m.cfg.kind, &m.cfg.url, &m.cfg.name)
+                            && fs.is_configured()
+                        {
+                            fs.invalidate_for_url(initial_url.as_str());
+                            let sol = fs
+                                .solve_get(&m.cfg, initial_url.as_str(), m.cfg.proxy_url.as_deref())
+                                .await?;
+                            cf_override = Some((sol.cookie_header, sol.user_agent));
+                            solved_cf_once = true;
+                            continue 'attempt;
+                        }
                     }
                 }
 
-                let bytes = match read_body_capped(resp, cap, current_url.as_str()).await {
-                    Ok(b) => b,
-                    Err(e) => break 'attempt Err(e),
-                };
-
-                if let Err(reason) = validate_torrent_or_nzb_payload(
-                    &bytes,
-                    content_type.as_deref(),
-                    current_url.as_str(),
-                ) {
-                    break 'attempt Err(MonarrError::Indexer {
-                        indexer: resolved
-                            .as_ref()
-                            .map(|m| m.id.clone())
-                            .unwrap_or_else(|| "download".into()),
-                        message: format!("{reason} ({})", redact_url_secrets(current_url.as_str())),
-                    });
-                }
-
-                break 'attempt Ok(DownloadedReleasePayload {
-                    bytes,
-                    content_type,
-                    filename,
-                    resolved_indexer_id: resolved.as_ref().map(|m| m.id.clone()),
+                break 'attempt Err(MonarrError::Indexer {
+                    indexer: resolved
+                        .as_ref()
+                        .map(|m| m.id.clone())
+                        .unwrap_or_else(|| "download".into()),
+                    message: format!(
+                        "download failed with HTTP {} ({})",
+                        status,
+                        redact_url_secrets(current_url.as_str())
+                    ),
                 });
             }
 
-            break 'attempt Err(MonarrError::Indexer {
-                indexer: "download".into(),
-                message: "redirect loop terminated unexpectedly".into(),
+            // Enforce Content-Length upfront before streaming.
+            if let Some(cl) = resp
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+            {
+                if cl > cap {
+                    break 'attempt Err(MonarrError::Policy(format!(
+                        "download Content-Length ({cl} bytes) exceeds {cap} byte cap"
+                    )));
+                }
+            }
+
+            let bytes = match read_body_capped(resp, cap, current_url.as_str()).await {
+                Ok(b) => b,
+                Err(e) => break 'attempt Err(e),
+            };
+
+            if let Err(reason) = validate_torrent_or_nzb_payload(
+                &bytes,
+                content_type.as_deref(),
+                current_url.as_str(),
+            ) {
+                break 'attempt Err(MonarrError::Indexer {
+                    indexer: resolved
+                        .as_ref()
+                        .map(|m| m.id.clone())
+                        .unwrap_or_else(|| "download".into()),
+                    message: format!("{reason} ({})", redact_url_secrets(current_url.as_str())),
+                });
+            }
+
+            break 'attempt Ok(DownloadedReleasePayload {
+                bytes,
+                content_type,
+                filename,
+                resolved_indexer_id: resolved.as_ref().map(|m| m.id.clone()),
             });
         };
 
@@ -834,6 +810,12 @@ impl IndexerHub {
                             msg.clone(),
                             PERMANENT_AUTH_BACKOFF_SECS,
                         );
+                    } else if matches!(e, MonarrError::Network(_))
+                        || msg.contains("HTTP 5")
+                        || msg.contains("HTTP 429")
+                        || msg.contains("timed out")
+                    {
+                        m.breaker.record_failure(msg.clone());
                     }
                     let _ = record_indexer_download_telemetry(
                         &self.db,
@@ -848,5 +830,212 @@ impl IndexerHub {
         }
 
         fetch_result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, StatusCode};
+    use axum::response::Response;
+    use axum::routing::get;
+    use axum::Router;
+    use monarr_core::config::IndexerConfig;
+    use monarr_core::EventBus;
+    use monarr_db::Database;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn download_blocks_btn_html_before_http_and_rechecks_redirects_and_trips_breaker_on_5xx()
+    {
+        let btn_hits = Arc::new(AtomicUsize::new(0));
+        let btn_hits_c = Arc::clone(&btn_hits);
+        let redir_html_hits = Arc::new(AtomicUsize::new(0));
+        let redir_html_hits_c = Arc::clone(&redir_html_hits);
+        let redir_snatch_hits = Arc::new(AtomicUsize::new(0));
+        let redir_snatch_hits_c = Arc::clone(&redir_snatch_hits);
+        let bad_gw_hits = Arc::new(AtomicUsize::new(0));
+        let bad_gw_hits_c = Arc::clone(&bad_gw_hits);
+
+        let app = Router::new()
+            .route(
+                "/series.php",
+                get(move || {
+                    let c = Arc::clone(&btn_hits_c);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        "<html>btn series page</html>"
+                    }
+                }),
+            )
+            .route(
+                "/torrents.php",
+                get(move |axum::extract::RawQuery(q): axum::extract::RawQuery| {
+                    let html_c = Arc::clone(&redir_html_hits_c);
+                    let snatch_c = Arc::clone(&redir_snatch_hits_c);
+                    async move {
+                        let q_str = q.unwrap_or_default();
+                        if q_str.contains("id=1001") {
+                            Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header(header::LOCATION, "/series.php?id=9")
+                                .body(Body::empty())
+                                .unwrap()
+                        } else if q_str.contains("id=1002") {
+                            Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header(header::LOCATION, "/torrents.php?action=download&id=777777")
+                                .body(Body::empty())
+                                .unwrap()
+                        } else if q_str.contains("id=777777") {
+                            snatch_c.fetch_add(1, Ordering::SeqCst);
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Body::from(b"d4:infod1:ai1eee".as_slice()))
+                                .unwrap()
+                        } else {
+                            html_c.fetch_add(1, Ordering::SeqCst);
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Body::from("<html>details</html>"))
+                                .unwrap()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/flaky.torrent",
+                get(move || {
+                    let c = Arc::clone(&bad_gw_hits_c);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Response::builder()
+                            .status(StatusCode::BAD_GATEWAY)
+                            .body(Body::from("upstream 502"))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        // Record torrent_id 777777 as already snatched in persistent BTN ledger (rules.php 1.11).
+        db.upsert_tracker_snatch(&monarr_db::TrackerSnatchRecord {
+            tracker_domain: "broadcasthe.net".into(),
+            torrent_id: Some("777777".into()),
+            info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
+            release_title: "Already.Snatched.S01E01".into(),
+            size_bytes: 1024,
+            release_kind: "episode".into(),
+            origin: "test".into(),
+            snatched_at: chrono::Utc::now(),
+            seed_time_secs: 0,
+            uploaded_bytes: 0,
+            downloaded_bytes: 0,
+            hnr_active: true,
+            satisfied: false,
+        })
+        .await
+        .unwrap();
+
+        let btn_cfg = IndexerConfig {
+            id: "btn".into(),
+            name: "BTN".into(),
+            kind: IndexerKind::BtnJsonRpc,
+            url: format!("http://{addr}/"),
+            api_key: Some(SecretString::new("test-btn-key")),
+            enabled: true,
+            ..Default::default()
+        };
+        let torznab_cfg = IndexerConfig {
+            id: "flaky-tz".into(),
+            name: "Flaky Torznab".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}/api"),
+            api_key: Some(SecretString::new("tz-key")),
+            enabled: true,
+            ..Default::default()
+        };
+
+        let hub = IndexerHub::from_configs(&[btn_cfg, torznab_cfg], db, EventBus::new(16)).unwrap();
+
+        // 1. Direct BTN HTML URLs blocked BEFORE issuing any HTTP request (0 server hits).
+        for bad in [
+            format!("http://{addr}/series.php?id=1"),
+            format!("http://{addr}/torrents.php?id=55"),
+            format!("http://{addr}/torrents.php?x=action=download&id=55"),
+        ] {
+            let err = hub
+                .download_torrent_bytes(Some("btn"), &bad, DEFAULT_MAX_TORRENT_BYTES)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy block for {bad}, got {err:?}"
+            );
+        }
+        assert_eq!(btn_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(redir_html_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Redirect from /torrents.php?action=download&id=1001 -> /series.php?id=9 blocked before 2nd GET.
+        let err_redir_html = hub
+            .download_torrent_bytes(
+                Some("btn"),
+                &format!("http://{addr}/torrents.php?action=download&id=1001"),
+                DEFAULT_MAX_TORRENT_BYTES,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_redir_html, MonarrError::Policy(_)));
+        assert_eq!(btn_hits.load(Ordering::SeqCst), 0);
+
+        // 3. Redirect to already-snatched BTN torrent_id 777777 blocked before fetching target.
+        let err_redir_snatch = hub
+            .download_torrent_bytes(
+                Some("btn"),
+                &format!("http://{addr}/torrents.php?action=download&id=1002"),
+                DEFAULT_MAX_TORRENT_BYTES,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_redir_snatch, MonarrError::Policy(_))
+                && err_redir_snatch.to_string().contains("777777"),
+            "expected repeat-snatch block, got {err_redir_snatch:?}"
+        );
+        assert_eq!(redir_snatch_hits.load(Ordering::SeqCst), 0);
+
+        // 4. Consecutive transient HTTP 502 download failures trip the circuit breaker.
+        let mut tripped = false;
+        for _ in 0..8 {
+            let err = hub
+                .download_torrent_bytes(
+                    Some("flaky-tz"),
+                    &format!("http://{addr}/flaky.torrent"),
+                    DEFAULT_MAX_TORRENT_BYTES,
+                )
+                .await
+                .unwrap_err();
+            if err.to_string().contains("circuit breaker open") {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(
+            tripped,
+            "expected repeated HTTP 502s to trip circuit breaker"
+        );
+        assert!(
+            bad_gw_hits.load(Ordering::SeqCst) < 8,
+            "open breaker should short-circuit subsequent requests"
+        );
+
+        srv.abort();
     }
 }

@@ -1,21 +1,19 @@
-use super::kit::{
-    self as sk, btn_dyn, div_t, el, empty, empty_state, segmented_cb, sensitive, span_t,
-    status_badge,
-};
 use super::model::{
     is_weekend_col, month_grid_days, normalize_card_size, parse_calendar_event, sort_day_events,
     week_days, weekday_headers, CalDate, CalendarEvent, EventStatus, KindFilter, PremiereFilter,
     PremieresGroups, WeekStart,
 };
 use crate::api::{
-    api_post, arr_field, b_field, i_field, s_field, schedule_date_str, set_stored, url_encode,
+    api_post, arr_field, b_field, fmt_fixed1, i_field, s_field, schedule_date_str, set_stored,
+    url_encode,
 };
-use crate::components::icons::IconKind;
-use crate::components::modals::ui_kit as k;
+use crate::components::dom::{
+    self as sk, btn_dyn, div_t, el, empty, empty_state, segmented_cb, sensitive, span_t,
+    status_badge, IconKind,
+};
+use crate::json_lite::{json, Value};
 use crate::state::{AppState, DetailTarget, ISearchTarget};
-use crate::views::settings_setup::set_kit as hk;
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use wasm_bindgen_futures::spawn_local;
@@ -36,19 +34,12 @@ mod sv {
         aria_hidden: bool,
         kids: Vec<AnyView>,
     ) -> AnyView {
-        let r = (!role.is_empty()).then_some(role);
-        let a = (!aria_label.is_empty()).then_some(aria_label);
-        let h = aria_hidden.then_some("true");
-        view! { <div class=cls role=r aria-label=a aria-hidden=h>{kids}</div> }.into_any()
+        sk::el_role(cls, role, aria_label, aria_hidden, kids)
     }
 
     pub fn span_dyn(cls: String, aria_hidden: bool, text: String) -> AnyView {
         let h = aria_hidden.then_some("true");
         view! { <span class=cls aria-hidden=h>{text}</span> }.into_any()
-    }
-
-    pub fn span_kids_s(cls: &'static str, style: &'static str, kids: Vec<AnyView>) -> AnyView {
-        view! { <span class=cls style=style>{kids}</span> }.into_any()
     }
 
     pub fn gridcell_btn(
@@ -117,23 +108,19 @@ mod sv {
     }
 
     pub fn img_lazy(cls: &'static str, src: String) -> AnyView {
-        view! { <img class=cls src=src alt="" loading="lazy" /> }.into_any()
+        sk::img(cls, src, String::new(), true)
     }
 
     pub fn aside_card(cls: &'static str, aria_label: &'static str, kids: Vec<AnyView>) -> AnyView {
-        view! { <aside class=cls aria-label=aria_label>{kids}</aside> }.into_any()
+        sk::aside_card(cls, aria_label, kids)
     }
 
     pub fn section(cls: &'static str, kids: Vec<AnyView>) -> AnyView {
-        view! { <section class=cls>{kids}</section> }.into_any()
+        sk::section(cls, kids)
     }
 
     pub fn article(cls: &'static str, kids: Vec<AnyView>) -> AnyView {
-        view! { <article class=cls>{kids}</article> }.into_any()
-    }
-
-    pub fn h3_s(style: &'static str, text: &'static str) -> AnyView {
-        view! { <h3 style=style>{text}</h3> }.into_any()
+        sk::article(cls, kids)
     }
 
     pub fn premieres_wrap(card_size: RwSignal<String>, kids: Vec<AnyView>) -> AnyView {
@@ -144,10 +131,7 @@ mod sv {
     }
 
     pub fn ext_link(cls: &'static str, href: String, label: &'static str) -> AnyView {
-        view! {
-            <a class=cls href=href target="_blank" rel="noopener noreferrer">{label}</a>
-        }
-        .into_any()
+        sk::ext_link(cls, href, label)
     }
 
     pub fn radar_drawer(
@@ -170,9 +154,9 @@ mod sv {
                             <h3>"Horizon Radar Ops"</h3>
                             <div class="card-sub">"Recent discoveries, source conflicts & curation"</div>
                         </div>
-                        <div class="flex wrap" style="gap:6px;">{head_right}</div>
+                        <div class="flex wrap g-6">{head_right}</div>
                     </div>
-                    <div class="subnav-bar" style="padding:8px 20px;">
+                    <div class="subnav-bar p-8-20">
                         <div class="subnav-tabs">{tabs}</div>
                     </div>
                     <div class="drawer-body">{body}</div>
@@ -214,7 +198,7 @@ fn event_meta_line(ev: &CalendarEvent) -> String {
         parts.push(ev.quality_profile.clone());
     }
     if ev.is_radar && ev.heat_score > 0 {
-        parts.push(format!("Heat {}", ev.heat_score));
+        parts.push(crate::api::fmt_pre("Heat ", &(ev.heat_score)));
     }
     parts.join(" · ")
 }
@@ -225,7 +209,11 @@ fn pill_tooltip(ev: &CalendarEvent) -> String {
     if !meta.is_empty() {
         parts.push(meta);
     }
-    parts.push(format!("{} {}", ev.status.symbol(), ev.status.label()));
+    parts.push(crate::api::sbuf!(
+        ev.status.symbol(),
+        " ",
+        ev.status.label()
+    ));
     parts.join(" — ")
 }
 
@@ -309,9 +297,10 @@ fn render_event_actions(
 
     if let Some(cid) = &ev.catalog_item_id {
         let cid_det = cid.clone();
-        actions.push(k::btn(
+        actions.push(sk::btn_boxed(
             "btn xs",
-            "Details",
+            "Details".to_string(),
+            false,
             Box::new(move || {
                 app.detail_target.set(Some(DetailTarget {
                     item_id: cid_det.clone(),
@@ -323,15 +312,16 @@ fn render_event_actions(
         if !ev.has_file {
             let cid_src = cid.clone();
             let search_label = if let Some(code) = &ev.episode_code {
-                format!("{} {}", ev.display_title, code)
+                crate::api::sbuf!(ev.display_title, " ", code)
             } else {
                 ev.display_title.clone()
             };
             let search_query = search_label.clone();
             let node_id = ev.node_id.clone();
-            actions.push(k::btn(
+            actions.push(sk::btn_boxed(
                 "btn xs primary",
-                "Search",
+                "Search".to_string(),
+                false,
                 Box::new(move || {
                     app.isearch_target.set(Some(ISearchTarget {
                         item_id: cid_src.clone(),
@@ -347,15 +337,19 @@ fn render_event_actions(
     if let Some(tid) = &ev.title_id {
         if !ev.in_library {
             let tid_track = tid.clone();
-            let key_track = format!("track:{tid_track}");
+            let key_track = crate::api::fmt_pre("track:", &(tid_track));
             let key_track_cmp = key_track.clone();
-            actions.push(k::btn_dis(
+            actions.push(sk::btn_dis_fn(
                 "btn xs primary",
                 "Track",
                 Box::new(move || on_action_busy.get().as_deref() == Some(&key_track_cmp)),
                 "",
                 Box::new(move || {
-                    let ep = format!("/api/v1/horizon/titles/{}/track", url_encode(&tid_track));
+                    let ep = crate::api::fmt_wrap(
+                        "/api/v1/horizon/titles/",
+                        &(url_encode(&tid_track)),
+                        "/track",
+                    );
                     spawn_horizon_post(
                         app,
                         ep,
@@ -368,15 +362,19 @@ fn render_event_actions(
             ));
 
             let tid_ign = tid.clone();
-            let key_ign = format!("ignore:{tid_ign}");
+            let key_ign = crate::api::fmt_pre("ignore:", &(tid_ign));
             let key_ign_cmp = key_ign.clone();
-            actions.push(k::btn_dis(
+            actions.push(sk::btn_dis_fn(
                 "btn xs",
                 "Ignore",
                 Box::new(move || on_action_busy.get().as_deref() == Some(&key_ign_cmp)),
                 "",
                 Box::new(move || {
-                    let ep = format!("/api/v1/horizon/titles/{}/state", url_encode(&tid_ign));
+                    let ep = crate::api::fmt_wrap(
+                        "/api/v1/horizon/titles/",
+                        &(url_encode(&tid_ign)),
+                        "/state",
+                    );
                     spawn_horizon_post(
                         app,
                         ep,
@@ -454,12 +452,15 @@ pub fn render_month_grid(
             cls.push_str(" selected");
         }
 
-        let aria_label = format!(
-            "{} {}, {}, {} {}",
+        let aria_label = crate::api::sbuf!(
             d.month_name(),
+            " ",
             d.day,
+            ", ",
             d.year,
+            ", ",
             count,
+            " ",
             if count == 1 { "release" } else { "releases" }
         );
 
@@ -504,7 +505,10 @@ pub fn render_month_grid(
             .collect();
 
         if count > max_pills {
-            pill_kids.push(div_t("cal-more", format!("+{} more", count - max_pills)));
+            pill_kids.push(div_t(
+                "cal-more",
+                crate::api::fmt_wrap("+", &(count - max_pills), " more"),
+            ));
         }
 
         let dots: Vec<AnyView> = day_events
@@ -537,7 +541,7 @@ pub fn render_month_grid(
         ));
     }
 
-    let grid_label = format!("{} {} calendar", anchor.month_name(), anchor.year);
+    let grid_label = crate::api::sbuf!(anchor.month_name(), " ", anchor.year, " calendar");
     sv::div_aria("cal-grid", "grid", grid_label, false, grid_kids)
 }
 
@@ -584,19 +588,15 @@ pub fn render_week_board(
                 day_events
                     .iter()
                     .map(|ev| {
-                        let card_cls = format!("cal-week-card {}", ev.status.css_modifier());
+                        let card_cls =
+                            crate::api::fmt_pre("cal-week-card ", &(ev.status.css_modifier()));
                         let time_or_ms = ev
                             .local_hm
                             .clone()
                             .or_else(|| ev.milestone_label.clone())
                             .unwrap_or_default();
                         let time_view = if !time_or_ms.is_empty() {
-                            hk::span_ex(
-                                "mono",
-                                "font-size:11px;color:var(--ink-3);",
-                                String::new(),
-                                time_or_ms,
-                            )
+                            span_t("mono fs-11 fg-3", time_or_ms)
                         } else {
                             empty()
                         };
@@ -635,8 +635,9 @@ pub fn render_week_board(
                             empty()
                         };
 
-                        let badge_cls = format!("badge {}", ev.status.badge_tone());
-                        let status_text = format!("{} {}", ev.status.symbol(), ev.status.label());
+                        let badge_cls = crate::api::fmt_pre("badge ", &(ev.status.badge_tone()));
+                        let status_text =
+                            crate::api::sbuf!(ev.status.symbol(), " ", ev.status.label());
                         let ico = media_icon_kind(&ev.kind);
 
                         let sel_cb = on_select.clone();
@@ -653,13 +654,11 @@ pub fn render_week_board(
                             card_cls,
                             on_act,
                             vec![
-                                sk::el_s(
-                                    "row",
-                                    "gap:4px;",
+                                el(
+                                    "row g-4",
                                     vec![
-                                        sv::span_kids_s(
-                                            "flex",
-                                            "gap:4px;min-width:0;",
+                                        sk::span_kids(
+                                            "flex g-4 mw-0",
                                             vec![sk::icon(ico, 12), time_view],
                                         ),
                                         render_premiere_tag(ev.premiere_tag),
@@ -681,7 +680,7 @@ pub fn render_week_board(
             };
 
             let sel_col = on_select.clone();
-            let col_label = format!("{} {} {}", d.weekday_full(), d.month_short(), d.day);
+            let col_label = crate::api::sbuf!(d.weekday_full(), " ", d.month_short(), " ", d.day);
             sv::week_col(
                 cls,
                 col_label,
@@ -692,11 +691,10 @@ pub fn render_week_board(
                         vec![
                             div_t(
                                 "cal-week-col-dow",
-                                format!("{} · {}", d.weekday_short(), d.month_short()),
+                                crate::api::sbuf!(d.weekday_short(), " · ", d.month_short()),
                             ),
-                            sk::el_s(
-                                "flex",
-                                "gap:6px;",
+                            el(
+                                "flex g-6",
                                 vec![span_t("cal-week-col-num", d.day.to_string()), count_view],
                             ),
                         ],
@@ -726,11 +724,13 @@ pub fn render_day_inspector(
         .collect();
     sort_day_events(&mut day_events);
 
-    let full_date = format!(
-        "{}, {} {}, {}",
+    let full_date = crate::api::sbuf!(
         selected_day.weekday_full(),
+        ", ",
         selected_day.month_short(),
+        " ",
         selected_day.day,
+        ", ",
         selected_day.year
     );
     let rel_label = selected_day.relative_label(today);
@@ -748,10 +748,7 @@ pub fn render_day_inspector(
 
     let mut summary_chips: Vec<AnyView> = vec![span_t(
         "badge mono",
-        format!(
-            "{total} {}",
-            if total == 1 { "release" } else { "releases" }
-        ),
+        crate::api::sbuf!(total, " ", if total == 1 { "release" } else { "releases" }),
     )];
     for st in [
         EventStatus::Missing,
@@ -763,7 +760,10 @@ pub fn render_day_inspector(
     ] {
         let c = counts.get(&st).copied().unwrap_or(0);
         if c > 0 {
-            summary_chips.push(status_badge(st.badge_tone(), format!("{c} {}", st.label())));
+            summary_chips.push(status_badge(
+                st.badge_tone(),
+                crate::api::sbuf!(c, " ", st.label()),
+            ));
         }
     }
 
@@ -771,29 +771,25 @@ pub fn render_day_inspector(
         let jump_btn = match first_upcoming_day {
             Some(next_d) => {
                 let cb = on_jump_day.clone();
-                let lbl = format!(
-                    "Jump to next release ({} {}) →",
+                let lbl = crate::api::sbuf!(
+                    "Jump to next release (",
                     next_d.month_short(),
-                    next_d.day
+                    " ",
+                    next_d.day,
+                    ") →"
                 );
-                sk::el_s(
-                    "",
-                    "margin-top:8px;",
+                el(
+                    "mt-8",
                     vec![sk::btn_s("btn sm primary", lbl, move || cb(next_d))],
                 )
             }
             None => empty(),
         };
-        sk::el_s(
-            "empty-state",
-            "padding:24px 14px;",
+        el(
+            "empty-state p-24-14",
             vec![
                 sk::icon(IconKind::Schedule, 20),
-                sk::div_ts(
-                    "",
-                    "font-weight:600;color:var(--ink-1);",
-                    "No releases on this day".to_string(),
-                ),
+                div_t("fw-600 fg-1", "No releases on this day".to_string()),
                 div_t(
                     "field-hint",
                     "Select another day in the calendar or adjust filters.".to_string(),
@@ -805,7 +801,7 @@ pub fn render_day_inspector(
         let items: Vec<AnyView> = day_events
             .iter()
             .map(|ev| {
-                let item_cls = format!("cal-insp-item {}", ev.status.css_modifier());
+                let item_cls = crate::api::fmt_pre("cal-insp-item ", &(ev.status.css_modifier()));
                 let thumb_view = match &ev.poster_url {
                     Some(url) => sv::img_lazy("cal-insp-thumb", url.clone()),
                     None => empty(),
@@ -820,9 +816,8 @@ pub fn render_day_inspector(
                         thumb_view,
                         el(
                             "cal-insp-title",
-                            vec![sv::span_kids_s(
-                                "flex",
-                                "gap:5px;flex-wrap:wrap;",
+                            vec![sk::span_kids(
+                                "flex wrap g-5",
                                 vec![
                                     sk::icon(ico, 14),
                                     sensitive(ev.display_title.clone()),
@@ -881,9 +876,9 @@ fn render_agenda_day_block(
     } else {
         "cal-agenda-day"
     };
-    let count_lbl = format!(
-        "{} {}",
+    let count_lbl = crate::api::sbuf!(
         items.len(),
+        " ",
         if items.len() == 1 {
             "release"
         } else {
@@ -898,11 +893,7 @@ fn render_agenda_day_block(
     let mut kids = vec![el(
         "cal-agenda-day-head",
         vec![
-            sv::span_kids_s(
-                "flex wrap",
-                "gap:8px;",
-                vec![span_t("", header_title), rel_view],
-            ),
+            sk::span_kids("flex wrap g-8", vec![span_t("", header_title), rel_view]),
             span_t("badge mono", count_lbl),
         ],
     )];
@@ -936,9 +927,8 @@ fn render_agenda_day_block(
                 el(
                     "cal-agenda-main",
                     vec![
-                        sk::el_s(
-                            "cal-agenda-title flex wrap",
-                            "gap:6px;",
+                        el(
+                            "cal-agenda-title flex wrap g-6",
                             vec![
                                 sensitive(ev.display_title.clone()),
                                 code_view,
@@ -977,11 +967,13 @@ pub fn render_agenda_view(
     let mut blocks: Vec<AnyView> = by_day
         .into_iter()
         .map(|(d, items)| {
-            let title = format!(
-                "{}, {} {}, {}",
+            let title = crate::api::sbuf!(
                 d.weekday_full(),
+                ", ",
                 d.month_short(),
+                " ",
                 d.day,
+                ", ",
                 d.year
             );
             let rel = d.relative_label(today);
@@ -1020,7 +1012,7 @@ fn filter_premiere_bucket(
     kind: KindFilter,
     query: &str,
 ) -> Vec<CalendarEvent> {
-    let q = query.trim().to_lowercase();
+    let q = query.trim().to_ascii_lowercase();
     items
         .iter()
         .filter(|ev| {
@@ -1036,13 +1028,13 @@ fn filter_premiere_bucket(
                 return true;
             }
             let date_iso = ev.date.map(CalDate::format_iso).unwrap_or_default();
-            ev.display_title.to_lowercase().contains(&q)
-                || ev.network.to_lowercase().contains(&q)
-                || ev.overview.to_lowercase().contains(&q)
+            ev.display_title.to_ascii_lowercase().contains(&q)
+                || ev.network.to_ascii_lowercase().contains(&q)
+                || ev.overview.to_ascii_lowercase().contains(&q)
                 || ev
                     .episode_title
                     .as_deref()
-                    .is_some_and(|t| t.to_lowercase().contains(&q))
+                    .is_some_and(|t| t.to_ascii_lowercase().contains(&q))
                 || date_iso.contains(&q)
         })
         .cloned()
@@ -1067,11 +1059,14 @@ fn render_premiere_section(
 
             let date_lbl = ev
                 .date
-                .map(|d| format!("{} {}", d.month_short(), d.day))
+                .map(|d| crate::api::sbuf!(d.month_short(), " ", d.day))
                 .unwrap_or_else(|| "TBD".to_string());
             let mut meta = vec![span_t("badge mono", date_lbl)];
             if ev.heat_score > 0 {
-                meta.push(status_badge("violet", format!("Heat {}", ev.heat_score)));
+                meta.push(status_badge(
+                    "violet",
+                    crate::api::fmt_pre("Heat ", &(ev.heat_score)),
+                ));
             }
             if !ev.network.is_empty() {
                 meta.push(span_t("badge", ev.network.clone()));
@@ -1079,7 +1074,10 @@ fn render_premiere_section(
                 meta.push(span_t("badge info", "Streaming".to_string()));
             }
             if let Some(r) = ev.rating.filter(|&v| v > 0.0) {
-                meta.push(span_t("badge mono", format!("★ {r:.1}")));
+                meta.push(span_t(
+                    "badge mono",
+                    crate::api::fmt_pre("★ ", &(fmt_fixed1(r))),
+                ));
             }
             let overview_view = if !ev.overview.is_empty() {
                 div_t("cal-premiere-overview sensitive-text", ev.overview.clone())
@@ -1094,9 +1092,8 @@ fn render_premiere_section(
                     el(
                         "cal-premiere-body",
                         vec![
-                            sk::el_s(
-                                "cal-premiere-title flex wrap",
-                                "gap:6px;",
+                            el(
+                                "cal-premiere-title flex wrap g-6",
                                 vec![
                                     sensitive(ev.display_title.clone()),
                                     render_premiere_tag(ev.premiere_tag),
@@ -1121,7 +1118,7 @@ fn render_premiere_section(
             el(
                 "cal-premieres-head",
                 vec![
-                    sv::h3_s("margin:0;font-size:15px;", heading),
+                    sk::h3_t("m-0 fs-15", heading.to_string()),
                     span_t("badge mono", count.to_string()),
                 ],
             ),
@@ -1211,16 +1208,15 @@ pub fn render_premieres_view(
         },
     );
 
-    let month_heading = format!("{} {} Premieres", anchor.month_name(), anchor.year);
+    let month_heading = crate::api::sbuf!(anchor.month_name(), " ", anchor.year, " Premieres");
     sv::premieres_wrap(
         card_size,
         vec![
             el(
                 "row",
                 vec![
-                    sk::el_s(
-                        "flex wrap",
-                        "gap:8px;",
+                    el(
+                        "flex wrap g-8",
                         vec![
                             div_t("card-title", month_heading),
                             span_t(
@@ -1229,16 +1225,10 @@ pub fn render_premieres_view(
                             ),
                         ],
                     ),
-                    sk::el_s(
-                        "flex",
-                        "gap:6px;",
+                    el(
+                        "flex g-6",
                         vec![
-                            hk::span_ex(
-                                "field-hint",
-                                "font-weight:600;",
-                                String::new(),
-                                "Card Size".to_string(),
-                            ),
+                            span_t("field-hint fw-600", "Card Size".to_string()),
                             size_ctl,
                         ],
                     ),
@@ -1264,12 +1254,32 @@ fn render_curate_preview_banner(curate_preview: RwSignal<Option<Value>>) -> AnyV
     let rejected = i_field(&report, &["rejected"]);
     let mode_lbl = if is_dry { "Dry Run" } else { "Applied" };
     let header_line = if backend.is_empty() {
-        format!(
-            "Curator {mode_lbl}: processed {processed}, applied {applied}, deferred {deferred}, rejected {rejected}"
+        crate::api::sbuf!(
+            "Curator ",
+            mode_lbl,
+            ": processed ",
+            processed,
+            ", applied ",
+            applied,
+            ", deferred ",
+            deferred,
+            ", rejected ",
+            rejected
         )
     } else {
-        format!(
-            "Curator {mode_lbl} ({backend}): processed {processed}, applied {applied}, deferred {deferred}, rejected {rejected}"
+        crate::api::sbuf!(
+            "Curator ",
+            mode_lbl,
+            " (",
+            backend,
+            "): processed ",
+            processed,
+            ", applied ",
+            applied,
+            ", deferred ",
+            deferred,
+            ", rejected ",
+            rejected
         )
     };
 
@@ -1290,12 +1300,12 @@ fn render_curate_preview_banner(curate_preview: RwSignal<Option<Value>>) -> AnyV
                     } else if kind.is_empty() {
                         Some(reason.to_string())
                     } else {
-                        Some(format!("{kind} — {reason}"))
+                        Some(crate::api::sbuf!(kind, " — ", reason))
                     }
                 })
                 .unwrap_or_default();
             let detail = if !err.is_empty() {
-                format!("error: {err}")
+                crate::api::fmt_pre("error: ", &(err))
             } else {
                 dec
             };
@@ -1306,26 +1316,27 @@ fn render_curate_preview_banner(curate_preview: RwSignal<Option<Value>>) -> AnyV
             if !detail.is_empty() {
                 row_kids.push(span_t("field-hint trunc", detail));
             }
-            sk::el_s("row", "font-size:12px;gap:8px;", row_kids)
+            el("row fs-12 g-8", row_kids)
         })
         .collect();
 
-    let mut stack = vec![k::strong(header_line)];
+    let mut stack = vec![sk::strong_t(header_line)];
     if !item_rows.is_empty() {
-        stack.push(sk::el_s("stack", "gap:4px;", item_rows));
+        stack.push(el("stack g-4", item_rows));
     }
-    stack.push(hk::raw_json(report, "Inspect curate report JSON"));
+    stack.push(sk::raw_json(report, "Inspect curate report JSON"));
 
-    hk::div_role(
+    sk::el_role(
         "banner info",
-        "",
         "status",
-        "",
+        String::new(),
+        false,
         vec![
-            sk::el_s("stack", "flex:1;min-width:0;gap:6px;", stack),
-            k::btn(
+            el("stack f-1 mw-0 g-6", stack),
+            sk::btn_boxed(
                 "btn xs",
-                "Clear",
+                "Clear".to_string(),
+                false,
                 Box::new(move || curate_preview.set(None)),
             ),
         ],
@@ -1375,7 +1386,10 @@ fn render_radar_card(
         meta.push(span_t("badge", ev.genre.clone()));
     }
     if let Some(r) = ev.rating.filter(|&v| v > 0.0) {
-        meta.push(span_t("badge mono", format!("★ {r:.1}")));
+        meta.push(span_t(
+            "badge mono",
+            crate::api::fmt_pre("★ ", &(fmt_fixed1(r))),
+        ));
     }
     if !ev.network.is_empty() {
         meta.push(span_t("badge", ev.network.clone()));
@@ -1386,7 +1400,10 @@ fn render_radar_card(
         meta.push(span_t("badge mono", raw_date));
     }
     if ev.heat_score > 0 {
-        meta.push(status_badge("violet", format!("Heat {}", ev.heat_score)));
+        meta.push(status_badge(
+            "violet",
+            crate::api::fmt_pre("Heat ", &(ev.heat_score)),
+        ));
     }
 
     let links: Vec<AnyView> = ev
@@ -1399,9 +1416,8 @@ fn render_radar_card(
     let mut body_kids = vec![el(
         "radar-card-head",
         vec![
-            sk::el_s(
-                "flex wrap",
-                "gap:6px;min-width:0;",
+            el(
+                "flex wrap g-6 mw-0",
                 vec![
                     sk::strong_cls("sensitive-text", ev.display_title.clone()),
                     type_badge,
@@ -1433,7 +1449,7 @@ fn render_radar_card(
                 "radar-card-main",
                 vec![poster, el("radar-card-body", body_kids)],
             ),
-            hk::raw_json(it, "Inspect raw JSON"),
+            sk::raw_json(it, "Inspect raw JSON"),
         ],
     )
 }
@@ -1449,12 +1465,12 @@ pub fn render_radar_drawer(
 ) -> AnyView {
     let drawer_busy = RwSignal::new(Option::<String>::None);
 
-    k::show_if(
+    sk::show_if_boxed(
         Box::new(move || open.get()),
         Box::new(move || {
             let today = super::model::local_today();
 
-            let curate_dry_btn = hk::btn_busy_dis(
+            let curate_dry_btn = sk::btn_busy_dis(
                 "btn sm",
                 "Curate Dry",
                 "Running Dry...",
@@ -1463,7 +1479,7 @@ pub fn render_radar_drawer(
                 Box::new(move || spawn_curate(app, true, drawer_busy, curate_preview)),
             );
 
-            let curate_apply_btn = hk::btn_busy_dis(
+            let curate_apply_btn = sk::btn_busy_dis(
                 "btn sm primary",
                 "Curate Apply",
                 "Applying...",
@@ -1472,7 +1488,12 @@ pub fn render_radar_drawer(
                 Box::new(move || spawn_curate(app, false, drawer_busy, curate_preview)),
             );
 
-            let close_btn = k::btn("btn sm", "Close", Box::new(move || open.set(false)));
+            let close_btn = sk::btn_boxed(
+                "btn sm",
+                "Close".to_string(),
+                false,
+                Box::new(move || open.set(false)),
+            );
 
             let recent_tab_btn = btn_dyn(
                 move || {
@@ -1483,7 +1504,7 @@ pub fn render_radar_drawer(
                     }
                 },
                 || false,
-                move || format!("Recent Additions ({})", recent.with(Vec::len)),
+                move || crate::api::fmt_wrap("Recent Additions (", &(recent.with(Vec::len)), ")"),
                 move || tab.set("recent".to_string()),
             );
             let conflicts_tab_btn = btn_dyn(
@@ -1495,11 +1516,11 @@ pub fn render_radar_drawer(
                     }
                 },
                 || false,
-                move || format!("Conflicts ({})", conflicts.with(Vec::len)),
+                move || crate::api::fmt_wrap("Conflicts (", &(conflicts.with(Vec::len)), ")"),
                 move || tab.set("conflicts".to_string()),
             );
 
-            let body_content = k::dyn_v(Box::new(move || {
+            let body_content = sk::dyn_v_boxed(Box::new(move || {
                 let preview_banner = render_curate_preview_banner(curate_preview);
                 if tab.get() == "conflicts" {
                     let list = conflicts.get();
@@ -1523,21 +1544,22 @@ pub fn render_radar_drawer(
                         let status = s_field(&it, &["status"]).to_string();
                         let obs_count = arr_field(&it, &["observation_ids"]).len();
                         let cand_count = arr_field(&it, &["candidate_title_ids"]).len();
-                        let busy_key = format!("dismiss:{cid}");
+                        let busy_key = crate::api::fmt_pre("dismiss:", &(cid));
                         let busy_cmp = busy_key.clone();
                         let cid_act = cid.clone();
 
                         let dismiss_btn = if !cid.is_empty() {
-                            k::btn_dis(
+                            sk::btn_dis_fn(
                                 "btn sm",
                                 "Dismiss",
                                 Box::new(move || drawer_busy.get().as_deref() == Some(&busy_cmp)),
                                 "",
                                 Box::new(move || {
                                     let id_remove = cid_act.clone();
-                                    let ep = format!(
-                                        "/api/v1/horizon/conflicts/{}/resolve",
-                                        url_encode(&cid_act)
+                                    let ep = crate::api::fmt_wrap(
+                                        "/api/v1/horizon/conflicts/",
+                                        &(url_encode(&cid_act)),
+                                        "/resolve",
                                     );
                                     drawer_busy.set(Some(busy_key.clone()));
                                     spawn_local(async move {
@@ -1585,7 +1607,7 @@ pub fn render_radar_drawer(
                                                 summary
                                             },
                                         ),
-                                        sk::el_s("flex wrap", "gap:6px;", badges),
+                                        el("flex wrap g-6", badges),
                                     ],
                                 ),
                                 el(
@@ -1593,14 +1615,17 @@ pub fn render_radar_drawer(
                                     vec![
                                         span_t(
                                             "field-hint",
-                                            format!(
-                                                "{obs_count} observation(s) · {cand_count} candidate title(s)"
+                                            crate::api::sbuf!(
+                                                obs_count,
+                                                " observation(s) · ",
+                                                cand_count,
+                                                " candidate title(s)"
                                             ),
                                         ),
                                         dismiss_btn,
                                     ],
                                 ),
-                                hk::raw_json(it, "Inspect raw JSON"),
+                                sk::raw_json(it, "Inspect raw JSON"),
                             ],
                         ));
                     }

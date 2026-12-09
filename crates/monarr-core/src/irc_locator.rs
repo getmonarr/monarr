@@ -179,6 +179,13 @@ pub trait AnnounceDownloadResolver: Send + Sync {
     ) -> Result<ResolvedTorrentBytes>;
 }
 
+/// Decoupled resolver trait for BTN torrent IDs (`irc://btn/torrent/<id>`), implemented by
+/// `BtnJsonRpcClient` (`monarr-indexers`) and consumed by `RacerAnnounceResolver` (`monarr-racer`).
+#[async_trait]
+pub trait BtnTorrentIdResolver: Send + Sync {
+    async fn resolve_btn_torrent_id(&self, torrent_id: &str) -> Result<ResolvedDownloadSpec>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

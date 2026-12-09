@@ -71,6 +71,7 @@ impl AnnounceDownloadResolver for IndexerHub {
         &self,
         announce_url: &str,
     ) -> Result<ResolvedDownloadSpec> {
+        self.hydrate_btn_budget_from_db_if_needed().await;
         let locator = IrcAnnounceLocator::parse(announce_url).ok_or_else(|| {
             MonarrError::Policy(format!(
                 "invalid or secret-bearing irc:// announce locator: '{}'",

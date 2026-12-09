@@ -335,8 +335,7 @@
   }
 
   function backendNiceName(kind) {
-    if (kind === 'qbittorrent') return 'qBittorrent';
-    if (kind === 'native_bt') return 'Monarr BT';
+    if (kind === 'qbittorrent' || kind === 'qbit') return 'qBittorrent';
     if (kind === 'transmission') return 'Transmission';
     return kind || 'Client';
   }
@@ -1132,6 +1131,21 @@
         const loseExt = gl.getExtension('WEBGL_lose_context');
         if (loseExt) loseExt.loseContext();
       } catch (_) {}
+    }
+
+    restore(landRings, borders, fiber) {
+      if (this.disposed) return false;
+      const gl = this.gl || this.canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
+      if (!gl || gl.isContextLost()) return false;
+      this.gl = gl;
+      this.rings = landRings || this.rings;
+      this.borders = borders || this.borders;
+      this.fiber = fiber || this.fiber;
+      this.fiberVertCount = 0;
+      this._init();
+      if (this.fiber) this.setFiberData(this.fiber);
+      this.lost = false;
+      return true;
     }
 
     _init() {
@@ -2058,7 +2072,7 @@
       this.mode = 'live'; // live | timelapse | cumulative
       this.proj = '3d'; // 3d | 2d
       this.routeMode = 'fiber'; // fiber | arc
-      this.backendFilter = 'all'; // all | qbittorrent | native_bt
+      this.backendFilter = 'all'; // all | qbittorrent | <instance_id> | transmission
       this.dirFilter = 'all'; // all | feeding_us | we_feed | choked
       this.hashFilter = '';
       this.cumLens = 'net'; // net | sources | destinations
@@ -2137,6 +2151,9 @@
       this.glRenderer = null;
       this.c2dRenderer = null;
       this.use2DFallback = false;
+      this._glCtxCanvas = null;
+      this._onGlContextLost = null;
+      this._onGlContextRestored = null;
       this._everMounted = false;
       this._lifecycleGen = 0;
       this._boundSection = null;
@@ -2154,7 +2171,12 @@
       this._lastThemeLight = null;
       this._lastTermBucket = -1;
       this._wsReconnectTimer = null;
-      this._wsRetryMs = 1500;
+      this._wsStableTimer = 0;
+      this._wsAttempt = 0;
+      this._wsOpened = false;
+      this._wsStopReason = null;
+      this._wsDeferred = false;
+      this._wsGen = 0;
     }
 
     _markDirty() {
@@ -2239,6 +2261,20 @@
       return aspect < 1.15 ? 3.65 : 3.22;
     }
 
+    _unbindGlContextListeners() {
+      if (this._glCtxCanvas) {
+        if (this._onGlContextLost) {
+          this._glCtxCanvas.removeEventListener('webglcontextlost', this._onGlContextLost);
+        }
+        if (this._onGlContextRestored) {
+          this._glCtxCanvas.removeEventListener('webglcontextrestored', this._onGlContextRestored);
+        }
+      }
+      this._glCtxCanvas = null;
+      this._onGlContextLost = null;
+      this._onGlContextRestored = null;
+    }
+
     _teardownDom() {
       if (this._searchDebounce) {
         clearTimeout(this._searchDebounce);
@@ -2248,6 +2284,7 @@
         try { this._stageObserver.disconnect(); } catch (_) {}
         this._stageObserver = null;
       }
+      this._unbindGlContextListeners();
       if (this.glRenderer) {
         this.glRenderer.destroy();
         this.glRenderer = null;
@@ -2344,6 +2381,7 @@
 
     pause() {
       this._lifecycleGen++;
+      this._wsGen++;
       this.running = false;
       if (this.rafId) {
         cancelAnimationFrame(this.rafId);
@@ -2356,6 +2394,13 @@
       this._pendingHover = null;
       this._disconnectWs();
       this._teardownDom();
+    }
+
+    disconnect() {
+      this._wsStopReason = 'stopped';
+      this._wsAttempt = 0;
+      this._wsDeferred = false;
+      this.pause();
     }
 
     setFilterHash(hash) {
@@ -2423,6 +2468,7 @@
       const glCanvas = document.getElementById('globe-canvas');
       const c2dCanvas = document.getElementById('globe-2d-canvas');
       if (this.glRenderer && (this.glRenderer.canvas !== glCanvas || this.glRenderer.disposed)) {
+        this._unbindGlContextListeners();
         this.glRenderer.destroy();
         this.glRenderer = null;
       }
@@ -2438,12 +2484,31 @@
           if (!this.glRenderer) {
             const renderer = new GlobeRendererWebGL2(glCanvas, this.landRings, this.borders, this.fiberData);
             this.glRenderer = renderer;
-            glCanvas.addEventListener('webglcontextlost', (e) => {
+            this._unbindGlContextListeners();
+            this._glCtxCanvas = glCanvas;
+            this._onGlContextLost = (e) => {
               e.preventDefault();
               if (renderer.disposed || this.glRenderer !== renderer) return;
               renderer.lost = true;
               this.use2DFallback = true;
-            });
+              this._markDirty();
+            };
+            this._onGlContextRestored = () => {
+              if (renderer.disposed || this.glRenderer !== renderer) return;
+              try {
+                if (renderer.restore(this.landRings, this.borders, this.fiberData)) {
+                  this.use2DFallback = false;
+                  this._resize();
+                  if (this.running && !document.hidden) this._startLoop();
+                  return;
+                }
+              } catch (_) {}
+              renderer.lost = true;
+              this.use2DFallback = true;
+              this._markDirty();
+            };
+            glCanvas.addEventListener('webglcontextlost', this._onGlContextLost);
+            glCanvas.addEventListener('webglcontextrestored', this._onGlContextRestored);
           }
         } catch (_) {
           this.use2DFallback = true;
@@ -2477,8 +2542,11 @@
       const section = document.getElementById('tab-globe');
       this._boundSection = section || null;
       if (section) {
-        section.querySelectorAll('[data-gbackend]').forEach((b) => {
-          b.addEventListener('click', () => this.setBackendFilter(b.dataset.gbackend));
+        section.addEventListener('click', (ev) => {
+          const btn = ev.target && ev.target.closest ? ev.target.closest('[data-gbackend]') : null;
+          if (btn && section.contains(btn)) {
+            this.setBackendFilter(btn.dataset.gbackend);
+          }
         });
         section.querySelectorAll('[data-gmode]').forEach((b) => {
           b.addEventListener('click', () => this.setMode(b.dataset.gmode));
@@ -2555,27 +2623,6 @@
           });
         }
       }
-
-      window.addEventListener('resize', () => {
-        this._invalidateRects();
-        if (this.running) this._resize();
-      });
-      document.addEventListener('visibilitychange', () => {
-        if (!this.mounted) return;
-        if (document.visibilityState === 'hidden') {
-          if (this.rafId) {
-            cancelAnimationFrame(this.rafId);
-            this.rafId = 0;
-          }
-          if (this._hoverRaf) {
-            cancelAnimationFrame(this._hoverRaf);
-            this._hoverRaf = 0;
-          }
-        } else if (this.running) {
-          this._markDirty();
-          this._startLoop();
-        }
-      });
 
       const stage = document.getElementById('globe-stage');
       this._boundStage = stage || null;
@@ -2687,6 +2734,22 @@
           } else if (this.running) {
             this._markDirty();
             this._startLoop();
+            if (this.mode === 'live' && this._wsDeferred && !this.ws && this._wsStopReason !== 'auth') {
+              this._wsDeferred = false;
+              this._connectWs();
+            }
+          }
+        });
+        window.addEventListener('offline', () => {
+          this._wsStopReason = 'offline';
+          this._disconnectWs();
+        });
+        window.addEventListener('online', () => {
+          if (this.running && this.mode === 'live' && this._wsStopReason !== 'auth' && !this.ws) {
+            this._wsStopReason = null;
+            this._wsAttempt = 0;
+            this._wsDeferred = false;
+            this._connectWs();
           }
         });
         document.addEventListener('keydown', (e) => {
@@ -2695,8 +2758,24 @@
           if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
           switch (e.key) {
             case '1': this.setBackendFilter('all'); break;
-            case '2': this.setBackendFilter('qbittorrent'); break;
-            case '3': this.setBackendFilter('native_bt'); break;
+            case '2':
+            case '3':
+            case '4':
+            case '5':
+            case '6':
+            case '7':
+            case '8':
+            case '9': {
+              const seg = document.getElementById('globe-backend-seg');
+              const pills = seg ? Array.from(seg.querySelectorAll('[data-gbackend]')) : [];
+              const target = pills[Number(e.key) - 1];
+              if (target && target.dataset.gbackend) {
+                this.setBackendFilter(target.dataset.gbackend);
+              } else if (e.key === '2') {
+                this.setBackendFilter('qbittorrent');
+              }
+              break;
+            }
             case 'ArrowLeft': case 'a': case 'A':
               this.autoOrbit = false; this._panLatLon(0, -6); this._syncOrbitBtn(); break;
             case 'ArrowRight': case 'd': case 'D':
@@ -3228,18 +3307,151 @@
       this._renderTable();
     }
 
-    _connectWs() {
-      this._disconnectWs();
-      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const tok =
+    _readToken() {
+      return (
         localStorage.getItem('monarr_token') ||
         sessionStorage.getItem('monarr_token') ||
         localStorage.getItem('monarr_bearer') ||
         sessionStorage.getItem('monarr_bearer') ||
-        '';
+        ''
+      );
+    }
+
+    async _mintWsTicket(tok) {
+      try {
+        const r = await fetch('/api/v1/auth/ws-ticket', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + tok,
+          },
+          body: JSON.stringify({ scope: 'globe' }),
+        });
+        if (r.status === 401 || r.status === 403) return { status: 'auth' };
+        let body = null;
+        try { body = await r.json(); } catch (_) {}
+        if (r.status === 429) {
+          const ra = parseInt(r.headers.get('retry-after') || '', 10);
+          const secs = Number.isFinite(ra) && ra > 0 ? Math.min(ra, 3600) : (body && body.retry_after_secs) || 15;
+          return { status: 'rate', delayMs: secs * 1000 };
+        }
+        if (!r.ok || !body || !body.ticket) return { status: 'retry' };
+        return { status: 'ok', ticket: String(body.ticket) };
+      } catch (_) {
+        return { status: 'retry' };
+      }
+    }
+
+    async _probeAuthMe() {
+      try {
+        const r = await fetch('/api/v1/auth/me', { credentials: 'include' });
+        if (r.status === 401 || r.status === 403) return { status: 'auth' };
+        if (r.status === 429) {
+          const ra = parseInt(r.headers.get('retry-after') || '', 10);
+          const secs = Number.isFinite(ra) && ra > 0 ? Math.min(ra, 3600) : 15;
+          return { status: 'rate', delayMs: secs * 1000 };
+        }
+        if (!r.ok) return { status: 'retry' };
+        const me = await r.json();
+        const authed = Boolean(me && (me.authenticated || me.auth_required === false));
+        return { status: authed ? 'retry' : 'auth' };
+      } catch (_) {
+        return { status: 'retry' };
+      }
+    }
+
+    _scheduleWsDelay(delayMs, myGen) {
+      if (myGen !== this._wsGen || !this.running || this.mode !== 'live' || this._wsStopReason === 'auth') return;
+      if (!navigator.onLine) {
+        this._wsStopReason = 'offline';
+        return;
+      }
+      if (this._wsReconnectTimer) {
+        clearTimeout(this._wsReconnectTimer);
+        this._wsReconnectTimer = null;
+      }
+      this._wsReconnectTimer = setTimeout(() => {
+        this._wsReconnectTimer = null;
+        if (myGen !== this._wsGen || !this.running || this.mode !== 'live' || this._wsStopReason === 'auth') return;
+        if (document.visibilityState === 'hidden') {
+          this._wsDeferred = true;
+          return;
+        }
+        if (!this.ws) this._connectWs();
+      }, delayMs);
+    }
+
+    _scheduleWsBackoff(myGen) {
+      const sched = [1000, 2000, 4000, 8000, 16000, 30000];
+      const base = sched[Math.min(this._wsAttempt || 0, sched.length - 1)];
+      this._wsAttempt = (this._wsAttempt || 0) + 1;
+      const delay = Math.round(base * (0.75 + Math.random() * 0.5));
+      this._scheduleWsDelay(delay, myGen);
+    }
+
+    _clearWsResources() {
+      if (this._wsReconnectTimer) {
+        clearTimeout(this._wsReconnectTimer);
+        this._wsReconnectTimer = null;
+      }
+      if (this._wsStableTimer) {
+        clearTimeout(this._wsStableTimer);
+        this._wsStableTimer = 0;
+      }
+      if (this._liveUiTimer) {
+        clearTimeout(this._liveUiTimer);
+        this._liveUiTimer = 0;
+      }
+      if (this.ws) {
+        const old = this.ws;
+        this.ws = null;
+        old.onopen = null;
+        old.onmessage = null;
+        old.onerror = null;
+        old.onclose = null;
+        try { old.close(); } catch (_) {}
+      }
+    }
+
+    async _connectWs() {
+      const myGen = ++this._wsGen;
+      this._clearWsResources();
+      this._wsOpened = false;
+      this._wsStopReason = null;
+      this._wsDeferred = false;
+
+      if (!this.running || this.mode !== 'live') return;
+      if (!navigator.onLine) {
+        this._wsStopReason = 'offline';
+        return;
+      }
+      if (document.visibilityState === 'hidden') {
+        this._wsDeferred = true;
+        return;
+      }
+
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const tok = this._readToken();
       let url = `${proto}//${location.host}/ws/globe`;
       const qp = [];
-      if (tok) qp.push('token=' + encodeURIComponent(tok));
+      if (tok) {
+        const minted = await this._mintWsTicket(tok);
+        if (myGen !== this._wsGen || !this.running || this.mode !== 'live') return;
+        if (minted.status === 'auth') {
+          this._wsStopReason = 'auth';
+          return;
+        }
+        if (minted.status === 'rate') {
+          this._scheduleWsDelay(minted.delayMs, myGen);
+          return;
+        }
+        if (minted.status !== 'ok') {
+          this._scheduleWsBackoff(myGen);
+          return;
+        }
+        qp.push('ticket=' + encodeURIComponent(minted.ticket));
+      }
       if (this.hashFilter) qp.push('hash=' + encodeURIComponent(this.hashFilter));
       if (this.backendFilter && this.backendFilter !== 'all') {
         qp.push('backend=' + encodeURIComponent(this.backendFilter));
@@ -3249,9 +3461,21 @@
       const ws = new WebSocket(url);
       this.ws = ws;
       ws.onopen = () => {
-        if (this.ws === ws) this._wsRetryMs = 1500;
+        if (myGen !== this._wsGen || this.ws !== ws) {
+          try { ws.close(); } catch (_) {}
+          return;
+        }
+        this._wsOpened = true;
+        if (this._wsStableTimer) clearTimeout(this._wsStableTimer);
+        this._wsStableTimer = setTimeout(() => {
+          this._wsStableTimer = 0;
+          if (myGen === this._wsGen && this.ws === ws && this._wsOpened) {
+            this._wsAttempt = 0;
+          }
+        }, 3000);
       };
       ws.onmessage = (ev) => {
+        if (myGen !== this._wsGen || this.ws !== ws) return;
         let msg;
         try { msg = JSON.parse(ev.data); } catch (_) { return; }
         if (msg.type === 'snapshot' && msg.data) {
@@ -3294,20 +3518,35 @@
           }
         }
       };
-      ws.onclose = () => {
+      ws.onclose = async (ev) => {
+        if (myGen !== this._wsGen) return;
+        if (this._wsStableTimer) {
+          clearTimeout(this._wsStableTimer);
+          this._wsStableTimer = 0;
+        }
         if (this.ws === ws) this.ws = null;
-        if (this._wsReconnectTimer) {
-          clearTimeout(this._wsReconnectTimer);
-          this._wsReconnectTimer = null;
+        if (!this.running || this.mode !== 'live') return;
+        if (!navigator.onLine) {
+          this._wsStopReason = 'offline';
+          return;
         }
-        if (this.running && this.mode === 'live') {
-          const delay = this._wsRetryMs || 1500;
-          this._wsRetryMs = Math.min(Math.round(delay * 1.8), 15000);
-          this._wsReconnectTimer = setTimeout(() => {
-            this._wsReconnectTimer = null;
-            if (this.running && this.mode === 'live' && !this.ws) this._connectWs();
-          }, delay);
+        if (ev && (ev.code === 4401 || ev.code === 4403 || ev.code === 1008)) {
+          this._wsStopReason = 'auth';
+          return;
         }
+        if (!this._wsOpened && !tok) {
+          const probe = await this._probeAuthMe();
+          if (myGen !== this._wsGen || !this.running || this.mode !== 'live') return;
+          if (probe.status === 'auth') {
+            this._wsStopReason = 'auth';
+            return;
+          }
+          if (probe.status === 'rate') {
+            this._scheduleWsDelay(probe.delayMs, myGen);
+            return;
+          }
+        }
+        this._scheduleWsBackoff(myGen);
       };
     }
 
@@ -3335,19 +3574,8 @@
     }
 
     _disconnectWs() {
-      if (this._wsReconnectTimer) {
-        clearTimeout(this._wsReconnectTimer);
-        this._wsReconnectTimer = null;
-      }
-      if (this._liveUiTimer) {
-        clearTimeout(this._liveUiTimer);
-        this._liveUiTimer = 0;
-      }
-      if (this.ws) {
-        const old = this.ws;
-        this.ws = null;
-        try { old.close(); } catch (_) {}
-      }
+      this._wsGen++;
+      this._clearWsResources();
     }
 
     _pushPulses(pulses) {
@@ -3482,7 +3710,7 @@
             items.push(this._peerToItem(b.peers[0], b.peers[0].lat, b.peers[0].lon, pal));
           } else {
             const state = b.dl > 0 && b.ul > 0 ? 'bidirectional' : b.dl > 0 ? 'feeding_us' : b.ul > 0 ? 'we_feed' : 'choked';
-            const style = this._stateStyle(state, b.dl, b.ul, pal);
+            const st = this._stateStyle(state, b.dl, b.ul, pal);
             const showArc = state !== 'choked' || this.layers.idleTethers || this.selectedKey === b.key;
             items.push({
               key: b.key,
@@ -3500,7 +3728,7 @@
               isClusterIdle: state === 'choked',
               isStarlink: b.peers.some((p) => StarlinkShell.isStarlinkNetwork(p.network_label)),
               nodeSize: Math.min(18, 9 + Math.sqrt(b.peers.length) * 2.2),
-              ...style,
+              ...st,
             });
           }
         }
@@ -3530,7 +3758,7 @@
     _peerToItem(p, lat, lon, pal) {
       const rateIn = p.isHistory ? (p.downloaded_bytes || 0) / 3600 : (p.dl_bps || 0);
       const rateOut = p.isHistory ? (p.uploaded_bytes || 0) / 3600 : (p.ul_bps || 0);
-      const style = this._stateStyle(p.state, rateIn, rateOut, pal);
+      const st = this._stateStyle(p.state, rateIn, rateOut, pal);
       const isIdle = p.state === 'choked' || p.state === 'snubbed';
       const key = `${p.torrent_hash}:${p.peer_token}`;
       return {
@@ -3550,9 +3778,9 @@
         score: (p.dl_bps || 0) + (p.ul_bps || 0) + (p.downloaded_bytes || 0) * 0.001 + (p.uploaded_bytes || 0) * 0.001 + 1,
         showArc: !isIdle || this.layers.idleTethers || this.selectedKey === key,
         isStarlink: StarlinkShell.isStarlinkNetwork(p.network_label),
-        nodeSize: isIdle ? 6.2 : 7.0 + style.strength * 4.5,
+        nodeSize: isIdle ? 6.2 : 7.0 + st.strength * 4.5,
         isHistory: Boolean(p.isHistory),
-        ...style,
+        ...st,
       };
     }
 
@@ -4529,8 +4757,44 @@
     _syncBackendPills() {
       const totalAll = this.backends.reduce((acc, b) => acc + (b.mapped_peers || 0), 0);
       const anyReachable = this.backends.some((b) => b.reachable);
+      const seg = document.getElementById('globe-backend-seg');
+      if (seg && this.backends.length > 0) {
+        const existingKeys = new Set(
+          Array.from(seg.querySelectorAll('[data-gbackend]')).map((el) =>
+            (el.dataset.gbackend || '').toLowerCase()
+          )
+        );
+        const qbitInstances = this.backends.filter(
+          (b) => b.backend === 'qbittorrent' && b.instance_id && b.instance_id.trim() !== ''
+        );
+        if (qbitInstances.length > 1) {
+          for (const inst of qbitInstances) {
+            const key = inst.instance_id.trim().toLowerCase();
+            if (!existingKeys.has(key)) {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'seg-btn';
+              btn.dataset.gbackend = key;
+              btn.dataset.gdyn = '1';
+              btn.setAttribute('role', 'tab');
+              btn.setAttribute('aria-selected', 'false');
+              const dot = document.createElement('span');
+              dot.className = 'globe-dot idle';
+              const lbl = document.createElement('span');
+              lbl.textContent = inst.label || inst.instance_id;
+              const cnt = document.createElement('span');
+              cnt.className = 'globe-pill-count';
+              cnt.dataset.gcount = key;
+              cnt.textContent = '0';
+              btn.append(dot, lbl, cnt);
+              seg.appendChild(btn);
+              existingKeys.add(key);
+            }
+          }
+        }
+      }
       document.querySelectorAll('[data-gbackend]').forEach((btn) => {
-        const key = btn.dataset.gbackend;
+        const key = (btn.dataset.gbackend || '').toLowerCase();
         const isActive = key === this.backendFilter;
         btn.classList.toggle('active', isActive);
         btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
@@ -4541,14 +4805,20 @@
           if (dot) dot.className = 'globe-dot ' + (totalAll > 0 ? 'ok' : anyReachable ? 'idle' : 'bad');
           if (cntEl) cntEl.textContent = String(totalAll);
         } else {
-          const info = this.backends.find((b) => b.backend === key);
+          const matched = this.backends.filter(
+            (b) =>
+              (b.instance_id && b.instance_id.toLowerCase() === key) ||
+              (b.backend && b.backend.toLowerCase() === key)
+          );
+          const mapped = matched.reduce((acc, b) => acc + (b.mapped_peers || 0), 0);
+          const reachable = matched.some((b) => b.reachable);
           if (dot) {
-            if (!info) dot.className = 'globe-dot idle';
-            else if (!info.reachable) dot.className = 'globe-dot bad';
-            else if ((info.mapped_peers || 0) > 0) dot.className = 'globe-dot ok';
+            if (matched.length === 0) dot.className = 'globe-dot idle';
+            else if (!reachable) dot.className = 'globe-dot bad';
+            else if (mapped > 0) dot.className = 'globe-dot ok';
             else dot.className = 'globe-dot idle';
           }
-          if (cntEl) cntEl.textContent = String(info ? info.mapped_peers || 0 : 0);
+          if (cntEl) cntEl.textContent = String(mapped);
         }
       });
     }
@@ -4581,21 +4851,31 @@
         const visibleCount = this.renderedItems.length;
         if (visibleCount === 0 && (this.backends.length > 0 || this.stats.total_peers === 0)) {
           showEmpty = true;
-          const activeName = this.backendFilter === 'all' ? 'All clients' : backendNiceName(this.backendFilter);
+          const activeEntry = this.backends.find(
+            (b) =>
+              (b.instance_id && b.instance_id.toLowerCase() === this.backendFilter) ||
+              (b.backend && b.backend.toLowerCase() === this.backendFilter)
+          );
+          const activeName =
+            this.backendFilter === 'all'
+              ? 'All clients'
+              : activeEntry?.label || backendNiceName(this.backendFilter);
           if (this.dirFilter !== 'all' && (this.stats.mapped_peers || 0) > 0) {
             title = `No peers match "${this.dirFilter.replace('_', ' ')}" filter`;
             desc = `${this.stats.mapped_peers} mapped peers are connected under ${activeName}.`;
             actions.push({ label: 'Show All Directions', fn: () => this.setDirFilter('all'), primary: true });
           } else {
+            const backendKey = (b) =>
+              ((b.instance_id && b.instance_id.trim()) || b.backend || '').toLowerCase();
             const otherWithPeers = this.backends.find(
-              (b) => b.backend !== this.backendFilter && (b.mapped_peers || 0) > 0
+              (b) => backendKey(b) !== this.backendFilter && (b.mapped_peers || 0) > 0
             );
             if (this.backendFilter !== 'all' && otherWithPeers) {
               title = `${activeName} has 0 connected peers right now`;
               desc = `${otherWithPeers.label} currently has ${otherWithPeers.mapped_peers} active peers on ${otherWithPeers.active_torrents} torrent(s).`;
               actions.push({
                 label: `Switch to ${otherWithPeers.label} (${otherWithPeers.mapped_peers})`,
-                fn: () => this.setBackendFilter(otherWithPeers.backend),
+                fn: () => this.setBackendFilter(backendKey(otherWithPeers)),
                 primary: true,
               });
               actions.push({ label: 'Show All Clients', fn: () => this.setBackendFilter('all'), primary: false });

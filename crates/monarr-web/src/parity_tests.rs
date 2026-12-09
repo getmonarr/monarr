@@ -752,12 +752,13 @@ impl ControlPlane for ParityMockControl {
         Ok(json!({ "pieces": [2, 1, 0, 2] }))
     }
 
-    async fn bt_list_categories(&self) -> Result<Value> {
+    async fn bt_list_categories(&self, _instance_id: Option<&str>) -> Result<Value> {
         Ok(json!({ "categories": [{ "name": "tv", "save_path": "/data/tv" }] }))
     }
 
     async fn bt_upsert_category(
         &self,
+        _instance_id: Option<&str>,
         name: &str,
         save_path: &str,
         download_path: Option<&str>,
@@ -765,19 +766,23 @@ impl ControlPlane for ParityMockControl {
         Ok(json!({ "name": name, "save_path": save_path, "download_path": download_path }))
     }
 
-    async fn bt_remove_categories(&self, names: Vec<String>) -> Result<Value> {
+    async fn bt_remove_categories(
+        &self,
+        _instance_id: Option<&str>,
+        names: Vec<String>,
+    ) -> Result<Value> {
         Ok(json!({ "removed": names }))
     }
 
-    async fn bt_list_tags(&self) -> Result<Value> {
+    async fn bt_list_tags(&self, _instance_id: Option<&str>) -> Result<Value> {
         Ok(json!({ "tags": ["cross-seed", "4k"] }))
     }
 
-    async fn bt_create_tags(&self, tags: Vec<String>) -> Result<Value> {
+    async fn bt_create_tags(&self, _instance_id: Option<&str>, tags: Vec<String>) -> Result<Value> {
         Ok(json!({ "created": tags }))
     }
 
-    async fn bt_delete_tags(&self, tags: Vec<String>) -> Result<Value> {
+    async fn bt_delete_tags(&self, _instance_id: Option<&str>, tags: Vec<String>) -> Result<Value> {
         Ok(json!({ "deleted": tags }))
     }
 
@@ -827,14 +832,6 @@ impl ControlPlane for ParityMockControl {
         seed_time_mins: Option<i64>,
     ) -> Result<Value> {
         Ok(json!({ "hash": info_hash, "ratio": ratio_limit, "seed_time_mins": seed_time_mins }))
-    }
-
-    async fn bt_queue_prefs_get(&self) -> Result<Value> {
-        Ok(json!({ "queueing_enabled": true }))
-    }
-
-    async fn bt_queue_prefs_save(&self, prefs: Value) -> Result<Value> {
-        Ok(prefs)
     }
 
     // Wave 12: Kometa Collections & Overlays
@@ -895,7 +892,6 @@ fn parity_state(token: Option<&str>) -> (WebAppState, EventBus) {
     let cfg = WebConfig {
         auth_token: token.map(|s| SecretString::new(s.to_string())),
         auth_bypass_local_lan: false,
-        enable_qbit_compat: true,
         enable_sonarr_compat: true,
         enable_radarr_compat: true,
         enable_torznab_proxy: true,
@@ -1761,17 +1757,17 @@ async fn parity_11_and_cleared_sonarr_radarr_compat_routes() {
     let app = build_router(st, None);
 
     for (m, u, b) in [
-        ("GET", "/qbit/api/v2/torrents/categories", None),
-        ("GET", "/qbit/api/v2/torrents/tags", None),
+        ("GET", "/api/v1/transfers/categories", None),
         (
-            "GET",
-            "/qbit/api/v2/torrents/export?hash=0123456789abcdef0123456789abcdef01234567",
-            None,
+            "POST",
+            "/api/v1/transfers/categories",
+            Some(json!({"name": "movies", "save_path": "/data/movies"})),
         ),
+        ("GET", "/api/v1/transfers/tags", None),
         (
-            "GET",
-            "/qbit/api/v2/torrents/pieceStates?hash=0123456789abcdef0123456789abcdef01234567",
-            None,
+            "POST",
+            "/api/v1/transfers/tags",
+            Some(json!({"tags": ["4k"]})),
         ),
         ("GET", "/api/v1/bt/categories", None),
         (
@@ -1782,6 +1778,7 @@ async fn parity_11_and_cleared_sonarr_radarr_compat_routes() {
         ("GET", "/api/v1/bt/tags", None),
         ("POST", "/api/v1/bt/tags", Some(json!({"tags": ["4k"]}))),
         ("GET", "/api/v1/transfers/abc123/pieces", None),
+        ("GET", "/api/v1/transfers/abc123/export", None),
         (
             "POST",
             "/api/v1/transfers/abc123/file-prio",
@@ -2037,11 +2034,26 @@ async fn websocket_forwards_all_11_parity_events() {
         MonarrEvent::TransferShareLimitReached {
             info_hash: "h1".into(),
             name: "Movie".into(),
-            backend: TransferBackendKind::NativeBt,
+            backend: TransferBackendKind::Qbittorrent,
             reason: "ratio".into(),
             ratio: 2.0,
             seed_time_secs: 3600,
             inactive_secs: 0,
+            at: now,
+        },
+        MonarrEvent::TransferDelta {
+            instance_id: "qbit-main".into(),
+            updated: vec![],
+            removed: vec!["h2".into()],
+            server_state: None,
+            at: now,
+        },
+        MonarrEvent::ClientHealthChanged {
+            instance_id: "qbit-main".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            state: monarr_core::QbitSyncStateKind::Fresh,
+            vpn_health: Some(monarr_core::QbitVpnHealth::BoundConnected),
+            detail: None,
             at: now,
         },
         MonarrEvent::TransferFailed {
@@ -2115,6 +2127,8 @@ async fn websocket_forwards_all_11_parity_events() {
         "racer_action_executed",
         "plex_library_synced",
         "transfer_share_limit_reached",
+        "transfer_delta",
+        "client_health_changed",
         "transfer_failed",
     ] {
         assert!(

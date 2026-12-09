@@ -5,7 +5,10 @@ pub mod events;
 pub mod geoip;
 pub mod irc_locator;
 pub mod mediainfo;
+pub mod net;
 pub mod passkey;
+pub mod policy;
+pub mod qbit;
 pub mod secret;
 pub mod traits;
 pub mod types;
@@ -14,29 +17,42 @@ pub mod vault;
 pub use arr::*;
 pub use config::{
     normalize_config_patch_module_aliases, warn_deprecated_toml_keys, CleanuperrConfig,
-    CollectionsModuleConfig, CrossSeedConfig, DomainAutomationConfig, EncryptionMode,
-    FeedsDomainConfig, GlobeConfig, GuardianConfig, HwAccelMode, IndexersProxyConfig,
-    LiveTvModuleConfig, MonarrConfig, MutationPolicy, NotificationsModuleConfig, PlexConfig,
-    PlexPathMapping, PolicySyncModuleConfig, PostProcessWorkerConfig, RequestsModuleConfig,
+    CollectionsModuleConfig, CrossSeedConfig, DomainAutomationConfig, FeedsDomainConfig,
+    GlobeConfig, GuardianConfig, HwAccelMode, IndexersProxyConfig, LiveTvModuleConfig,
+    MonarrConfig, MutationPolicy, NotificationsModuleConfig, PlexConfig, PlexPathMapping,
+    PolicySyncModuleConfig, PostProcessWorkerConfig, QbittorrentMode, RequestsModuleConfig,
     RetentionModuleConfig, SubtitleProviderConfig, SubtitlesModuleConfig,
 };
 pub use error::{ModuleUnavailableReason, MonarrError, Result};
 pub use events::{EventBus, MonarrEvent};
 pub use geoip::{
-    country_centroid, country_centroid_any, is_non_public_ip, GeoLocation, GeoPrecision,
-    GeoResolver, GeoResolverInfo, MmdbMetadata, MmdbReader,
+    country_centroid, country_centroid_any, GeoLocation, GeoPrecision, GeoResolver,
+    GeoResolverInfo, MmdbMetadata, MmdbReader,
 };
 pub use irc_locator::{
-    AnnounceDownloadResolver, IrcAnnounceLocator, IrcDownloadLocator, ResolvedTorrentBytes,
+    AnnounceDownloadResolver, BtnTorrentIdResolver, IrcAnnounceLocator, IrcDownloadLocator,
+    ResolvedTorrentBytes,
 };
 pub use mediainfo::{mediainfo_fingerprint, MediaAudioTrack, MediaInfoSummary, MediaSubtitleTrack};
+pub use net::{
+    canonicalize_ip, is_globally_routable_v4, is_globally_routable_v6, is_ip_blocked,
+    is_link_local_or_metadata_ip, is_non_public_ip, is_restricted_hostname,
+    parse_xff_right_to_left, resolve_client_ip, IpScopePolicy,
+};
 pub use passkey::{
     canonical_passkey_slot, encode_torrent_bytes_base64, extract_announce_urls_from_torrent,
     extract_passkey_from_announce_url, extract_passkeys_from_torrent,
     extract_passkeys_from_torrent_base64, ExtractedPasskey, PasskeyLocation,
     MAX_TORRENT_EXTRACT_BYTES,
 };
-pub use secret::{redact_embedded_urls, redact_url_secrets, SecretString};
+pub use policy::{
+    assert_safe_btn_download_url, host_matches_domain, is_btn_forbidden_group_unconditional,
+    is_immutable_btn_tracker_domain, is_immutable_ptp_tracker_domain,
+    is_strict_whitelist_tracker_domain, BTN_FORBIDDEN_GROUPS_UNCONDITIONAL,
+    IMMUTABLE_BTN_TRACKER_DOMAINS, IMMUTABLE_PTP_TRACKER_DOMAINS, STRICT_WHITELIST_TRACKER_DOMAINS,
+};
+pub use qbit::*;
+pub use secret::{redact_audit_detail, redact_embedded_urls, redact_url_secrets, SecretString};
 pub use traits::{
     ArrCatalogDomain, IndexerClient, LifecycleCoordinator, Module, PolicySyncProvider,
     PostImportProcessor, ResolvedDownloadSpec, TransferBackend,

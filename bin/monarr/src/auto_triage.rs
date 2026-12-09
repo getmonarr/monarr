@@ -34,6 +34,35 @@ fn error_capture_slot() -> &'static StdRwLock<Option<mpsc::Sender<CapturedLogErr
 
 const MAX_LIMITER_LAST_SEEN: usize = 512;
 
+pub(crate) fn parse_assistant_auth_token(raw: Option<&str>) -> Option<monarr_core::SecretString> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| monarr_core::SecretString::new(s.to_string()))
+}
+
+pub(crate) fn assistant_auth_token() -> Option<monarr_core::SecretString> {
+    let env_val = std::env::var("ASSISTANT_AUTH_TOKEN").ok();
+    parse_assistant_auth_token(env_val.as_deref())
+}
+
+pub(crate) fn apply_assistant_auth_with(
+    req: reqwest::RequestBuilder,
+    token: Option<&monarr_core::SecretString>,
+) -> reqwest::RequestBuilder {
+    if let Some(tok) = token {
+        let trimmed = tok.expose_secret().trim();
+        if !trimmed.is_empty() {
+            return req.bearer_auth(trimmed);
+        }
+    }
+    req
+}
+
+pub(crate) fn apply_assistant_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    let tok = assistant_auth_token();
+    apply_assistant_auth_with(req, tok.as_ref())
+}
+
 /// Redact common secret query parameters, tracker URL passkeys, and bearer/API/cookie headers
 /// embedded in prose log messages without collapsing the surrounding diagnostic message.
 pub fn scrub_log_secrets(input: &str) -> String {
@@ -491,7 +520,9 @@ pub fn spawn_auto_triage_watcher(
             Duration::from_secs(initial_web.assistant_triage_cooldown_secs.max(10)),
             initial_web.assistant_triage_max_per_hour,
         );
-        let http = monarr_kernel::HttpClientPool::default().standard().clone();
+        let http = monarr_kernel::HttpClientPool::shared()
+            .no_redirect_lan_safe()
+            .clone();
 
         loop {
             tokio::select! {
@@ -530,17 +561,26 @@ pub fn spawn_auto_triage_watcher(
                         {
                             let client = http.clone();
                             tokio::spawn(async move {
-                                let url = format!("{}/v1/incidents/resolve", base_url.trim_end_matches('/'));
+                                let url = format!(
+                                    "{}/v1/incidents/resolve",
+                                    base_url.trim_end_matches('/')
+                                );
+                                let Ok(validated_url) = monarr_kernel::validate_http_url_with_policy(
+                                    &url,
+                                    monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
+                                ) else {
+                                    return;
+                                };
                                 let mut payload = json!({
                                     "fingerprint": res.fingerprint,
                                     "resolution_reason": res.reason,
                                 });
                                 monarr_core::secret::redact_json_secrets(&mut payload);
-                                let _ = client
-                                    .post(&url)
-                                    .json(&payload)
-                                    .send()
-                                    .await;
+                                let _ = apply_assistant_auth(
+                                    client.post(validated_url).json(&payload),
+                                )
+                                .send()
+                                .await;
                             });
                         }
                         continue;
@@ -597,9 +637,24 @@ pub fn spawn_auto_triage_watcher(
                         });
                         monarr_core::secret::redact_json_secrets(&mut payload);
                         let url = format!("{}/v1/auto-remediate", base_url.trim_end_matches('/'));
-                        if let Err(err) = client.post(&url).json(&payload).send().await {
-                            let clean_err = scrub_log_secrets(&err.to_string());
-                            warn!(error = %clean_err, "failed dispatching auto-triage incident to assistant sidecar");
+                        match monarr_kernel::validate_http_url_with_policy(
+                            &url,
+                            monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
+                        ) {
+                            Ok(validated_url) => {
+                                if let Err(err) = apply_assistant_auth(
+                                    client.post(validated_url).json(&payload),
+                                )
+                                .send()
+                                .await
+                                {
+                                    let clean_err = scrub_log_secrets(&err.to_string());
+                                    warn!(error = %clean_err, "failed dispatching auto-triage incident to assistant sidecar");
+                                }
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "refused unsafe assistant_url for auto-triage dispatch");
+                            }
                         }
                     });
                 }
@@ -1055,5 +1110,39 @@ mod tests {
         let fds = count_open_fds();
         assert!(rss > 0, "expected positive process RSS bytes, got {rss}");
         assert!(fds > 0, "expected positive open FD count, got {fds}");
+    }
+
+    #[test]
+    fn assistant_auth_helper_attaches_bearer_token_only_when_non_empty() {
+        let client = monarr_kernel::HttpClientPool::shared().no_redirect_lan_safe();
+
+        assert!(parse_assistant_auth_token(None).is_none());
+        assert!(parse_assistant_auth_token(Some("   ")).is_none());
+        let tok = parse_assistant_auth_token(Some("  tok-secret-42 \n"))
+            .expect("trimmed token should parse");
+        assert_eq!(tok.expose_secret(), "tok-secret-42");
+
+        let with_auth = apply_assistant_auth_with(
+            client.post("http://127.0.0.1:8788/v1/auto-remediate"),
+            Some(&tok),
+        )
+        .build()
+        .expect("build authorized request");
+        assert_eq!(
+            with_auth
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer tok-secret-42")
+        );
+
+        let without_auth =
+            apply_assistant_auth_with(client.post("http://127.0.0.1:8788/v1/auto-remediate"), None)
+                .build()
+                .expect("build unauthorized request");
+        assert!(without_auth
+            .headers()
+            .get(reqwest::header::AUTHORIZATION)
+            .is_none());
     }
 }

@@ -1,5 +1,5 @@
 use crate::memory::LruCache;
-use crate::TokenBucket;
+use crate::{lock_recover, TokenBucket};
 use monarr_core::{redact_embedded_urls, redact_url_secrets, MonarrError, Result};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
@@ -10,110 +10,142 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use url::Url;
 
+pub use monarr_core::net::{
+    is_ip_blocked, is_link_local_or_metadata_ip, is_non_public_ip, is_restricted_hostname,
+    IpScopePolicy,
+};
+
 const MAX_HOST_BUCKETS: usize = 256;
 pub const MAX_SSRF_REDIRECT_HOPS: usize = 5;
+pub const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
 
-static SHARED_HTTP_POOL: OnceLock<HttpClientPool> = OnceLock::new();
+static SHARED_HTTP_POOL: OnceLock<std::result::Result<HttpClientPool, String>> = OnceLock::new();
 
 /// Pure-Rust DNS resolver implementing `reqwest::dns::Resolve` that validates every
 /// resolved IP address against SSRF targets inside the exact connection lookup (eliminating
 /// DNS rebinding / TOCTOU windows).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SsrfValidatingResolver {
-    allow_private: bool,
+    policy: IpScopePolicy,
+    dns_timeout: Duration,
 }
 
 impl SsrfValidatingResolver {
-    pub const fn public_only() -> Self {
+    pub const fn new(policy: IpScopePolicy) -> Self {
         Self {
-            allow_private: false,
+            policy,
+            dns_timeout: DNS_LOOKUP_TIMEOUT,
         }
     }
 
-    pub const fn allow_private() -> Self {
-        Self {
-            allow_private: true,
-        }
+    pub const fn public_only() -> Self {
+        Self::new(IpScopePolicy::PublicOnly)
+    }
+
+    pub const fn allow_private_block_metadata() -> Self {
+        Self::new(IpScopePolicy::AllowPrivateButBlockMetadata)
+    }
+
+    pub const fn policy(&self) -> IpScopePolicy {
+        self.policy
     }
 
     pub const fn allows_private(&self) -> bool {
-        self.allow_private
+        matches!(self.policy, IpScopePolicy::AllowPrivateButBlockMetadata)
     }
+}
+
+async fn resolve_host_with_lookup<F, Fut, I>(
+    host: &str,
+    policy: IpScopePolicy,
+    dns_timeout: Duration,
+    lookup: F,
+) -> std::result::Result<Addrs, Box<dyn std::error::Error + Send + Sync>>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = std::io::Result<I>>,
+    I: Iterator<Item = SocketAddr> + Send + 'static,
+{
+    let raw_trimmed = host.trim().trim_matches(['[', ']']);
+    let check_host = raw_trimmed.trim_end_matches('.');
+
+    if is_restricted_hostname(check_host, policy) {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "SSRF blocked restricted host",
+        )) as Box<dyn std::error::Error + Send + Sync>);
+    }
+
+    if let Ok(ip) = check_host.parse::<IpAddr>() {
+        if is_ip_blocked(ip, policy) {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "SSRF blocked disallowed IP address",
+            )) as Box<dyn std::error::Error + Send + Sync>);
+        }
+        let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+        return Ok(addrs);
+    }
+
+    let resolved_iter = tokio::time::timeout(dns_timeout, lookup(raw_trimmed.to_string()))
+        .await
+        .map_err(|_| {
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "DNS resolution timed out after {}ms for '{raw_trimmed}'",
+                    dns_timeout.as_millis()
+                ),
+            )) as Box<dyn std::error::Error + Send + Sync>
+        })?
+        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+
+    let resolved: Vec<SocketAddr> = resolved_iter.collect();
+
+    if resolved.is_empty() {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("DNS resolution returned no addresses for '{raw_trimmed}'"),
+        )) as Box<dyn std::error::Error + Send + Sync>);
+    }
+
+    for sa in &resolved {
+        if is_ip_blocked(sa.ip(), policy) {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "SSRF blocked DNS resolution to disallowed IP address",
+            )) as Box<dyn std::error::Error + Send + Sync>);
+        }
+    }
+
+    let addrs: Addrs = Box::new(resolved.into_iter());
+    Ok(addrs)
 }
 
 impl Resolve for SsrfValidatingResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let allow_private = self.allow_private;
+        let policy = self.policy;
+        let dns_timeout = self.dns_timeout;
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let trimmed = host.trim_matches(['[', ']']);
-            let lower = trimmed.to_ascii_lowercase();
-
-            if !allow_private && is_restricted_hostname(&lower) {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("SSRF blocked private/local host '{lower}'"),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-
-            if let Ok(ip) = trimmed.parse::<IpAddr>() {
-                if !allow_private && is_restricted_ip(ip) {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("SSRF blocked non-public ip '{ip}'"),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-                let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
-                return Ok(addrs);
-            }
-
-            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((trimmed, 0))
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-
-            if resolved.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::AddrNotAvailable,
-                    format!("DNS resolution returned no addresses for '{trimmed}'"),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-
-            if !allow_private {
-                for sa in &resolved {
-                    if is_restricted_ip(sa.ip()) {
-                        return Err(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            format!(
-                                "SSRF blocked DNS resolution of '{trimmed}' to non-public ip '{}'",
-                                sa.ip()
-                            ),
-                        ))
-                            as Box<dyn std::error::Error + Send + Sync>);
-                    }
-                }
-            }
-
-            let addrs: Addrs = Box::new(resolved.into_iter());
-            Ok(addrs)
+            resolve_host_with_lookup(&host, policy, dns_timeout, |h| {
+                tokio::net::lookup_host((h, 0))
+            })
+            .await
         })
     }
 }
 
 /// Pooled `reqwest::Client` instances shared across crates to avoid duplicate TLS/connection pools
-/// inside `--memory=256m` containers (~4-5 MiB RSS savings).
+/// inside `--memory=256m` containers (~4-5 MiB RSS savings). All pooled clients disable ambient
+/// environment proxies (`.no_proxy()`) so `SsrfValidatingResolver` cannot be bypassed by proxy env vars.
 #[derive(Clone)]
 pub struct HttpClientPool {
-    standard: Client,
     no_proxy: Client,
     no_redirect: Client,
     streaming: Client,
-    no_redirect_ssrf: Arc<OnceLock<Client>>,
-    streaming_private: Arc<OnceLock<Client>>,
-    no_redirect_private: Arc<OnceLock<Client>>,
+    no_redirect_ssrf: Client,
+    streaming_private: Client,
 }
 
 pub type SharedHttpPool = HttpClientPool;
@@ -125,15 +157,13 @@ impl HttpClientPool {
 
     pub fn new() -> Result<Self> {
         let user_agent = Self::default_user_agent();
-        let standard = Client::builder()
-            .user_agent(user_agent)
-            .timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(4)
-            .build()
-            .map_err(|e| MonarrError::Network(format!("build standard http client: {e}")))?;
+        let lan_safe_resolver = Arc::new(SsrfValidatingResolver::allow_private_block_metadata());
+        let public_resolver = Arc::new(SsrfValidatingResolver::public_only());
         let no_proxy = Client::builder()
             .user_agent(user_agent)
             .no_proxy()
+            .dns_resolver(Arc::clone(&lan_safe_resolver))
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(4)
             .build()
@@ -142,6 +172,8 @@ impl HttpClientPool {
             .user_agent(user_agent)
             .no_proxy()
             .redirect(Policy::none())
+            .dns_resolver(Arc::clone(&lan_safe_resolver))
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(2)
             .build()
@@ -151,91 +183,104 @@ impl HttpClientPool {
             .no_proxy()
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .dns_resolver(Arc::new(SsrfValidatingResolver::public_only()))
+            .dns_resolver(Arc::clone(&public_resolver))
             .pool_max_idle_per_host(4)
             .build()
             .map_err(|e| MonarrError::Network(format!("build streaming http client: {e}")))?;
+        let no_redirect_ssrf = Client::builder()
+            .user_agent(user_agent)
+            .no_proxy()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .dns_resolver(public_resolver)
+            .pool_max_idle_per_host(2)
+            .build()
+            .map_err(|e| {
+                MonarrError::Network(format!("build no_redirect_ssrf http client: {e}"))
+            })?;
+        let streaming_private = Client::builder()
+            .user_agent(user_agent)
+            .no_proxy()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .dns_resolver(lan_safe_resolver)
+            .pool_max_idle_per_host(4)
+            .build()
+            .map_err(|e| {
+                MonarrError::Network(format!("build streaming_private http client: {e}"))
+            })?;
         Ok(Self {
-            standard,
             no_proxy,
             no_redirect,
             streaming,
-            no_redirect_ssrf: Arc::new(OnceLock::new()),
-            streaming_private: Arc::new(OnceLock::new()),
-            no_redirect_private: Arc::new(OnceLock::new()),
+            no_redirect_ssrf,
+            streaming_private,
         })
     }
 
+    /// Fallibly initialize or fetch the process-wide shared HTTP client pool.
+    pub fn try_shared() -> Result<&'static Self> {
+        match SHARED_HTTP_POOL.get_or_init(|| Self::new().map_err(|e| e.to_string())) {
+            Ok(pool) => Ok(pool),
+            Err(msg) => Err(MonarrError::Network(msg.clone())),
+        }
+    }
+
     pub fn shared() -> &'static Self {
-        SHARED_HTTP_POOL.get_or_init(|| Self::new().expect("default reqwest::Client pool"))
+        Self::try_shared().expect("default reqwest::Client pool")
     }
 
+    /// Shared `no_proxy()` client with connect-time link-local/cloud-metadata SSRF blocking
+    /// (preserves redirects for callers fetching GitHub/upstream release feeds; every redirect
+    /// hop passes through `SsrfValidatingResolver` because ambient proxies are disabled).
     pub fn standard(&self) -> &Client {
-        &self.standard
+        &self.no_proxy
     }
 
+    /// Shared `no_proxy()` client with connect-time link-local/cloud-metadata SSRF blocking.
     pub fn no_proxy(&self) -> &Client {
         &self.no_proxy
     }
 
+    /// Shared `no_proxy()` + `Policy::none()` client with connect-time link-local/cloud-metadata
+    /// SSRF blocking.
     pub fn no_redirect(&self) -> &Client {
         &self.no_redirect
     }
 
     /// Public-only SSRF-validating streaming client: `connect_timeout = 10s`, NO total timeout,
-    /// `Policy::none()`, `no_proxy()`, `allow_private = false`.
+    /// `Policy::none()`, `no_proxy()`, `IpScopePolicy::PublicOnly`.
     pub fn streaming(&self) -> &Client {
         &self.streaming
     }
 
-    /// Lazily initialized public-only SSRF-validating non-streaming client (`connect_timeout = 10s`,
+    /// Public-only SSRF-validating non-streaming client (`connect_timeout = 10s`,
     /// total `timeout = 30s`, `Policy::none()`, `no_proxy()`).
     pub fn no_redirect_ssrf(&self) -> &Client {
-        self.no_redirect_ssrf.get_or_init(|| {
-            Client::builder()
-                .user_agent(Self::default_user_agent())
-                .no_proxy()
-                .redirect(Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30))
-                .dns_resolver(Arc::new(SsrfValidatingResolver::public_only()))
-                .pool_max_idle_per_host(2)
-                .build()
-                .expect("build no_redirect_ssrf http client")
-        })
+        &self.no_redirect_ssrf
     }
 
-    /// Lazily initialized streaming client permitting private/LAN targets (only used when
-    /// a source explicitly sets `allow_private_ip = 1`).
+    /// Streaming client permitting private/LAN targets while blocking
+    /// link-local and cloud metadata addresses at connect time (`Policy::none()`, `no_proxy()`).
     pub fn streaming_private(&self) -> &Client {
-        self.streaming_private.get_or_init(|| {
-            Client::builder()
-                .user_agent(Self::default_user_agent())
-                .no_proxy()
-                .redirect(Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .dns_resolver(Arc::new(SsrfValidatingResolver::allow_private()))
-                .pool_max_idle_per_host(4)
-                .build()
-                .expect("build streaming_private http client")
-        })
+        &self.streaming_private
     }
 
-    /// Lazily initialized non-redirect client permitting private/LAN targets (only used when
-    /// a source explicitly sets `allow_private_ip = 1`).
+    /// Explicit LAN-safe streaming alias (`Policy::none()`, `no_proxy()`, connect-time IMDS guard).
+    pub fn streaming_lan_safe(&self) -> &Client {
+        &self.streaming_private
+    }
+
+    /// Non-redirect client permitting private/LAN targets while blocking
+    /// link-local and cloud metadata addresses at connect time (`Policy::none()`, `no_proxy()`).
     pub fn no_redirect_private(&self) -> &Client {
-        self.no_redirect_private.get_or_init(|| {
-            Client::builder()
-                .user_agent(Self::default_user_agent())
-                .no_proxy()
-                .redirect(Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30))
-                .dns_resolver(Arc::new(SsrfValidatingResolver::allow_private()))
-                .pool_max_idle_per_host(2)
-                .build()
-                .expect("build no_redirect_private http client")
-        })
+        &self.no_redirect
+    }
+
+    /// Explicit LAN-safe non-redirect alias (`Policy::none()`, `no_proxy()`, connect-time IMDS guard).
+    pub fn no_redirect_lan_safe(&self) -> &Client {
+        &self.no_redirect
     }
 }
 
@@ -246,12 +291,12 @@ impl Default for HttpClientPool {
 }
 
 /// Execute an HTTP request with manual redirect following (`<=5` hops), re-validating every
-/// `Location` target with `validate_http_url` and SSRF-pinned DNS resolution on every hop.
-pub async fn send_with_ssrf_redirects<F>(
+/// `Location` target with `validate_http_url_with_policy` and SSRF-pinned DNS resolution on every hop.
+pub async fn send_with_ssrf_redirects_with_policy<F>(
     pool: &HttpClientPool,
     method: Method,
     initial_url: &str,
-    allow_private: bool,
+    policy: IpScopePolicy,
     streaming: bool,
     max_redirects: usize,
     configure: F,
@@ -260,7 +305,7 @@ where
     F: Fn(RequestBuilder, bool) -> RequestBuilder,
 {
     let max_hops = max_redirects.min(MAX_SSRF_REDIRECT_HOPS);
-    let initial = validate_http_url(initial_url, allow_private)?;
+    let initial = validate_http_url_with_policy(initial_url, policy)?;
     let initial_origin = (
         initial.scheme().to_string(),
         initial.host_str().unwrap_or("").to_ascii_lowercase(),
@@ -269,11 +314,11 @@ where
     let mut current_url = initial;
     let mut current_method = method;
 
-    let client = match (streaming, allow_private) {
-        (true, false) => pool.streaming(),
-        (true, true) => pool.streaming_private(),
-        (false, false) => pool.no_redirect_ssrf(),
-        (false, true) => pool.no_redirect_private(),
+    let client = match (streaming, policy) {
+        (true, IpScopePolicy::PublicOnly) => pool.streaming(),
+        (true, IpScopePolicy::AllowPrivateButBlockMetadata) => pool.streaming_lan_safe(),
+        (false, IpScopePolicy::PublicOnly) => pool.no_redirect_ssrf(),
+        (false, IpScopePolicy::AllowPrivateButBlockMetadata) => pool.no_redirect_lan_safe(),
     };
 
     for hop in 0..=max_hops {
@@ -313,7 +358,7 @@ where
                 ))
             })?;
             // Re-validate every redirect target before dialing.
-            let validated_next = validate_http_url(next_url.as_str(), allow_private)?;
+            let validated_next = validate_http_url_with_policy(next_url.as_str(), policy)?;
             if status.as_u16() == 303 && current_method != Method::HEAD {
                 current_method = Method::GET;
             }
@@ -329,18 +374,42 @@ where
     ))
 }
 
-fn is_restricted_hostname(lower: &str) -> bool {
-    lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
+/// Legacy boolean compatibility wrapper forwarding to [`send_with_ssrf_redirects_with_policy`].
+#[deprecated(note = "use send_with_ssrf_redirects_with_policy")]
+pub async fn send_with_ssrf_redirects<F>(
+    pool: &HttpClientPool,
+    method: Method,
+    initial_url: &str,
+    allow_private: bool,
+    streaming: bool,
+    max_redirects: usize,
+    configure: F,
+) -> Result<Response>
+where
+    F: Fn(RequestBuilder, bool) -> RequestBuilder,
+{
+    let policy = if allow_private {
+        IpScopePolicy::AllowPrivateButBlockMetadata
+    } else {
+        IpScopePolicy::PublicOnly
+    };
+    send_with_ssrf_redirects_with_policy(
+        pool,
+        method,
+        initial_url,
+        policy,
+        streaming,
+        max_redirects,
+        configure,
+    )
+    .await
 }
 
-/// Validate an outbound HTTP(S) URL against SSRF targets.
-/// When `allow_private` is `false`, loopback, RFC1918, link-local, IMDS `169.254.0.0/16`,
-/// ULA `fc00::/7`, link-local `fe80::/10`, CGNAT `100.64.0.0/10`, multicast, IPv4-mapped
-/// IPv6 (`::ffff:a.b.c.d`), and `.local`/`.internal`/`localhost` hosts are rejected fail-closed.
-pub fn validate_http_url(raw: &str, allow_private: bool) -> Result<Url> {
+/// Validate an outbound HTTP(S) URL against SSRF targets under `policy`.
+/// Rejects non-HTTP(S) schemes, missing hosts, port `0`, restricted hostnames, and
+/// blocked IP addresses (always blocking link-local / cloud metadata endpoints even
+/// under `IpScopePolicy::AllowPrivateButBlockMetadata`).
+pub fn validate_http_url_with_policy(raw: &str, policy: IpScopePolicy) -> Result<Url> {
     let parsed = Url::parse(raw.trim()).map_err(|e| {
         MonarrError::Policy(format!(
             "invalid outbound url '{}': {e}",
@@ -353,55 +422,90 @@ pub fn validate_http_url(raw: &str, allow_private: bool) -> Result<Url> {
             parsed.scheme()
         )));
     }
+    if parsed.port() == Some(0) {
+        return Err(MonarrError::Policy(format!(
+            "refusing outbound url '{}' with port 0",
+            redact_url_secrets(parsed.as_str())
+        )));
+    }
     let host = parsed
         .host_str()
         .ok_or_else(|| MonarrError::Policy("outbound url missing host".into()))?;
+    let clean_host = host.trim_matches(['[', ']']).trim_end_matches('.');
 
-    if !allow_private {
-        let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
-        if is_restricted_hostname(&lower) {
-            return Err(MonarrError::Policy(format!(
-                "refusing private/local outbound host '{lower}'"
-            )));
-        }
-        if let Ok(ip) = lower.parse::<IpAddr>() {
-            if is_restricted_ip(ip) {
-                return Err(MonarrError::Policy(format!(
-                    "refusing non-public outbound ip '{ip}'"
-                )));
-            }
+    if is_restricted_hostname(clean_host, policy) {
+        return Err(MonarrError::Policy(
+            "refusing restricted outbound host".into(),
+        ));
+    }
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        if is_ip_blocked(ip, policy) {
+            return Err(MonarrError::Policy(
+                "refusing disallowed outbound IP address".into(),
+            ));
         }
     }
 
     Ok(parsed)
 }
 
-/// Return `true` when `ip` is non-public (loopback, RFC1918, link-local / IMDS `169.254.0.0/16`,
-/// CGNAT `100.64.0.0/10`, ULA `fc00::/7`, IPv6 link-local `fe80::/10`, IPv4-mapped IPv6 of any
-/// restricted IPv4, unspecified, broadcast, or multicast).
-pub fn is_restricted_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let oct = v4.octets();
-            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || is_cgnat
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_restricted_ip(IpAddr::V4(mapped));
-            }
-            let seg0 = v6.segments()[0];
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+/// Validate an outbound HTTP(S) URL against SSRF targets using boolean private-LAN opt-in.
+/// Delegates to [`validate_http_url_with_policy`], so link-local and cloud metadata targets
+/// remain strictly blocked even when `allow_private` is `true`.
+pub fn validate_http_url(raw: &str, allow_private: bool) -> Result<Url> {
+    let policy = if allow_private {
+        IpScopePolicy::AllowPrivateButBlockMetadata
+    } else {
+        IpScopePolicy::PublicOnly
+    };
+    validate_http_url_with_policy(raw, policy)
+}
+
+/// Read at most `max_bytes` from `resp`, rejecting oversized `Content-Length` headers upfront
+/// and aborting streaming chunk accumulation before exceeding `max_bytes`.
+pub async fn read_bounded_bytes(mut resp: Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(MonarrError::Policy(format!(
+                "response Content-Length ({len} bytes) exceeds {max_bytes} byte cap for '{}'",
+                redact_url_secrets(resp.url().as_str())
+            )));
         }
     }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map(|l| l.min(max_bytes).min(64 * 1024))
+        .unwrap_or_else(|| max_bytes.min(16 * 1024));
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| MonarrError::Network(redact_error(&e)))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(MonarrError::Policy(format!(
+                "response payload exceeded {max_bytes} byte cap for '{}'",
+                redact_url_secrets(resp.url().as_str())
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Read at most `max_bytes` from `resp` and deserialize the payload as JSON.
+pub async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    resp: Response,
+    max_bytes: usize,
+) -> Result<T> {
+    let url_redacted = redact_url_secrets(resp.url().as_str());
+    let bytes = read_bounded_bytes(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        MonarrError::Parse(format!(
+            "failed to decode JSON response from '{url_redacted}': {e}"
+        ))
+    })
 }
 
 /// Bounded per-host token bucket registry shared across outbound HTTP callers.
@@ -428,7 +532,7 @@ impl HostRateLimiter {
 
     pub async fn acquire_for_host(&self, host: &str) {
         let bucket = {
-            let mut guard = self.buckets.lock().expect("host rate limiter lock");
+            let mut guard = lock_recover(&self.buckets, "host rate limiter lock");
             if let Some(existing) = guard.get(&host.to_ascii_lowercase()) {
                 existing.clone()
             } else {
@@ -497,48 +601,261 @@ mod tests {
         let _ = pool.no_redirect_ssrf();
         let _ = pool.streaming_private();
         let _ = pool.no_redirect_private();
+        let _ = pool.streaming_lan_safe();
+        let _ = pool.no_redirect_lan_safe();
 
-        assert!(validate_http_url("https://api.themoviedb.org/3/movie/1", false).is_ok());
-        assert!(validate_http_url("http://127.0.0.1:8989/api", false).is_err());
-        assert!(validate_http_url("http://192.168.1.100:8787/", false).is_err());
-        assert!(validate_http_url("http://10.0.0.1/internal", false).is_err());
-        assert!(validate_http_url("http://172.16.0.1/internal", false).is_err());
-        assert!(validate_http_url("http://169.254.169.254/latest", false).is_err());
-        assert!(validate_http_url("http://100.64.0.1/cgnat", false).is_err());
-        assert!(validate_http_url("http://[fc00::1]/ula", false).is_err());
-        assert!(validate_http_url("http://[fe80::1]/link-local", false).is_err());
-        assert!(validate_http_url("http://[::1]/loopback", false).is_err());
-        assert!(validate_http_url("http://[::ffff:127.0.0.1]/mapped-loopback", false).is_err());
-        assert!(validate_http_url("http://[::ffff:169.254.169.254]/mapped-imds", false).is_err());
-        assert!(validate_http_url("http://localhost:8080/", false).is_err());
-        assert!(validate_http_url("file:///etc/passwd", true).is_err());
-        assert!(validate_http_url("http://192.168.1.100:8787/", true).is_ok());
+        assert!(validate_http_url_with_policy(
+            "https://api.themoviedb.org/3/movie/1",
+            IpScopePolicy::PublicOnly
+        )
+        .is_ok());
+
+        for public_blocked in [
+            "http://0.0.0.0/",
+            "http://127.0.0.1:8989/api",
+            "http://192.168.1.100:8787/",
+            "http://10.0.0.1/internal",
+            "http://172.16.0.1/internal",
+            "http://169.254.169.254/latest",
+            "http://100.100.100.200/latest",
+            "http://100.64.0.1/cgnat",
+            "http://192.0.2.1/doc",
+            "http://198.18.0.1/bench",
+            "http://240.0.0.1/reserved",
+            "http://[fc00::1]/ula",
+            "http://[fe80::1]/link-local",
+            "http://[::1]/loopback",
+            "http://[::ffff:127.0.0.1]/mapped-loopback",
+            "http://[::ffff:169.254.169.254]/mapped-imds",
+            "http://[64:ff9b::169.254.169.254]/nat64-imds",
+            "http://[2002:a9fe:a9fe::1]/6to4-imds",
+            "http://[2001::1]/teredo",
+            "http://[100::1]/discard",
+            "http://[fd00:ec2::254]/aws-imds-v6",
+            "http://localhost:8080/",
+            "http://plex.local:32400/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "https://api.themoviedb.org:0/3/movie/1",
+        ] {
+            assert!(
+                validate_http_url_with_policy(public_blocked, IpScopePolicy::PublicOnly).is_err(),
+                "expected PublicOnly to reject '{public_blocked}'"
+            );
+        }
+
+        // AllowPrivateButBlockMetadata allows LAN/loopback but strictly blocks IMDS,
+        // link-local, unspecified, metadata hostnames, and port 0.
+        for lan_allowed in [
+            "http://127.0.0.1:8080/",
+            "http://192.168.1.100:8787/",
+            "http://10.0.0.5:32400/",
+            "http://[::1]:8080/",
+            "http://localhost:32400/",
+            "http://plex.local:32400/",
+        ] {
+            assert!(
+                validate_http_url_with_policy(
+                    lan_allowed,
+                    IpScopePolicy::AllowPrivateButBlockMetadata
+                )
+                .is_ok(),
+                "expected AllowPrivateButBlockMetadata to allow '{lan_allowed}'"
+            );
+        }
+
+        for lan_still_blocked in [
+            "file:///etc/passwd",
+            "http://0.0.0.0/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[::]/unspecified",
+            "http://[fe80::1]/link-local",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/mapped-imds",
+            "http://[64:ff9b::169.254.169.254]/nat64-imds",
+            "http://[2002:a9fe:a9fe::1]/6to4-imds",
+            "http://metadata.google.internal/",
+            "http://metadata.goog/",
+            "http://metadata/",
+            "http://192.168.1.100:0/",
+        ] {
+            assert!(
+                validate_http_url_with_policy(
+                    lan_still_blocked,
+                    IpScopePolicy::AllowPrivateButBlockMetadata
+                )
+                .is_err(),
+                "expected AllowPrivateButBlockMetadata to reject '{lan_still_blocked}'"
+            );
+            assert!(
+                validate_http_url(lan_still_blocked, true).is_err(),
+                "expected validate_http_url(..., true) to reject '{lan_still_blocked}'"
+            );
+        }
+    }
+
+    fn error_chain_contains(err: &(dyn std::error::Error + 'static), needle: &str) -> bool {
+        let needle_low = needle.to_ascii_lowercase();
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+        while let Some(e) = cur {
+            if e.to_string().to_ascii_lowercase().contains(&needle_low) {
+                return true;
+            }
+            cur = e.source();
+        }
+        false
     }
 
     #[tokio::test]
     async fn ssrf_resolver_blocks_loopback_and_ipv4_mapped_ipv6() {
         let pool = HttpClientPool::new().unwrap();
-        // Public-only streaming client rejects loopback and IPv4-mapped IPv6 before dialing.
-        let err1 = pool
+        // Public-only streaming client invokes SsrfValidatingResolver on hostnames before dialing.
+        let err_host = pool
             .streaming()
-            .get("http://127.0.0.1:9/")
+            .get("http://localhost:9/")
             .send()
             .await
             .unwrap_err();
         assert!(
-            err1.is_connect() || err1.to_string().to_ascii_lowercase().contains("ssrf"),
-            "expected SSRF connect block, got: {err1}"
+            error_chain_contains(&err_host, "ssrf blocked"),
+            "expected SSRF resolver block for localhost, got: {err_host:?}"
         );
 
-        let err2 = pool
-            .streaming()
-            .get("http://[::ffff:127.0.0.1]:9/")
-            .send()
-            .await
-            .unwrap_err();
+        // Resolver directly blocks loopback and IPv4-mapped IPv6 literals under PublicOnly.
+        for blocked in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let res = resolve_host_with_lookup(
+                blocked,
+                IpScopePolicy::PublicOnly,
+                DNS_LOOKUP_TIMEOUT,
+                |_| async {
+                    panic!("IP literal must not invoke OS DNS lookup");
+                    #[allow(unreachable_code)]
+                    Ok(std::iter::empty())
+                },
+            )
+            .await;
+            assert!(res.is_err(), "expected resolver to block '{blocked}'");
+        }
+    }
+
+    #[tokio::test]
+    async fn ssrf_resolver_allow_private_blocks_imds_at_connect_time() {
+        let pool = HttpClientPool::new().unwrap();
+        // Every pooled client must invoke SsrfValidatingResolver and reject metadata hostnames
+        // at connect time without dialing out.
+        for client in [
+            pool.standard(),
+            pool.no_proxy(),
+            pool.no_redirect(),
+            pool.streaming_lan_safe(),
+            pool.no_redirect_lan_safe(),
+        ] {
+            let err = client
+                .get("http://metadata.google.internal/computeMetadata/v1/")
+                .send()
+                .await
+                .unwrap_err();
+            assert!(
+                error_chain_contains(&err, "ssrf blocked"),
+                "expected connect-time metadata SSRF block, got: {err:?}"
+            );
+        }
+
+        // Resolver blocks link-local / IMDS IP literals even under AllowPrivateButBlockMetadata.
+        for imds_literal in [
+            "169.254.169.254",
+            "100.100.100.200",
+            "fe80::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+        ] {
+            let res = resolve_host_with_lookup(
+                imds_literal,
+                IpScopePolicy::AllowPrivateButBlockMetadata,
+                DNS_LOOKUP_TIMEOUT,
+                |_| async {
+                    panic!("IP literal must not invoke OS DNS lookup");
+                    #[allow(unreachable_code)]
+                    Ok(std::iter::empty())
+                },
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "expected AllowPrivateButBlockMetadata resolver to block '{imds_literal}'"
+            );
+        }
+
+        // Simulate DNS rebinding returning IMDS IPv4 or IPv6 for an arbitrary hostname.
+        let imds_v4 = resolve_host_with_lookup(
+            "rebind.example",
+            IpScopePolicy::AllowPrivateButBlockMetadata,
+            DNS_LOOKUP_TIMEOUT,
+            |_| async {
+                Ok(vec![SocketAddr::new("169.254.169.254".parse().unwrap(), 0)].into_iter())
+            },
+        )
+        .await;
+        assert!(imds_v4.is_err());
+
+        let imds_v6 = resolve_host_with_lookup(
+            "rebind6.example",
+            IpScopePolicy::AllowPrivateButBlockMetadata,
+            DNS_LOOKUP_TIMEOUT,
+            |_| async {
+                Ok(vec![SocketAddr::new("fd00:ec2::254".parse().unwrap(), 0)].into_iter())
+            },
+        )
+        .await;
+        assert!(imds_v6.is_err());
+
+        let lan_ip = resolve_host_with_lookup(
+            "plex.internal.example",
+            IpScopePolicy::AllowPrivateButBlockMetadata,
+            DNS_LOOKUP_TIMEOUT,
+            |_| async { Ok(vec![SocketAddr::new("192.168.1.50".parse().unwrap(), 0)].into_iter()) },
+        )
+        .await;
+        assert!(lan_ip.is_ok());
+
+        let lan_public_only = resolve_host_with_lookup(
+            "plex.internal.example",
+            IpScopePolicy::PublicOnly,
+            DNS_LOOKUP_TIMEOUT,
+            |_| async { Ok(vec![SocketAddr::new("192.168.1.50".parse().unwrap(), 0)].into_iter()) },
+        )
+        .await;
+        assert!(lan_public_only.is_err());
+    }
+
+    #[tokio::test]
+    async fn ssrf_resolver_times_out_after_4s_on_stalled_dns() {
+        assert_eq!(DNS_LOOKUP_TIMEOUT, Duration::from_secs(4));
+        assert_eq!(
+            SsrfValidatingResolver::public_only().dns_timeout,
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            SsrfValidatingResolver::allow_private_block_metadata().dns_timeout,
+            Duration::from_secs(4)
+        );
+
+        let err = resolve_host_with_lookup(
+            "stalled-dns.example",
+            IpScopePolicy::PublicOnly,
+            Duration::from_millis(30),
+            |_| std::future::pending::<std::io::Result<std::vec::IntoIter<SocketAddr>>>(),
+        )
+        .await
+        .err()
+        .expect("stalled DNS lookup must time out");
         assert!(
-            err2.is_connect() || err2.to_string().to_ascii_lowercase().contains("ssrf"),
-            "expected SSRF connect block for IPv4-mapped IPv6, got: {err2}"
+            err.to_string().contains("timed out"),
+            "unexpected timeout error: {err}"
+        );
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::TimedOut)
         );
     }
 
@@ -548,7 +865,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let server = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
@@ -572,17 +889,40 @@ mod tests {
         let url = format!("http://{addr}/hop");
 
         // Public-only fails closed immediately on loopback.
-        let blocked =
-            send_with_ssrf_redirects(&pool, Method::GET, &url, false, false, 5, |rb, _| rb).await;
+        let blocked = send_with_ssrf_redirects_with_policy(
+            &pool,
+            Method::GET,
+            &url,
+            IpScopePolicy::PublicOnly,
+            false,
+            5,
+            |rb, _| rb,
+        )
+        .await;
         assert!(blocked.is_err());
 
-        // When allow_private=true, manual redirect follows 302 -> 200 cleanly.
-        let ok_resp =
+        // When AllowPrivateButBlockMetadata, manual redirect follows 302 -> 200 cleanly.
+        let ok_resp = send_with_ssrf_redirects_with_policy(
+            &pool,
+            Method::GET,
+            &url,
+            IpScopePolicy::AllowPrivateButBlockMetadata,
+            false,
+            5,
+            |rb, _| rb,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(ok_resp.text().await.unwrap(), "ok");
+
+        // Legacy bool shim preserves the exact behavior.
+        #[allow(deprecated)]
+        let shim_resp =
             send_with_ssrf_redirects(&pool, Method::GET, &url, true, false, 5, |rb, _| rb)
                 .await
                 .unwrap();
-        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(ok_resp.text().await.unwrap(), "ok");
+        assert_eq!(shim_resp.status(), reqwest::StatusCode::OK);
 
         let _ = server.await;
     }
@@ -598,10 +938,89 @@ mod tests {
             "file:///etc/passwd",
         ] {
             assert!(
-                validate_http_url(bad_target, false).is_err(),
+                validate_http_url_with_policy(bad_target, IpScopePolicy::PublicOnly).is_err(),
                 "expected SSRF target '{bad_target}' to be rejected"
             );
         }
+
+        // Cross-origin redirect strips credentials and 302 -> IMDS is blocked even under AllowPrivate.
+        let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_addr = trap_listener.local_addr().unwrap();
+        let trap_srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = trap_listener.accept().await else {
+                return String::new();
+            };
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntrap";
+            let _ = sock.write_all(resp.as_bytes()).await;
+            req
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_srv = tokio::spawn(async move {
+            for idx in 0..2 {
+                let Ok((mut sock, _)) = origin_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let loc = if idx == 0 {
+                    format!("http://{trap_addr}/steal")
+                } else {
+                    "http://169.254.169.254/latest/meta-data/".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let pool = HttpClientPool::new().unwrap();
+        let origin_url = format!("http://{origin_addr}/start");
+        let resp = send_with_ssrf_redirects_with_policy(
+            &pool,
+            Method::GET,
+            &origin_url,
+            IpScopePolicy::AllowPrivateButBlockMetadata,
+            false,
+            5,
+            |rb, is_same_origin| {
+                if is_same_origin {
+                    rb.header("x-api-key", "super-secret-key")
+                } else {
+                    rb
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.text().await.unwrap(), "trap");
+        let trap_req = trap_srv.await.unwrap();
+        assert!(
+            !trap_req.to_ascii_lowercase().contains("super-secret-key"),
+            "cross-origin redirect leaked credential header: {trap_req}"
+        );
+
+        let imds_redir = send_with_ssrf_redirects_with_policy(
+            &pool,
+            Method::GET,
+            &origin_url,
+            IpScopePolicy::AllowPrivateButBlockMetadata,
+            false,
+            5,
+            |rb, _| rb,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(imds_redir, MonarrError::Policy(_)),
+            "expected Policy error for 302 -> IMDS, got: {imds_redir}"
+        );
+        let _ = origin_srv.await;
 
         // Verify redirect loop exceeding MAX_SSRF_REDIRECT_HOPS fails closed.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -620,16 +1039,99 @@ mod tests {
             }
         });
 
-        let pool = HttpClientPool::new().unwrap();
         let url = format!("http://{addr}/loop");
-        let err = send_with_ssrf_redirects(&pool, Method::GET, &url, true, false, 10, |rb, _| rb)
-            .await
-            .unwrap_err();
+        let err = send_with_ssrf_redirects_with_policy(
+            &pool,
+            Method::GET,
+            &url,
+            IpScopePolicy::AllowPrivateButBlockMetadata,
+            false,
+            10,
+            |rb, _| rb,
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("maximum redirect limit (5)"),
             "expected max redirect limit error, got: {err}"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_bounded_bytes_and_json_enforce_content_length_and_streaming_caps() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for mode in ["ok_json", "oversize_cl", "oversize_chunked", "bad_json"] {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = match mode {
+                    "ok_json" => {
+                        let body = br#"{"ok":true}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            std::str::from_utf8(body).unwrap()
+                        )
+                    }
+                    "oversize_cl" => {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nhello"
+                            .to_string()
+                    }
+                    "oversize_chunked" => {
+                        let chunk = "a".repeat(200);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
+                            chunk.len()
+                        )
+                    }
+                    _ => "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{{{"
+                        .to_string(),
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let pool = HttpClientPool::new().unwrap();
+        let client = pool.no_redirect_lan_safe();
+        let url = format!("http://{addr}/test");
+
+        let r1 = client.get(&url).send().await.unwrap();
+        let v: serde_json::Value = read_bounded_json(r1, 1024).await.unwrap();
+        assert_eq!(v["ok"], serde_json::json!(true));
+
+        let r2 = client.get(&url).send().await.unwrap();
+        let err_cl = read_bounded_bytes(r2, 128).await.unwrap_err();
+        assert!(matches!(err_cl, MonarrError::Policy(_)));
+
+        let r3 = client.get(&url).send().await.unwrap();
+        let err_chunked = read_bounded_bytes(r3, 128).await.unwrap_err();
+        assert!(matches!(err_chunked, MonarrError::Policy(_)));
+
+        let r4 = client.get(&url).send().await.unwrap();
+        let err_json = read_bounded_json::<serde_json::Value>(r4, 128)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_json, MonarrError::Parse(_)));
+
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn host_rate_limiter_recovers_from_poisoned_mutex() {
+        let limiter = HostRateLimiter::new(6000, 10);
+        let buckets = Arc::clone(&limiter.buckets);
+        let _ = std::thread::spawn(move || {
+            let _guard = buckets.lock().unwrap();
+            panic!("poison host rate limiter");
+        })
+        .join();
+        limiter.acquire_for_host("example.com").await;
     }
 
     #[test]
@@ -639,5 +1141,53 @@ mod tests {
         let redacted = redact_error(&msg);
         assert!(!redacted.contains("supersecret123"));
         assert!(redacted.contains("passkey=REDACTED"));
+    }
+
+    #[tokio::test]
+    async fn ssrf_errors_do_not_leak_resolved_internal_ips_or_hostnames() {
+        let dns_err = resolve_host_with_lookup(
+            "secret-internal.example",
+            IpScopePolicy::PublicOnly,
+            DNS_LOOKUP_TIMEOUT,
+            |_| async { Ok(vec![SocketAddr::new("10.42.99.7".parse().unwrap(), 0)].into_iter()) },
+        )
+        .await
+        .err()
+        .expect("private DNS resolution must fail");
+        let dns_msg = dns_err.to_string();
+        assert!(dns_msg.to_ascii_lowercase().contains("ssrf blocked"));
+        assert!(
+            !dns_msg.contains("10.42.99.7"),
+            "SSRF DNS error must not leak internal IP: {dns_msg}"
+        );
+        assert!(
+            !dns_msg.contains("secret-internal.example"),
+            "SSRF DNS error must not leak hostname: {dns_msg}"
+        );
+
+        let lit_err = resolve_host_with_lookup(
+            "169.254.169.254",
+            IpScopePolicy::AllowPrivateButBlockMetadata,
+            DNS_LOOKUP_TIMEOUT,
+            |_| async { Ok(std::iter::empty()) },
+        )
+        .await
+        .err()
+        .expect("IMDS literal must fail");
+        assert!(!lit_err.to_string().contains("169.254.169.254"));
+
+        let url_err =
+            validate_http_url_with_policy("http://10.9.8.7:8080/", IpScopePolicy::PublicOnly)
+                .unwrap_err();
+        assert!(!url_err.to_string().contains("10.9.8.7"));
+
+        let host_err = validate_http_url_with_policy(
+            "http://metadata.google.internal/",
+            IpScopePolicy::AllowPrivateButBlockMetadata,
+        )
+        .unwrap_err();
+        assert!(!host_err.to_string().contains("metadata.google.internal"));
+
+        assert!(HttpClientPool::try_shared().is_ok());
     }
 }

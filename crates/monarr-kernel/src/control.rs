@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use monarr_core::{
     AddTransferRequest, CatalogItem, DeletePolicy, MediaKind, ModuleDescriptor, ModuleId,
-    MonarrError, Result, SearchQuery, SecretString, TransferAction, TransferInfo,
+    MonarrError, QbitAddOptions, QbitCategoryOptions, Result, SearchQuery, SecretString,
+    TransferAction, TransferInfo,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -68,6 +69,13 @@ pub trait ControlPlane: Send + Sync {
     }
     async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn add_transfer_with_options(
+        &self,
+        req: AddTransferRequest,
+        _opts: QbitAddOptions,
+    ) -> Result<TransferInfo> {
+        self.add_transfer(req).await
     }
     async fn control_transfer(
         &self,
@@ -476,6 +484,13 @@ pub trait ControlPlane: Send + Sync {
     async fn transfer_global_limits(&self, _update: Option<Value>) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
+    async fn transfer_global_limits_for_instance(
+        &self,
+        _instance_id: Option<&str>,
+        update: Option<Value>,
+    ) -> Result<Value> {
+        self.transfer_global_limits(update).await
+    }
     async fn transfer_routing_status(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
@@ -485,38 +500,8 @@ pub trait ControlPlane: Send + Sync {
     async fn migrate_transfers(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
-    async fn bt_native_telemetry(&self) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
-    }
-    async fn bt_native_set_strict_mode(&self, _enabled: bool) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
-    }
-    async fn bt_native_dials_get(&self) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
-    }
-    async fn bt_native_dials_patch(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
-    }
-    async fn bt_native_dials_commit(&self) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
-    }
-    async fn bt_native_dials_rollback(&self) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
-    }
-    async fn bt_native_telemetry_windows(&self) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
-    }
-    async fn bt_native_diagnose(&self) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
-    }
-    async fn bt_native_diagnose_torrent(&self, _info_hash: &str) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
-    }
-    async fn bt_banned_ips(&self) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
-    }
-    async fn bt_native_rl_control(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+    async fn diagnose_transfer(&self, _info_hash: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
 
     // -------------------------------------------------------------------------
@@ -1546,37 +1531,64 @@ pub trait ControlPlane: Send + Sync {
     }
 
     // -------------------------------------------------------------------------
-    // Parity 11: qBittorrent & Native BitTorrent Deep Control
+    // Deep qBittorrent Control, Fleet Observability & Transfer Operations
     // -------------------------------------------------------------------------
 
     async fn bt_piece_states(&self, _info_hash: &str) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
-    async fn bt_list_categories(&self) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+    async fn bt_list_categories(&self, _instance_id: Option<&str>) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn bt_upsert_category(
         &self,
+        _instance_id: Option<&str>,
         _name: &str,
         _save_path: &str,
         _download_path: Option<&str>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
-    async fn bt_remove_categories(&self, _names: Vec<String>) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+    async fn bt_upsert_category_with_options(
+        &self,
+        instance_id: Option<&str>,
+        name: &str,
+        opts: QbitCategoryOptions,
+    ) -> Result<Value> {
+        self.bt_upsert_category(
+            instance_id,
+            name,
+            &opts.save_path,
+            opts.download_path.as_deref(),
+        )
+        .await
     }
-    async fn bt_list_tags(&self) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+    async fn bt_remove_categories(
+        &self,
+        _instance_id: Option<&str>,
+        _names: Vec<String>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
-    async fn bt_create_tags(&self, _tags: Vec<String>) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+    async fn bt_list_tags(&self, _instance_id: Option<&str>) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
-    async fn bt_delete_tags(&self, _tags: Vec<String>) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+    async fn bt_create_tags(
+        &self,
+        _instance_id: Option<&str>,
+        _tags: Vec<String>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn bt_delete_tags(
+        &self,
+        _instance_id: Option<&str>,
+        _tags: Vec<String>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn bt_set_queue_priority(&self, _info_hash: &str, _op: &str) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn bt_rename_file(
         &self,
@@ -1584,7 +1596,7 @@ pub trait ControlPlane: Send + Sync {
         _old_path: &str,
         _new_path: &str,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn bt_rename_folder(
         &self,
@@ -1592,7 +1604,7 @@ pub trait ControlPlane: Send + Sync {
         _old_path: &str,
         _new_path: &str,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn bt_reannounce(&self, _info_hash: &str) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
@@ -1622,11 +1634,122 @@ pub trait ControlPlane: Send + Sync {
     async fn bt_toggle_first_last(&self, _info_hash: &str) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
-    async fn bt_queue_prefs_get(&self) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+    async fn transfer_rename(&self, _info_hash: &str, _new_name: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
-    async fn bt_queue_prefs_save(&self, _prefs: Value) -> Result<Value> {
-        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+    async fn transfer_webseeds(&self, _info_hash: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn transfer_batch_control(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_instances_list(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_instance_preferences_get(&self, _instance_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_instance_preferences_patch(
+        &self,
+        _instance_id: &str,
+        _patch: Value,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_instance_logs(
+        &self,
+        _instance_id: &str,
+        _kind: &str,
+        _last_known_id: Option<i64>,
+        _limit: usize,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_instance_verify_paths(&self, _instance_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_instance_diagnose(&self, _instance_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_instance_network_interfaces(&self, _instance_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_instance_test(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_session_control(&self, _instance_id: &str, _action: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_speed_limits_v2(
+        &self,
+        _instance_id: &str,
+        _update: Option<Value>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_free_space_at_path(&self, _instance_id: &str, _path: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_rotate_api_key(&self, _instance_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_fleet_ip_audit(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_db_health(&self, _instance_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_db_backup(&self, _instance_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_db_compact(&self, _instance_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_managed_status(&self, _instance_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_managed_action(&self, _instance_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_hook_ingest(
+        &self,
+        _instance_id: &str,
+        _timestamp: &str,
+        _signature: &str,
+        _raw_body: &[u8],
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_tuner_status(&self, _instance_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn qbit_tuner_control(&self, _instance_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn transfer_set_comment(
+        &self,
+        _hashes: &[String],
+        _comment: &str,
+        _instance_id: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn transfer_piece_availability(&self, _info_hash: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn transfer_webseeds_mutate(&self, _info_hash: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn transfer_add_peers(
+        &self,
+        _hashes: &[String],
+        _peers: &[String],
+        _instance_id: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn torrent_create(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
 
     // -------------------------------------------------------------------------
@@ -1833,11 +1956,120 @@ pub trait ControlPlane: Send + Sync {
     }
 }
 
+/// Opaque authenticated caller context returned by [`McpHttpBridge::authorize_http_token`]
+/// (e.g., carrying caller policy metadata) without coupling `monarr-kernel` or
+/// `monarr-web` directly to `monarr-mcp`.
+#[derive(Clone, Debug)]
+pub struct McpHttpAuthContext {
+    inner: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl McpHttpAuthContext {
+    /// Wrap an arbitrary typed caller policy or auth payload inside an opaque context.
+    pub fn new<T: Send + Sync + 'static>(ctx: T) -> Self {
+        Self {
+            inner: std::sync::Arc::new(ctx),
+        }
+    }
+
+    /// Borrow the underlying concrete auth payload if it matches `T`.
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.inner.downcast_ref::<T>()
+    }
+
+    /// Clone the underlying `Arc<T>` if the concrete auth payload matches `T`.
+    pub fn downcast_arc<T: Send + Sync + 'static>(&self) -> Option<std::sync::Arc<T>> {
+        std::sync::Arc::clone(&self.inner).downcast::<T>().ok()
+    }
+}
+
+/// Authorization failure returned by [`McpHttpBridge::authorize_http_token`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpHttpAuthError {
+    Unauthorized(String),
+    ScopeDenied(String),
+}
+
+impl std::fmt::Display for McpHttpAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unauthorized(msg) => write!(f, "unauthorized: {msg}"),
+            Self::ScopeDenied(msg) => write!(f, "scope denied: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for McpHttpAuthError {}
+
 /// Decoupled HTTP transport bridge for Streamable HTTP `/mcp` so `monarr-web`
 /// does not depend on `monarr-mcp` at compile time.
 #[async_trait]
 pub trait McpHttpBridge: Send + Sync {
     fn auth_token(&self) -> Option<&SecretString>;
-    fn max_message_bytes(&self) -> usize;
+    fn max_message_bytes(&self) -> usize {
+        24 * 1024 * 1024
+    }
     async fn handle_jsonrpc_bytes(&self, body: &[u8]) -> Option<Value>;
+
+    /// Verify a bearer/API token (such as a `cap1.*` capability token) for HTTP `/mcp`.
+    async fn authorize_http_token(
+        &self,
+        _token: &str,
+    ) -> std::result::Result<Option<McpHttpAuthContext>, McpHttpAuthError> {
+        Ok(None)
+    }
+
+    /// Dispatch raw JSON-RPC bytes using an optional authenticated context from
+    /// [`McpHttpBridge::authorize_http_token`].
+    async fn handle_jsonrpc_bytes_with_auth(
+        &self,
+        body: &[u8],
+        _auth: Option<McpHttpAuthContext>,
+    ) -> Option<Value> {
+        self.handle_jsonrpc_bytes(body).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MinimalBridge;
+
+    #[async_trait]
+    impl McpHttpBridge for MinimalBridge {
+        fn auth_token(&self) -> Option<&SecretString> {
+            None
+        }
+
+        async fn handle_jsonrpc_bytes(&self, body: &[u8]) -> Option<Value> {
+            serde_json::from_slice(body).ok()
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_http_bridge_defaults_and_auth_context_work() {
+        let bridge = MinimalBridge;
+        assert_eq!(bridge.max_message_bytes(), 24 * 1024 * 1024);
+        assert!(bridge.authorize_http_token("any").await.unwrap().is_none());
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct TestPolicy(&'static str);
+        let ctx = McpHttpAuthContext::new(TestPolicy("cap1"));
+        assert_eq!(ctx.downcast_ref::<TestPolicy>(), Some(&TestPolicy("cap1")));
+        assert!(ctx.downcast_ref::<u32>().is_none());
+        let arc_ctx = ctx.downcast_arc::<TestPolicy>().unwrap();
+        assert_eq!(*arc_ctx, TestPolicy("cap1"));
+
+        let res = bridge
+            .handle_jsonrpc_bytes_with_auth(br#"{"jsonrpc":"2.0"}"#, Some(ctx))
+            .await
+            .unwrap();
+        assert_eq!(res["jsonrpc"], "2.0");
+
+        let unauth = McpHttpAuthError::Unauthorized("bad token".into());
+        let denied = McpHttpAuthError::ScopeDenied("missing mcp:admin".into());
+        assert_eq!(unauth.to_string(), "unauthorized: bad token");
+        assert_eq!(denied.to_string(), "scope denied: missing mcp:admin");
+    }
 }

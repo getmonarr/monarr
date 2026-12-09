@@ -1,13 +1,14 @@
 use crate::epg::resolve_programmes_for_channels;
 use crate::protocols::auth::{
-    authenticate_client_token, extract_peer_ip, format_channel_number, load_scoped_channels,
-    normalize_base_url, resolve_effective_stream_profile, ClientProtocolScope, ScopedChannel,
+    authenticate_client_token, extract_peer_ip, format_channel_number, is_token_active_and_scoped,
+    load_authorized_channel_for_token, load_scoped_channels, normalize_base_url,
+    resolve_effective_stream_profile, ClientProtocolScope, ScopedChannel,
 };
 use crate::protocols::hdhr::set_live_stream_headers;
 use crate::proxy::{read_live_hls_segment, ClientConnectMeta, SubscribeOutcome};
 use crate::LiveTvEngine;
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -15,7 +16,15 @@ use axum::Router;
 use chrono::{TimeZone, Utc};
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use monarr_db::livetv::LiveTvClientTokenRow;
+use serde::Deserialize;
 use std::io::Write;
+
+#[derive(Debug, Default, Deserialize)]
+struct LiveStreamQuery {
+    #[serde(default)]
+    client_id: Option<String>,
+}
 
 pub fn m3u_out_router(engine: LiveTvEngine) -> Router {
     Router::new()
@@ -80,7 +89,10 @@ pub fn render_tokenized_m3u(
     raw_token: &str,
     channels: &[ScopedChannel],
 ) -> String {
-    let mut out = format!("#EXTM3U url-tvg=\"{base_url}/livetv/epg/{raw_token}.xml.gz\"\n");
+    let safe_base = sanitize_m3u_url(base_url);
+    let safe_base_attr = escape_m3u_attr(&safe_base);
+    let safe_token = sanitize_m3u_url(raw_token);
+    let mut out = format!("#EXTM3U url-tvg=\"{safe_base_attr}/livetv/epg/{safe_token}.xml.gz\"\n");
     for sc in channels {
         let ch = &sc.channel;
         let chno = format_channel_number(sc.effective_number);
@@ -92,7 +104,10 @@ pub fn render_tokenized_m3u(
         let tvg_id = ch.epg_channel_id.as_deref().unwrap_or(&ch.id);
         let logo_attr = if ch.logo_url_hint.is_some() {
             let logo_path = engine.logos().signed_logo_path(&ch.id);
-            format!(" tvg-logo=\"{base_url}{logo_path}\"")
+            format!(
+                " tvg-logo=\"{safe_base_attr}{}\"",
+                escape_m3u_attr(&sanitize_m3u_url(&logo_path))
+            )
         } else {
             String::new()
         };
@@ -108,13 +123,13 @@ pub fn render_tokenized_m3u(
         };
         out.push_str(&format!(
             "#EXTINF:-1 tvg-id=\"{}\" tvg-name=\"{}\" tvg-chno=\"{}\"{logo_attr} group-title=\"{}\"{catchup_attr},{}\n\
-             {base_url}/livetv/stream/{raw_token}/{}\n",
+             {safe_base}/livetv/stream/{safe_token}/{}\n",
             escape_m3u_attr(tvg_id),
             escape_m3u_attr(&ch.name),
             chno,
             escape_m3u_attr(group_name),
-            ch.name,
-            ch.id,
+            sanitize_m3u_text(&ch.name),
+            sanitize_m3u_url(&ch.id),
         ));
     }
     out
@@ -166,12 +181,17 @@ async fn serve_xmltv_epg(
     };
 
     if gzip_requested {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        if encoder.write_all(xml.as_bytes()).is_err() {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "gzip encode failed").into_response();
-        }
-        let Ok(compressed) = encoder.finish() else {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "gzip finish failed").into_response();
+        let compressed = match tokio::task::spawn_blocking(move || {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(xml.as_bytes())?;
+            encoder.finish()
+        })
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) | Err(_) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "gzip encode failed").into_response();
+            }
         };
         (
             StatusCode::OK,
@@ -271,36 +291,120 @@ pub async fn render_xmltv_for_channels(
 async fn serve_live_stream(
     State(engine): State<LiveTvEngine>,
     AxumPath((token, channel_id)): AxumPath<(String, String)>,
+    Query(query): Query<LiveStreamQuery>,
     method: Method,
     ext: Extensions,
 ) -> Response {
     let peer_ip = extract_peer_ip(&ext);
-    let tok =
-        match authenticate_client_token(engine.db(), &token, ClientProtocolScope::M3u, peer_ip)
+    let clean_channel_id = channel_id.strip_suffix(".ts").unwrap_or(&channel_id);
+
+    let (tok_opt, channel, client_name, protocol, requested_session_id, owner_key, max_streams) =
+        if token.starts_with("jfs_") {
+            let Some(req_cid) = query.client_id.as_deref() else {
+                return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+            };
+            let Some(grant) =
+                engine
+                    .hub()
+                    .verify_jf_stream_token(&token, clean_channel_id, Some(req_cid))
+            else {
+                return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+            };
+            let (tok_opt, profile_id, allow_adult): (
+                Option<LiveTvClientTokenRow>,
+                Option<String>,
+                bool,
+            ) = if let Some(tok_id) = grant.owner.strip_prefix("tok:") {
+                let Ok(Some(t)) = engine.db().get_livetv_client_token(tok_id).await else {
+                    return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+                };
+                if !is_token_active_and_scoped(&t, ClientProtocolScope::M3u, peer_ip) {
+                    return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+                }
+                let pid = t.profile_id.clone();
+                let adult = t.allow_adult_groups;
+                (Some(t), pid, adult)
+            } else if engine.jellyfin_auth_token().is_some() && grant.owner == "jf-server" {
+                (None, None, true)
+            } else {
+                return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+            };
+
+            let ch = match load_authorized_channel_for_token(
+                engine.db(),
+                clean_channel_id,
+                profile_id.as_deref(),
+                allow_adult,
+            )
             .await
-        {
-            Ok(Some(t)) => t,
-            Ok(None) => return (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            {
+                Ok(Some(c)) => c,
+                Ok(None) => return (StatusCode::NOT_FOUND, "channel not found").into_response(),
+                Err(e) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                }
+            };
+            let cname = tok_opt
+                .as_ref()
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| "Jellyfin".into());
+            let max_s = tok_opt
+                .as_ref()
+                .map(|t| u32::try_from(t.max_concurrent_streams.max(1)).unwrap_or(2))
+                .unwrap_or(4);
+            (
+                tok_opt,
+                ch,
+                cname,
+                "jellyfin".to_string(),
+                Some(grant.sid),
+                Some(grant.owner),
+                max_s,
+            )
+        } else {
+            let tok = match authenticate_client_token(
+                engine.db(),
+                &token,
+                ClientProtocolScope::M3u,
+                peer_ip,
+            )
+            .await
+            {
+                Ok(Some(t)) => t,
+                Ok(None) => return (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+                Err(e) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                }
+            };
+
+            let ch = match load_authorized_channel_for_token(
+                engine.db(),
+                clean_channel_id,
+                tok.profile_id.as_deref(),
+                tok.allow_adult_groups,
+            )
+            .await
+            {
+                Ok(Some(c)) => c,
+                Ok(None) => return (StatusCode::NOT_FOUND, "channel not found").into_response(),
+                Err(e) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                }
+            };
+
+            let cname = tok.name.clone();
+            let owner = format!("tok:{}", tok.id);
+            let max_s = u32::try_from(tok.max_concurrent_streams.max(1)).unwrap_or(2);
+            (
+                Some(tok),
+                ch,
+                cname,
+                "m3u".to_string(),
+                query.client_id,
+                Some(owner),
+                max_s,
+            )
         };
-
-    let channels = match load_scoped_channels(
-        engine.db(),
-        tok.profile_id.as_deref(),
-        tok.allow_adult_groups,
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-
-    let Some(scoped) = channels
-        .into_iter()
-        .find(|sc| sc.channel.id == channel_id || sc.channel.slug == channel_id)
-    else {
-        return (StatusCode::NOT_FOUND, "channel not found").into_response();
-    };
 
     // HEAD acquires 0 upstream slots.
     if method == Method::HEAD {
@@ -310,7 +414,8 @@ async fn serve_live_stream(
         return resp;
     }
 
-    let channel_profile = if let Some(pid) = tok.profile_id.as_deref() {
+    let channel_profile = if let Some(pid) = tok_opt.as_ref().and_then(|t| t.profile_id.as_deref())
+    {
         engine
             .db()
             .get_livetv_channel_profile(pid)
@@ -323,8 +428,8 @@ async fn serve_live_stream(
 
     let stream_profile = match resolve_effective_stream_profile(
         engine.db(),
-        &scoped.channel,
-        Some(&tok),
+        &channel,
+        tok_opt.as_ref(),
         channel_profile.as_ref(),
     )
     .await
@@ -334,19 +439,21 @@ async fn serve_live_stream(
     };
 
     let meta = ClientConnectMeta {
-        token_id: Some(tok.id.clone()),
-        client_name: tok.name.clone(),
+        token_id: tok_opt.as_ref().map(|t| t.id.clone()),
+        client_name,
         client_ip: peer_ip
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| "unknown".into()),
-        protocol: "m3u".into(),
-        max_concurrent_streams: u32::try_from(tok.max_concurrent_streams.max(1)).unwrap_or(2),
+        protocol,
+        max_concurrent_streams: max_streams,
         is_admin: false,
+        requested_session_id,
+        owner_key,
     };
 
     match engine
         .hub()
-        .subscribe_channel(&scoped.channel, &stream_profile, meta)
+        .subscribe_channel(&channel, &stream_profile, meta)
         .await
     {
         Ok(SubscribeOutcome::Stream(handle)) => {
@@ -368,6 +475,7 @@ async fn serve_live_stream(
             format!("rate limited; retry after {retry_after_ms}ms"),
         )
             .into_response(),
+        Err(monarr_core::MonarrError::Parse(msg)) => (StatusCode::BAD_REQUEST, msg).into_response(),
         Err(monarr_core::MonarrError::Policy(msg)) => {
             (StatusCode::SERVICE_UNAVAILABLE, msg).into_response()
         }
@@ -381,13 +489,26 @@ async fn serve_live_hls_segment(
     ext: Extensions,
 ) -> Response {
     let peer_ip = extract_peer_ip(&ext);
-    let Ok(Some(_tok)) =
+    let Ok(Some(tok)) =
         authenticate_client_token(engine.db(), &token, ClientProtocolScope::M3u, peer_ip).await
     else {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     };
 
-    match read_live_hls_segment(engine.data_dir(), &channel_id, &segment).await {
+    let ch = match load_authorized_channel_for_token(
+        engine.db(),
+        &channel_id,
+        tok.profile_id.as_deref(),
+        tok.allow_adult_groups,
+    )
+    .await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => return (StatusCode::NOT_FOUND, "segment not found").into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    match read_live_hls_segment(engine.data_dir(), &ch.id, &segment).await {
         Ok((bytes, ct)) => (
             StatusCode::OK,
             [
@@ -486,7 +607,17 @@ pub fn format_xmltv_utc(ts: i64) -> String {
 }
 
 pub fn escape_m3u_attr(s: &str) -> String {
-    s.replace('"', "'").replace(['\r', '\n'], " ")
+    s.replace('"', "'").replace(['\r', '\n', '\0'], " ")
+}
+
+/// Strip CR/LF/NUL from M3U `#EXTINF` display labels so playlist directives cannot be injected.
+pub fn sanitize_m3u_text(s: &str) -> String {
+    s.replace(['\r', '\n', '\0'], " ")
+}
+
+/// Strip CR/LF/NUL from M3U URL lines so extra playlist lines/directives cannot be injected.
+pub fn sanitize_m3u_url(s: &str) -> String {
+    s.replace(['\r', '\n', '\0'], "")
 }
 
 pub fn escape_xml(s: &str) -> String {
@@ -495,4 +626,18 @@ pub fn escape_xml(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m3u_sanitizers_strip_newlines_and_null_bytes() {
+        let injected = "News\r\n#EXTVLCOPT:network-caching=0\nhttp://evil.invalid/x.ts\0";
+        let label = sanitize_m3u_text(injected);
+        assert!(!label.contains('\n') && !label.contains('\r') && !label.contains('\0'));
+        let url = sanitize_m3u_url("http://example.com/a\r\n#EXTINF:-1,Evil\0");
+        assert!(!url.contains('\n') && !url.contains('\r') && !url.contains('\0'));
+    }
 }

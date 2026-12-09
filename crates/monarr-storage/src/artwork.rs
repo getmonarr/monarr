@@ -88,12 +88,19 @@ pub fn validate_allowed_upstream_artwork_url(
     let parsed = url::Url::parse(raw_url.trim())
         .map_err(|e| MonarrError::Parse(format!("invalid artwork URL: {e}")))?;
 
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(MonarrError::Policy(
+            "remote artwork URL must use http:// or https://".into(),
+        ));
+    }
+
     if let Some(extra) = extra_allowed_origin
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         if let Ok(extra_u) = url::Url::parse(extra) {
-            if parsed.scheme().eq_ignore_ascii_case(extra_u.scheme())
+            if matches!(extra_u.scheme(), "http" | "https")
+                && parsed.scheme().eq_ignore_ascii_case(extra_u.scheme())
                 && parsed.host_str() == extra_u.host_str()
                 && parsed.port_or_known_default() == extra_u.port_or_known_default()
             {
@@ -901,5 +908,28 @@ mod tests {
             "untouched k2 must be evicted"
         );
         assert!(store.read_cached("k3").is_some());
+    }
+
+    #[test]
+    fn extra_allowed_origin_rejects_non_http_schemes() {
+        assert!(
+            validate_allowed_upstream_artwork_url("file:///etc/passwd", Some("file:///")).is_err()
+        );
+        assert!(validate_allowed_upstream_artwork_url(
+            "ftp://plex.local/poster.jpg",
+            Some("ftp://plex.local")
+        )
+        .is_err());
+        assert!(validate_allowed_upstream_artwork_url(
+            "http://192.168.1.10:32400/library/metadata/1/thumb",
+            Some("http://192.168.1.10:32400")
+        )
+        .is_ok());
+        // Without extra_allowed_origin, allowlisted hosts still require https://.
+        assert!(validate_allowed_upstream_artwork_url(
+            "http://image.tmdb.org/t/p/original/abc.jpg",
+            None
+        )
+        .is_err());
     }
 }

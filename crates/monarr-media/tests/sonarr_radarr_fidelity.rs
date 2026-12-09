@@ -37,7 +37,7 @@ struct MockTransferBackend {
 #[async_trait]
 impl TransferBackend for MockTransferBackend {
     fn kind(&self) -> TransferBackendKind {
-        TransferBackendKind::NativeBt
+        TransferBackendKind::Qbittorrent
     }
 
     fn name(&self) -> &str {
@@ -60,7 +60,7 @@ impl TransferBackend for MockTransferBackend {
             id: format!("tr-{info_hash}"),
             info_hash,
             name,
-            backend: TransferBackendKind::NativeBt,
+            backend: TransferBackendKind::Qbittorrent,
             state: TransferState::Seeding,
             progress: 1.0,
             download_rate_bps: 0,
@@ -84,6 +84,7 @@ impl TransferBackend for MockTransferBackend {
             seeding_time_limit_mins: None,
             inactive_seeding_time_limit_mins: None,
             client_state: None,
+            ..TransferInfo::default()
         };
         self.transfers.lock().await.push(info.clone());
         Ok(info)

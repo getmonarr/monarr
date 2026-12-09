@@ -1,4 +1,5 @@
-use crate::types::{MediaKind, ModuleId, ModuleState, TransferBackendKind};
+use crate::qbit::{QbitServerState, QbitSyncStateKind, QbitVpnHealth};
+use crate::types::{MediaKind, ModuleId, ModuleState, TransferBackendKind, TransferInfo};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -8,6 +9,7 @@ use tokio::sync::broadcast;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum MonarrEvent {
     ModuleStateChanged {
         module: ModuleId,
@@ -373,6 +375,21 @@ pub enum MonarrEvent {
         total_bitrate_bps: u64,
         at: DateTime<Utc>,
     },
+    TransferDelta {
+        instance_id: String,
+        updated: Vec<TransferInfo>,
+        removed: Vec<String>,
+        server_state: Option<QbitServerState>,
+        at: DateTime<Utc>,
+    },
+    ClientHealthChanged {
+        instance_id: String,
+        backend: TransferBackendKind,
+        state: QbitSyncStateKind,
+        vpn_health: Option<QbitVpnHealth>,
+        detail: Option<String>,
+        at: DateTime<Utc>,
+    },
 }
 
 pub const RECENT_HISTORY_CAP: usize = 64;
@@ -400,7 +417,9 @@ impl EventBus {
         // operational history from the bounded 64-slot ring.
         if !matches!(
             event,
-            MonarrEvent::FeedDownloadProgress { .. } | MonarrEvent::LiveTvTelemetryTick { .. }
+            MonarrEvent::FeedDownloadProgress { .. }
+                | MonarrEvent::LiveTvTelemetryTick { .. }
+                | MonarrEvent::TransferDelta { .. }
         ) {
             if let Ok(mut buf) = self.recent.write() {
                 while buf.len() >= RECENT_HISTORY_CAP {

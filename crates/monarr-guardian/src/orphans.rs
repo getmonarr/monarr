@@ -463,6 +463,66 @@ impl OrphanManager {
         Ok(report)
     }
 
+    async fn discovered_download_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.download_roots.clone();
+        for qb in self.transfers.qbit_backends().await {
+            if let Ok(default_save) = qb.default_save_path().await {
+                let trimmed = default_save.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(local) = qb.translate_remote_to_local(Path::new(trimmed)) {
+                        if local.is_dir() && !roots.contains(&local) {
+                            roots.push(local);
+                        }
+                    }
+                }
+            }
+            if let Ok(cats) = qb.list_categories_impl().await {
+                for cat in cats {
+                    let trimmed = cat.save_path.trim();
+                    if !trimmed.is_empty() {
+                        if let Ok(local) = qb.translate_remote_to_local(Path::new(trimmed)) {
+                            if local.is_dir() && !roots.contains(&local) {
+                                roots.push(local);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        roots
+    }
+
+    async fn translate_transfers_to_local(&self, transfers: &[TransferInfo]) -> Vec<TransferInfo> {
+        let mut out = Vec::with_capacity(transfers.len());
+        for t in transfers {
+            let mut cloned = t.clone();
+            if let Ok(local_save) = self
+                .transfers
+                .translate_remote_to_local_for_instance(
+                    (!t.instance_id.is_empty()).then_some(t.instance_id.as_str()),
+                    &t.save_path,
+                )
+                .await
+            {
+                cloned.save_path = local_save;
+            }
+            for f in &mut cloned.files {
+                if let Ok(local_file) = self
+                    .transfers
+                    .translate_remote_to_local_for_instance(
+                        (!t.instance_id.is_empty()).then_some(t.instance_id.as_str()),
+                        &f.path,
+                    )
+                    .await
+                {
+                    f.path = local_file;
+                }
+            }
+            out.push(cloned);
+        }
+        out
+    }
+
     async fn scan_and_record_with_transfers_and_ctx(
         &self,
         cfg: &GuardianConfig,
@@ -471,7 +531,8 @@ impl OrphanManager {
         extra_skip_dirs: &[PathBuf],
     ) -> Result<(OrphanScanReport, Option<ProtectedInodeContext>)> {
         let now = Utc::now();
-        if self.download_roots.is_empty()
+        let roots = self.discovered_download_roots().await;
+        if roots.is_empty()
             || !hydration_complete
             || transfers.is_empty()
             || transfers
@@ -480,7 +541,7 @@ impl OrphanManager {
         {
             return Ok((
                 scan_orphans_with_context(
-                    &self.download_roots,
+                    &roots,
                     transfers,
                     &ProtectedInodeContext::default(),
                     cfg,
@@ -493,8 +554,7 @@ impl OrphanManager {
         }
 
         let raw_ctx = self.store.database().load_protected_inode_raw().await?;
-        let roots = self.download_roots.clone();
-        let transfers_owned = transfers.to_vec();
+        let transfers_owned = self.translate_transfers_to_local(transfers).await;
         let cfg_owned = cfg.clone();
         let extra = extra_skip_dirs.to_vec();
 
@@ -901,6 +961,7 @@ mod tests {
             seeding_time_limit_mins: None,
             inactive_seeding_time_limit_mins: None,
             client_state: None,
+            ..TransferInfo::default()
         }
     }
 

@@ -713,14 +713,7 @@ pub(crate) fn is_cacheable_globe_backend(backend: Option<&str>) -> bool {
     backend.is_none_or(|b| {
         matches!(
             b.trim().to_ascii_lowercase().as_str(),
-            "" | "all"
-                | "qbittorrent"
-                | "qbit"
-                | "native_bt"
-                | "native-bt"
-                | "monarr_bt"
-                | "monarr-bt"
-                | "transmission"
+            "" | "all" | "qbittorrent" | "qbit" | "transmission"
         )
     })
 }

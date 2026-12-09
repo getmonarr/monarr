@@ -218,18 +218,32 @@ pub async fn should_fetch_candidate(
                 }
             }
             if let Some(tracker) = candidate.tracker_domain {
-                if is_strict_whitelist_tracker_domain(tracker)
-                    && db
-                        .has_been_snatched(tracker, Some(&ih), None)
-                        .await
-                        .unwrap_or(false)
-                {
-                    return Ok(PreFetchDecision {
-                        should_fetch: false,
-                        reason: format!(
-                            "pre-fetch skip: infohash '{ih}' already snatched on strict tracker '{tracker}'"
-                        ),
-                    });
+                if is_strict_whitelist_tracker_domain(tracker) {
+                    match db.has_been_snatched(tracker, Some(&ih), None).await {
+                        Ok(true) => {
+                            return Ok(PreFetchDecision {
+                                should_fetch: false,
+                                reason: format!(
+                                    "pre-fetch skip: infohash '{ih}' already snatched on strict tracker '{tracker}'"
+                                ),
+                            });
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                tracker,
+                                info_hash = %ih,
+                                error = %err,
+                                "strict tracker snatch ledger lookup failed; failing closed to prevent repeat snatch"
+                            );
+                            return Ok(PreFetchDecision {
+                                should_fetch: false,
+                                reason: format!(
+                                    "pre-fetch fail-closed: unable to verify snatch history for strict tracker '{tracker}' ({err})"
+                                ),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -616,7 +630,7 @@ pub fn verify_partial_pieces(
 }
 
 /// Build `initial_file_priorities` mapping every missing (`None`) file index to
-/// `TransferFilePriority::DoNotDownload` (skip), preventing qBittorrent/NativeBt from
+/// `TransferFilePriority::DoNotDownload` (skip), preventing qBittorrent from
 /// preallocating or downloading missing sidecars.
 pub fn build_partial_file_priorities(
     matched_paths: &[Option<PathBuf>],
@@ -710,4 +724,45 @@ pub fn resolve_crossseed_category(cfg: &CrossSeedConfig, source_category: Option
         return format!("{src_cat}{suffix}");
     }
     cfg.category.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monarr_core::config::ExternalClientsConfig;
+
+    #[tokio::test]
+    async fn should_fetch_candidate_fails_closed_when_strict_snatch_db_lookup_errors() {
+        let db = Database::open_in_memory().unwrap();
+        // Drop tracker_snatches table to force Database::has_been_snatched to return Err.
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TABLE tracker_snatches;")
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+
+        let transfers = TransferRouter::new(ExternalClientsConfig::default());
+        let cfg = CrossSeedConfig::default();
+        let cand = PreFetchCandidate {
+            info_hash: Some("0123456789abcdef0123456789abcdef01234567"),
+            title: "Show.S01E01.1080p.WEB-DL-NTb",
+            tracker_domain: Some("broadcasthe.net"),
+            // size_bytes == 0 would normally return should_fetch = true if the snatch check failed open!
+            size_bytes: 0,
+        };
+
+        let decision = should_fetch_candidate(&db, &transfers, &cfg, &cand)
+            .await
+            .unwrap();
+        assert!(
+            !decision.should_fetch,
+            "DB error during strict tracker snatch check must fail closed"
+        );
+        assert!(
+            decision.reason.contains("fail-closed"),
+            "unexpected reason: {}",
+            decision.reason
+        );
+    }
 }

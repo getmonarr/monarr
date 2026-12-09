@@ -10,26 +10,36 @@ use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Duration;
 use tempfile::TempDir;
+use tracing::warn;
 
 const MAX_SNAPSHOT_DB_BYTES: u64 = 512 * 1024 * 1024;
+const SNAPSHOT_HEADROOM_MARGIN_BYTES: u64 = 16 * 1024 * 1024;
 
-pub const STRICT_WHITELIST_TRACKERS: &[&str] =
-    &["broadcasthe.net", "landof.tv", "passthepopcorn.me"];
-
-pub fn is_strict_whitelist_domain(domain: &str) -> bool {
-    let d = domain
-        .trim()
-        .to_ascii_lowercase()
-        .trim_end_matches('.')
-        .to_string();
-    !d.is_empty()
-        && STRICT_WHITELIST_TRACKERS
-            .iter()
-            .any(|r| d == *r || d.ends_with(&format!(".{r}")))
+fn ensure_snapshot_disk_headroom(dst_dir: &Path, required_bytes: u64) -> Result<()> {
+    let info = monarr_storage::StorageEngine::disk_space(dst_dir);
+    let needed = required_bytes.saturating_add(SNAPSHOT_HEADROOM_MARGIN_BYTES);
+    if info.total_space_bytes > 0 && info.free_space_bytes < needed {
+        return Err(MonarrError::Storage(format!(
+            "insufficient temporary disk headroom in '{}' for SQLite snapshot: need {} bytes ({} payload + {} margin), available {} bytes",
+            dst_dir.display(),
+            needed,
+            required_bytes,
+            SNAPSHOT_HEADROOM_MARGIN_BYTES,
+            info.free_space_bytes,
+        )));
+    }
+    Ok(())
 }
+
+pub use monarr_core::{
+    is_strict_whitelist_tracker_domain as is_strict_whitelist_domain,
+    STRICT_WHITELIST_TRACKER_DOMAINS,
+};
 
 #[derive(Default)]
 pub struct HarvestOutput {
@@ -38,9 +48,119 @@ pub struct HarvestOutput {
     pub warnings: Vec<String>,
 }
 
-/// Safely open a read-only SQLite snapshot by copying the database file (and optional `-wal`)
-/// into a temporary directory so the live upstream database is never opened or locked.
-pub fn open_sqlite_snapshot(src_db: &Path) -> Result<Option<(TempDir, Connection)>> {
+fn sqlite_sidecar_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut os: OsString = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn is_recoverable_snapshot_error(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(ffi, _) => matches!(
+            ffi.code,
+            rusqlite::ErrorCode::DatabaseBusy
+                | rusqlite::ErrorCode::DatabaseLocked
+                | rusqlite::ErrorCode::ReadOnly
+                | rusqlite::ErrorCode::CannotOpen
+                | rusqlite::ErrorCode::SystemIoFailure
+                | rusqlite::ErrorCode::PermissionDenied
+        ),
+        _ => false,
+    }
+}
+
+fn try_online_sqlite_backup(
+    src_db: &Path,
+    dst_db: &Path,
+) -> std::result::Result<Connection, rusqlite::Error> {
+    let src = Connection::open_with_flags(
+        src_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    src.busy_timeout(Duration::from_secs(2))?;
+    src.execute_batch("PRAGMA query_only = ON;")?;
+
+    {
+        let mut dst = Connection::open(dst_db)?;
+        dst.busy_timeout(Duration::from_secs(2))?;
+        let backup = rusqlite::backup::Backup::new(&src, &mut dst)?;
+        backup.run_to_completion(100, Duration::from_millis(25), None)?;
+    }
+    drop(src);
+
+    let conn = Connection::open_with_flags(
+        dst_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+    Ok(conn)
+}
+
+fn open_degraded_file_copy_snapshot(
+    src_db: &Path,
+    tmp: &TempDir,
+    fname: &str,
+) -> Result<Connection> {
+    let mut total_copy_bytes = std::fs::metadata(src_db)?.len();
+    let mut sidecars: Vec<(PathBuf, &str)> = Vec::new();
+    for suffix in ["-wal", "-shm"] {
+        let sidecar_src = sqlite_sidecar_path(src_db, suffix);
+        if sidecar_src.exists() && sidecar_src.is_file() {
+            let sidecar_len = std::fs::metadata(&sidecar_src)?.len();
+            if sidecar_len > MAX_SNAPSHOT_DB_BYTES {
+                return Err(MonarrError::Parse(format!(
+                    "upstream SQLite sidecar '{}' exceeds 512 MiB snapshot cap",
+                    sidecar_src.display()
+                )));
+            }
+            total_copy_bytes = total_copy_bytes.saturating_add(sidecar_len);
+            sidecars.push((sidecar_src, suffix));
+        }
+    }
+    ensure_snapshot_disk_headroom(tmp.path(), total_copy_bytes)?;
+
+    let dst_db = tmp.path().join(format!("degraded-{fname}"));
+    std::fs::copy(src_db, &dst_db)?;
+
+    for (sidecar_src, suffix) in sidecars {
+        let sidecar_dst = sqlite_sidecar_path(&dst_db, suffix);
+        std::fs::copy(&sidecar_src, &sidecar_dst)?;
+    }
+
+    let conn = Connection::open_with_flags(
+        &dst_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| MonarrError::Database(format!("snapshot open '{}': {e}", src_db.display())))?;
+    conn.execute_batch("PRAGMA query_only = ON;")
+        .map_err(|e| MonarrError::Database(format!("snapshot query_only failed: {e}")))?;
+
+    let mut stmt = conn
+        .prepare("PRAGMA quick_check(1)")
+        .map_err(|e| MonarrError::Database(format!("snapshot quick_check prepare failed: {e}")))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| MonarrError::Database(format!("snapshot quick_check query failed: {e}")))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| MonarrError::Database(format!("snapshot quick_check read failed: {e}")))?;
+    if rows.len() != 1 || rows[0] != "ok" {
+        return Err(MonarrError::Database(format!(
+            "degraded SQLite snapshot failed PRAGMA quick_check(1) for '{}': {:?}",
+            src_db.display(),
+            rows
+        )));
+    }
+    drop(stmt);
+    Ok(conn)
+}
+
+/// Safely open a read-only SQLite snapshot using `rusqlite::backup::Backup` from a read-only
+/// handle into a temporary directory, falling back to `.db`+`-wal`+`-shm` file copy +
+/// `PRAGMA quick_check(1)` ONLY when a read-only WAL/bind-mount open or busy lock prevents
+/// online backup (returning an explicit warning when degraded).
+pub fn open_sqlite_snapshot_with_warning(
+    src_db: &Path,
+) -> Result<Option<(TempDir, Connection, Option<String>)>> {
     if !src_db.exists() || !src_db.is_file() {
         return Ok(None);
     }
@@ -57,22 +177,33 @@ pub fn open_sqlite_snapshot(src_db: &Path) -> Result<Option<(TempDir, Connection
         .and_then(|s| s.to_str())
         .unwrap_or("snapshot.db");
     let dst_db = tmp.path().join(fname);
-    std::fs::copy(src_db, &dst_db)?;
 
-    let wal_src = PathBuf::from(format!("{}-wal", src_db.display()));
-    if wal_src.exists() && wal_src.is_file() {
-        let wal_dst = PathBuf::from(format!("{}-wal", dst_db.display()));
-        let _ = std::fs::copy(&wal_src, &wal_dst);
+    match try_online_sqlite_backup(src_db, &dst_db) {
+        Ok(conn) => Ok(Some((tmp, conn, None))),
+        Err(err) if is_recoverable_snapshot_error(&err) => {
+            warn!(
+                path = %src_db.display(),
+                error = %err,
+                "online SQLite backup failed; falling back to degraded .db/-wal/-shm copy + quick_check"
+            );
+            let conn = open_degraded_file_copy_snapshot(src_db, &tmp, fname)?;
+            let warning = format!(
+                "degraded SQLite file-copy snapshot fallback used for '{}' after online backup failed ({err}); PRAGMA quick_check(1) passed",
+                src_db.display()
+            );
+            Ok(Some((tmp, conn, Some(warning))))
+        }
+        Err(err) => Err(MonarrError::Database(format!(
+            "snapshot online backup '{}': {err}",
+            src_db.display()
+        ))),
     }
+}
 
-    let conn = Connection::open_with_flags(
-        &dst_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| MonarrError::Database(format!("snapshot open '{}': {e}", src_db.display())))?;
-    conn.execute_batch("PRAGMA query_only = ON;")
-        .map_err(|e| MonarrError::Database(format!("snapshot query_only failed: {e}")))?;
-    Ok(Some((tmp, conn)))
+/// Safely open a read-only SQLite snapshot into a temporary directory so the live upstream
+/// database is never mutated or exclusively locked.
+pub fn open_sqlite_snapshot(src_db: &Path) -> Result<Option<(TempDir, Connection)>> {
+    Ok(open_sqlite_snapshot_with_warning(src_db)?.map(|(tmp, conn, _)| (tmp, conn)))
 }
 
 pub fn harvest_all_apps(apps: &mut Vec<DiscoveredApp>) -> HarvestOutput {
@@ -440,8 +571,11 @@ fn harvest_servarr(
     }
 
     app.db_file = Some(db_path.clone());
-    match open_sqlite_snapshot(&db_path) {
-        Ok(Some((_tmp, conn))) => {
+    match open_sqlite_snapshot_with_warning(&db_path) {
+        Ok(Some((_tmp, conn, warn_msg))) => {
+            if let Some(w) = warn_msg {
+                out.warnings.push(format!("{} DB snapshot: {w}", app.name));
+            }
             harvest_servarr_db(app, &conn, out, cross);
             if app.vault_slots.is_empty() {
                 app.auth_status = AuthHarvestStatus::NeedsManualSecret {
@@ -2192,22 +2326,29 @@ fn harvest_jellyfin(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         .find(|p| p.exists());
     if let Some(dp) = db_path {
         app.db_file = Some(dp.clone());
-        if let Ok(Some((_tmp, conn))) = open_sqlite_snapshot(&dp) {
-            if let Ok(tok) = conn.query_row(
-                "SELECT AccessToken FROM ApiKeys ORDER BY DateCreated DESC LIMIT 1",
-                [],
-                |r| r.get::<_, String>(0),
-            ) {
-                push_secret(
-                    out,
-                    app,
-                    "jellyfin.api_key".into(),
-                    "Jellyfin API Key".into(),
-                    "api_key",
-                    &tok,
-                );
-                app.auth_status = AuthHarvestStatus::HarvestedFromDb;
+        match open_sqlite_snapshot_with_warning(&dp) {
+            Ok(Some((_tmp, conn, warn_msg))) => {
+                if let Some(w) = warn_msg {
+                    out.warnings.push(format!("{} DB snapshot: {w}", app.name));
+                }
+                if let Ok(tok) = conn.query_row(
+                    "SELECT AccessToken FROM ApiKeys ORDER BY DateCreated DESC LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                ) {
+                    push_secret(
+                        out,
+                        app,
+                        "jellyfin.api_key".into(),
+                        "Jellyfin API Key".into(),
+                        "api_key",
+                        &tok,
+                    );
+                    app.auth_status = AuthHarvestStatus::HarvestedFromDb;
+                }
             }
+            Ok(None) => {}
+            Err(e) => out.warnings.push(format!("{} DB snapshot: {e}", app.name)),
         }
     }
     if app.vault_slots.is_empty() {
@@ -2289,12 +2430,19 @@ fn harvest_seerr(
         .find(|p| p.exists());
     if let Some(dp) = db_path {
         app.db_file = Some(dp.clone());
-        if let Ok(Some((_tmp, conn))) = open_sqlite_snapshot(&dp) {
-            if let Ok(cnt) = conn.query_row("SELECT COUNT(*) FROM media_request", [], |r| {
-                r.get::<_, i64>(0)
-            }) {
-                out.ecosystem.seerr_pending_requests += usize::try_from(cnt).unwrap_or(0);
+        match open_sqlite_snapshot_with_warning(&dp) {
+            Ok(Some((_tmp, conn, warn_msg))) => {
+                if let Some(w) = warn_msg {
+                    out.warnings.push(format!("{} DB snapshot: {w}", app.name));
+                }
+                if let Ok(cnt) = conn.query_row("SELECT COUNT(*) FROM media_request", [], |r| {
+                    r.get::<_, i64>(0)
+                }) {
+                    out.ecosystem.seerr_pending_requests += usize::try_from(cnt).unwrap_or(0);
+                }
             }
+            Ok(None) => {}
+            Err(e) => out.warnings.push(format!("{} DB snapshot: {e}", app.name)),
         }
     }
 }
@@ -2331,84 +2479,88 @@ fn harvest_autobrr(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         .find(|p| p.exists());
     if let Some(dp) = db_path {
         app.db_file = Some(dp.clone());
-        if let Ok(Some((_tmp, conn))) = open_sqlite_snapshot(&dp) {
-            let cols = table_columns(&conn, "irc_network");
-            if cols.contains("id") && cols.contains("name") && cols.contains("server") {
-                let pass_expr = if cols.contains("pass") {
-                    "pass"
-                } else {
-                    "NULL"
-                };
-                let mech_expr = if cols.contains("auth_mechanism") {
-                    "auth_mechanism"
-                } else {
-                    "NULL"
-                };
-                let account_expr = if cols.contains("auth_account") {
-                    "auth_account"
-                } else {
-                    "NULL"
-                };
-                let auth_pw_expr = if cols.contains("auth_password") {
-                    "auth_password"
-                } else {
-                    "NULL"
-                };
-                let port_expr = if cols.contains("port") {
-                    "COALESCE(port, 6697)"
-                } else {
-                    "6697"
-                };
-                let tls_expr = if cols.contains("tls") {
-                    "COALESCE(tls, 1)"
-                } else {
-                    "1"
-                };
-                let nick_expr = if cols.contains("nick") {
-                    "COALESCE(nick, '')"
-                } else {
-                    "''"
-                };
-                let enabled_expr = if cols.contains("enabled") {
-                    "COALESCE(enabled, 1)"
-                } else {
-                    "1"
-                };
-                let sql = format!(
+        match open_sqlite_snapshot_with_warning(&dp) {
+            Ok(Some((_tmp, conn, warn_msg))) => {
+                if let Some(w) = warn_msg {
+                    out.warnings.push(format!("{} DB snapshot: {w}", app.name));
+                }
+                let cols = table_columns(&conn, "irc_network");
+                if cols.contains("id") && cols.contains("name") && cols.contains("server") {
+                    let pass_expr = if cols.contains("pass") {
+                        "pass"
+                    } else {
+                        "NULL"
+                    };
+                    let mech_expr = if cols.contains("auth_mechanism") {
+                        "auth_mechanism"
+                    } else {
+                        "NULL"
+                    };
+                    let account_expr = if cols.contains("auth_account") {
+                        "auth_account"
+                    } else {
+                        "NULL"
+                    };
+                    let auth_pw_expr = if cols.contains("auth_password") {
+                        "auth_password"
+                    } else {
+                        "NULL"
+                    };
+                    let port_expr = if cols.contains("port") {
+                        "COALESCE(port, 6697)"
+                    } else {
+                        "6697"
+                    };
+                    let tls_expr = if cols.contains("tls") {
+                        "COALESCE(tls, 1)"
+                    } else {
+                        "1"
+                    };
+                    let nick_expr = if cols.contains("nick") {
+                        "COALESCE(nick, '')"
+                    } else {
+                        "''"
+                    };
+                    let enabled_expr = if cols.contains("enabled") {
+                        "COALESCE(enabled, 1)"
+                    } else {
+                        "1"
+                    };
+                    let sql = format!(
                     "SELECT id, name, server, {port_expr}, {tls_expr}, {nick_expr}, {pass_expr}, {mech_expr}, {account_expr}, {auth_pw_expr}, {enabled_expr} FROM irc_network"
                 );
-                if let Ok(mut stmt) = conn.prepare(&sql) {
-                    if let Ok(rows) = stmt.query_map([], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, i64>(4).unwrap_or(1) != 0,
-                            r.get::<_, String>(5)?,
-                            r.get::<_, Option<String>>(6)?,
-                            r.get::<_, Option<String>>(7)?,
-                            r.get::<_, Option<String>>(8)?,
-                            r.get::<_, Option<String>>(9)?,
-                            r.get::<_, i64>(10).unwrap_or(1) != 0,
-                        ))
-                    }) {
-                        for (
-                            net_id,
-                            name,
-                            server,
-                            port,
-                            tls,
-                            nick,
-                            pass,
-                            auth_mechanism,
-                            auth_account,
-                            auth_password,
-                            enabled,
-                        ) in rows.flatten()
-                        {
-                            let mut channels = Vec::new();
-                            if let Ok(mut cstmt) = conn.prepare(
+                    if let Ok(mut stmt) = conn.prepare(&sql) {
+                        if let Ok(rows) = stmt.query_map([], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, i64>(3)?,
+                                r.get::<_, i64>(4).unwrap_or(1) != 0,
+                                r.get::<_, String>(5)?,
+                                r.get::<_, Option<String>>(6)?,
+                                r.get::<_, Option<String>>(7)?,
+                                r.get::<_, Option<String>>(8)?,
+                                r.get::<_, Option<String>>(9)?,
+                                r.get::<_, i64>(10).unwrap_or(1) != 0,
+                            ))
+                        }) {
+                            for (
+                                net_id,
+                                name,
+                                server,
+                                port,
+                                tls,
+                                nick,
+                                pass,
+                                auth_mechanism,
+                                auth_account,
+                                auth_password,
+                                enabled,
+                            ) in rows.flatten()
+                            {
+                                let mut channels = Vec::new();
+                                if let Ok(mut cstmt) = conn.prepare(
                                 "SELECT name FROM irc_channel WHERE network_id = ?1 AND enabled = 1",
                             ) {
                                 if let Ok(crows) =
@@ -2417,82 +2569,85 @@ fn harvest_autobrr(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                                     channels.extend(crows.flatten());
                                 }
                             }
-                            let slug = bounded_slot_fragment(&name, 60);
-                            let mech = auth_mechanism
-                                .as_deref()
-                                .unwrap_or("")
-                                .trim()
-                                .to_ascii_lowercase();
-                            let clean_pass = pass
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|p| !p.is_empty())
-                                .map(ToOwned::to_owned);
-                            let clean_auth_pw = auth_password
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|p| !p.is_empty())
-                                .map(ToOwned::to_owned);
-                            let sasl_username = auth_account
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(ToOwned::to_owned);
+                                let slug = bounded_slot_fragment(&name, 60);
+                                let mech = auth_mechanism
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_ascii_lowercase();
+                                let clean_pass = pass
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|p| !p.is_empty())
+                                    .map(ToOwned::to_owned);
+                                let clean_auth_pw = auth_password
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|p| !p.is_empty())
+                                    .map(ToOwned::to_owned);
+                                let sasl_username = auth_account
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned);
 
-                            let (nickserv_secret, sasl_secret) = if mech.contains("sasl") {
-                                let sasl = clean_auth_pw.clone().or_else(|| clean_pass.clone());
-                                let nickserv = match (&clean_auth_pw, &clean_pass) {
-                                    (Some(a), Some(p)) if a != p => Some(p.clone()),
-                                    _ => None,
+                                let (nickserv_secret, sasl_secret) = if mech.contains("sasl") {
+                                    let sasl = clean_auth_pw.clone().or_else(|| clean_pass.clone());
+                                    let nickserv = match (&clean_auth_pw, &clean_pass) {
+                                        (Some(a), Some(p)) if a != p => Some(p.clone()),
+                                        _ => None,
+                                    };
+                                    (nickserv, sasl)
+                                } else {
+                                    let nickserv = clean_auth_pw.or(clean_pass);
+                                    (nickserv, None)
                                 };
-                                (nickserv, sasl)
-                            } else {
-                                let nickserv = clean_auth_pw.or(clean_pass);
-                                (nickserv, None)
-                            };
 
-                            let nickserv_slot = nickserv_secret.as_deref().map(|p| {
-                                let k = format!("racer.{slug}.nickserv_password");
-                                push_secret(
-                                    out,
-                                    app,
-                                    k.clone(),
-                                    format!("IRC ({name}) NickServ Password"),
-                                    "nickserv_password",
-                                    p,
-                                );
-                                k
-                            });
-                            let sasl_slot = sasl_secret.as_deref().map(|p| {
-                                let k = format!("racer.{slug}.sasl_password");
-                                push_secret(
-                                    out,
-                                    app,
-                                    k.clone(),
-                                    format!("IRC ({name}) SASL Password"),
-                                    "sasl_password",
-                                    p,
-                                );
-                                k
-                            });
-                            out.ecosystem.irc_networks.push(HarvestedIrcNetwork {
-                                source_app_id: app.id.clone(),
-                                name,
-                                server,
-                                port: u16::try_from(port).unwrap_or(6697),
-                                tls,
-                                nick,
-                                sasl_username,
-                                channels,
-                                enabled,
-                                nickserv_password_slot: nickserv_slot,
-                                sasl_password_slot: sasl_slot,
-                            });
-                            app.auth_status = AuthHarvestStatus::HarvestedFromDb;
+                                let nickserv_slot = nickserv_secret.as_deref().map(|p| {
+                                    let k = format!("racer.{slug}.nickserv_password");
+                                    push_secret(
+                                        out,
+                                        app,
+                                        k.clone(),
+                                        format!("IRC ({name}) NickServ Password"),
+                                        "nickserv_password",
+                                        p,
+                                    );
+                                    k
+                                });
+                                let sasl_slot = sasl_secret.as_deref().map(|p| {
+                                    let k = format!("racer.{slug}.sasl_password");
+                                    push_secret(
+                                        out,
+                                        app,
+                                        k.clone(),
+                                        format!("IRC ({name}) SASL Password"),
+                                        "sasl_password",
+                                        p,
+                                    );
+                                    k
+                                });
+                                out.ecosystem.irc_networks.push(HarvestedIrcNetwork {
+                                    source_app_id: app.id.clone(),
+                                    name,
+                                    server,
+                                    port: u16::try_from(port).unwrap_or(6697),
+                                    tls,
+                                    nick,
+                                    sasl_username,
+                                    channels,
+                                    enabled,
+                                    nickserv_password_slot: nickserv_slot,
+                                    sasl_password_slot: sasl_slot,
+                                });
+                                app.auth_status = AuthHarvestStatus::HarvestedFromDb;
+                            }
                         }
                     }
                 }
             }
+            Ok(None) => {}
+            Err(e) => out.warnings.push(format!("{} DB snapshot: {e}", app.name)),
         }
     }
     if app.auth_status != AuthHarvestStatus::HarvestedFromDb {
@@ -2647,33 +2802,40 @@ fn harvest_kapowarr(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         .find(|p| p.exists());
     if let Some(db_path) = dp {
         app.db_file = Some(db_path.clone());
-        if let Ok(Some((_tmp, conn))) = open_sqlite_snapshot(&db_path) {
-            if let Ok(ak) =
-                conn.query_row("SELECT value FROM config WHERE key = 'api_key'", [], |r| {
-                    r.get::<_, String>(0)
-                })
-            {
-                let slot = format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60));
-                push_secret(
-                    out,
-                    app,
-                    slot,
-                    format!("{} API Key", app.name),
-                    "api_key",
-                    &ak,
-                );
-                app.auth_status = AuthHarvestStatus::HarvestedFromDb;
-            }
-            if let Ok(mut stmt) = conn.prepare("SELECT folder FROM root_folders") {
-                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                    for f in rows.flatten() {
-                        let pb = PathBuf::from(f);
-                        if !app.root_folders.contains(&pb) {
-                            app.root_folders.push(pb);
+        match open_sqlite_snapshot_with_warning(&db_path) {
+            Ok(Some((_tmp, conn, warn_msg))) => {
+                if let Some(w) = warn_msg {
+                    out.warnings.push(format!("{} DB snapshot: {w}", app.name));
+                }
+                if let Ok(ak) =
+                    conn.query_row("SELECT value FROM config WHERE key = 'api_key'", [], |r| {
+                        r.get::<_, String>(0)
+                    })
+                {
+                    let slot = format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60));
+                    push_secret(
+                        out,
+                        app,
+                        slot,
+                        format!("{} API Key", app.name),
+                        "api_key",
+                        &ak,
+                    );
+                    app.auth_status = AuthHarvestStatus::HarvestedFromDb;
+                }
+                if let Ok(mut stmt) = conn.prepare("SELECT folder FROM root_folders") {
+                    if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                        for f in rows.flatten() {
+                            let pb = PathBuf::from(f);
+                            if !app.root_folders.contains(&pb) {
+                                app.root_folders.push(pb);
+                            }
                         }
                     }
                 }
             }
+            Ok(None) => {}
+            Err(e) => out.warnings.push(format!("{} DB snapshot: {e}", app.name)),
         }
     }
 }
@@ -2692,36 +2854,43 @@ fn harvest_maintainerr(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
     .find(|p| p.exists());
     if let Some(db_path) = dp {
         app.db_file = Some(db_path.clone());
-        if let Ok(Some((_tmp, conn))) = open_sqlite_snapshot(&db_path) {
-            if let Ok(ak) = conn.query_row("SELECT apikey FROM settings LIMIT 1", [], |r| {
-                r.get::<_, String>(0)
-            }) {
-                let slot = format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60));
-                push_secret(
-                    out,
-                    app,
-                    slot,
-                    format!("{} API Key", app.name),
-                    "api_key",
-                    &ak,
-                );
-                app.auth_status = AuthHarvestStatus::HarvestedFromDb;
-            }
-            if let Ok(mut stmt) = conn.prepare("SELECT name, isActive FROM rule_group") {
-                if let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(1) != 0))
+        match open_sqlite_snapshot_with_warning(&db_path) {
+            Ok(Some((_tmp, conn, warn_msg))) => {
+                if let Some(w) = warn_msg {
+                    out.warnings.push(format!("{} DB snapshot: {w}", app.name));
+                }
+                if let Ok(ak) = conn.query_row("SELECT apikey FROM settings LIMIT 1", [], |r| {
+                    r.get::<_, String>(0)
                 }) {
-                    for (name, enabled) in rows.flatten() {
-                        out.ecosystem.retention_rules.push(HarvestedRetentionRule {
-                            source_app_id: app.id.clone(),
-                            name,
-                            media_type: "all".into(),
-                            min_unwatched_days: Some(60),
-                            enabled,
-                        });
+                    let slot = format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60));
+                    push_secret(
+                        out,
+                        app,
+                        slot,
+                        format!("{} API Key", app.name),
+                        "api_key",
+                        &ak,
+                    );
+                    app.auth_status = AuthHarvestStatus::HarvestedFromDb;
+                }
+                if let Ok(mut stmt) = conn.prepare("SELECT name, isActive FROM rule_group") {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(1) != 0))
+                    }) {
+                        for (name, enabled) in rows.flatten() {
+                            out.ecosystem.retention_rules.push(HarvestedRetentionRule {
+                                source_app_id: app.id.clone(),
+                                name,
+                                media_type: "all".into(),
+                                min_unwatched_days: Some(60),
+                                enabled,
+                            });
+                        }
                     }
                 }
             }
+            Ok(None) => {}
+            Err(e) => out.warnings.push(format!("{} DB snapshot: {e}", app.name)),
         }
     }
     if app.vault_slots.is_empty() {
@@ -3091,4 +3260,169 @@ fn harvest_dispatcharr_local(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         "Use Dispatcharr API harvester (/api/accounts/token/, /api/m3u/accounts/, /api/channels/groups/, /api/channels/channels/, /api/epg/sources/) to import sources, channels, and EPG into Monarr Live TV."
             .to_string(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_sqlite_snapshot_online_backup_clean_under_concurrent_wal_writer() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("live_upstream.db");
+
+        {
+            let writer_init = Connection::open(&db_path).unwrap();
+            writer_init
+                .execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     PRAGMA synchronous = NORMAL;
+                     CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+                     INSERT INTO items (val) VALUES ('seed-1'), ('seed-2');",
+                )
+                .unwrap();
+        }
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_w = std::sync::Arc::clone(&stop);
+        let db_for_writer = db_path.clone();
+        let writer = std::thread::spawn(move || {
+            let conn = Connection::open(&db_for_writer).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            let mut i = 0usize;
+            while !stop_w.load(std::sync::atomic::Ordering::Relaxed) && i < 200 {
+                let tx = conn.unchecked_transaction().unwrap();
+                for j in 0..10 {
+                    tx.execute(
+                        "INSERT INTO items (val) VALUES (?1)",
+                        [format!("batch-{i}-{j}")],
+                    )
+                    .unwrap();
+                }
+                tx.commit().unwrap();
+                i += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+
+        // Give writer a brief head start so -wal / -shm are active concurrently.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+
+        let (snap_tmp, snap_conn, warning) = open_sqlite_snapshot_with_warning(&db_path)
+            .unwrap()
+            .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+
+        assert!(
+            warning.is_none(),
+            "expected online Backup::new without degraded fallback warning, got {warning:?}"
+        );
+        let qc: String = snap_conn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(qc, "ok");
+        let count: i64 = snap_conn
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert!(count >= 2);
+        // Snapshot must remain strictly read-only.
+        assert!(snap_conn
+            .execute("INSERT INTO items (val) VALUES ('mutate')", [])
+            .is_err());
+        drop(snap_conn);
+        drop(snap_tmp);
+    }
+
+    #[test]
+    fn strict_whitelist_domains_reexported_from_monarr_core() {
+        assert_eq!(
+            STRICT_WHITELIST_TRACKER_DOMAINS,
+            monarr_core::STRICT_WHITELIST_TRACKER_DOMAINS
+        );
+        assert!(is_strict_whitelist_domain("tracker.broadcasthe.net."));
+        assert!(is_strict_whitelist_domain("landof.tv:443"));
+        assert!(is_strict_whitelist_domain("please.passthepopcorn.me"));
+        assert!(!is_strict_whitelist_domain("evil-landof.tv"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_sqlite_snapshot_readonly_wal_fallback_runs_quick_check_and_warns() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let rw_dir = dir.path().join("rw");
+        let ro_dir = dir.path().join("ro");
+        std::fs::create_dir_all(&rw_dir).unwrap();
+        std::fs::create_dir_all(&ro_dir).unwrap();
+
+        let rw_db = rw_dir.join("app.db");
+        let writer = Connection::open(&rw_db).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 CREATE TABLE cfg (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+                 INSERT INTO cfg VALUES ('api_key', 'from-wal');",
+            )
+            .unwrap();
+
+        // Snapshot .db and -wal (WITHOUT -shm) into ro_dir while writer holds WAL open, then make ro_dir 0555
+        // to simulate a Docker `:ro` bind mount where SQLite cannot create `-shm` during read-only Backup::new.
+        let ro_db = ro_dir.join("app.db");
+        std::fs::copy(&rw_db, &ro_db).unwrap();
+        std::fs::copy(
+            sqlite_sidecar_path(&rw_db, "-wal"),
+            sqlite_sidecar_path(&ro_db, "-wal"),
+        )
+        .unwrap();
+        drop(writer);
+
+        std::fs::set_permissions(&ro_db, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(
+            sqlite_sidecar_path(&ro_db, "-wal"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let res = open_sqlite_snapshot_with_warning(&ro_db);
+
+        // Restore writable permissions so TempDir cleanup always succeeds even on failure.
+        let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&ro_db, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::set_permissions(
+            sqlite_sidecar_path(&ro_db, "-wal"),
+            std::fs::Permissions::from_mode(0o644),
+        );
+
+        let (_tmp, conn, warn_opt) = res.unwrap().unwrap();
+        assert!(
+            warn_opt
+                .as_deref()
+                .unwrap_or("")
+                .contains("degraded SQLite file-copy snapshot"),
+            "expected explicit degraded snapshot warning, got {warn_opt:?}"
+        );
+        let val: String = conn
+            .query_row("SELECT v FROM cfg WHERE k = 'api_key'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "from-wal");
+    }
+
+    #[test]
+    fn degraded_snapshot_headroom_check_rejects_insufficient_free_space() {
+        let tmp = TempDir::new().unwrap();
+        let info = monarr_storage::StorageEngine::disk_space(tmp.path());
+        if info.total_space_bytes > 0 {
+            let err = ensure_snapshot_disk_headroom(tmp.path(), info.free_space_bytes)
+                .expect_err("must reject when free space lacks safety margin");
+            assert!(matches!(err, MonarrError::Storage(_)));
+        }
+        if info.free_space_bytes > SNAPSHOT_HEADROOM_MARGIN_BYTES + 4096 {
+            ensure_snapshot_disk_headroom(tmp.path(), 4096).unwrap();
+        }
+    }
 }

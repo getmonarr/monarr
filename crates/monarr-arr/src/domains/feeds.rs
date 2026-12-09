@@ -1,6 +1,4 @@
-use crate::domains::youtube::{
-    presets, remove_file_if_within_root, validate_http_url, YouTubeEngine,
-};
+use crate::domains::youtube::{presets, remove_file_if_within_root, YouTubeEngine};
 use crate::{sanitize_path_segment, ArrEcosystemRegistry};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
@@ -14,7 +12,11 @@ use monarr_db::youtube::{
     NewRssFeedInput, NewRssFeedItemInput, RssFeedItemRow, RssFeedPatch, RssFeedRow,
 };
 use monarr_db::{Database, MediaFileEntry, PostprocessJobRow};
-use monarr_kernel::{AdmissionKind, ContainerMemoryBudget, SharedAdmissionController};
+use monarr_kernel::{
+    read_bounded_bytes, send_with_ssrf_redirects_with_policy, validate_http_url_with_policy,
+    AdmissionKind, ContainerMemoryBudget, HttpClientPool, IpScopePolicy, SharedAdmissionController,
+    MAX_SSRF_REDIRECT_HOPS,
+};
 use monarr_scoring::{evaluate_release, QualityProfile};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader;
@@ -22,7 +24,6 @@ use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,7 +31,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
-use url::{Host, Url};
+use url::Url;
 use uuid::Uuid;
 
 const MAX_RSS_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -76,44 +77,16 @@ pub struct FeedsDomain;
 
 impl FeedsDomain {
     /// Validate that a feed item/enclosure link is an explicit `http://` or `https://` URL
-    /// with no embedded credentials and no loopback/private/link-local IP host literals.
+    /// with no embedded credentials, no port 0, and public-only SSRF enforcement.
     pub fn validate_safe_feed_url(raw: &str) -> std::result::Result<Url, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("empty feed link".to_string());
         }
-        let parsed = Url::parse(trimmed).map_err(|e| format!("invalid URL: {e}"))?;
-        match parsed.scheme() {
-            "http" | "https" => {}
-            other => return Err(format!("unsupported URL scheme '{other}'")),
-        }
+        let parsed = validate_http_url_with_policy(trimmed, IpScopePolicy::PublicOnly)
+            .map_err(|e| e.to_string())?;
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err("credentials embedded in feed URL are rejected".to_string());
-        }
-        let Some(host) = parsed.host() else {
-            return Err("feed URL missing host".to_string());
-        };
-        match host {
-            Host::Domain(dom) => {
-                let lower = dom.to_ascii_lowercase();
-                if lower == "localhost"
-                    || lower.ends_with(".localhost")
-                    || lower.ends_with(".local")
-                    || lower.ends_with(".internal")
-                {
-                    return Err(format!("disallowed local feed host '{dom}'"));
-                }
-            }
-            Host::Ipv4(v4) => {
-                if is_disallowed_ipv4(v4) {
-                    return Err(format!("disallowed IPv4 host '{v4}'"));
-                }
-            }
-            Host::Ipv6(v6) => {
-                if is_disallowed_ipv6(v6) {
-                    return Err(format!("disallowed IPv6 host '{v6}'"));
-                }
-            }
         }
         Ok(parsed)
     }
@@ -787,7 +760,6 @@ pub struct RssFeedEngine {
     db: Database,
     events: EventBus,
     admission: SharedAdmissionController,
-    http: reqwest::Client,
     dl_sem: Arc<Semaphore>,
     queue_notify: Arc<Notify>,
     #[cfg(test)]
@@ -816,30 +788,11 @@ impl RssFeedEngine {
         events: EventBus,
         admission: SharedAdmissionController,
     ) -> Self {
-        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 {
-                return attempt.error("too many redirects");
-            }
-            if let Err(reason) = FeedsDomain::validate_safe_feed_url(attempt.url().as_str()) {
-                return attempt.error(format!("SSRF blocked redirect: {reason}"));
-            }
-            attempt.follow()
-        });
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30))
-            .redirect(redirect_policy)
-            .user_agent("Monarr/0.1 (+https://github.com/monarr/monarr)")
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
         Self {
             cfg,
             db,
             events,
             admission,
-            http,
             dl_sem: Arc::new(Semaphore::new(1)),
             queue_notify: Arc::new(Notify::new()),
             #[cfg(test)]
@@ -850,24 +803,6 @@ impl RssFeedEngine {
     #[cfg(test)]
     pub fn with_test_allow_loopback(mut self, allow: bool) -> Self {
         self.test_allow_loopback = allow;
-        if allow {
-            self.http = reqwest::Client::builder()
-                .no_proxy()
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(15))
-                .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                    if attempt.previous().len() >= 5 {
-                        return attempt.error("too many redirects");
-                    }
-                    if let Err(reason) = FeedsDomain::validate_safe_feed_url(attempt.url().as_str())
-                    {
-                        return attempt.error(format!("SSRF blocked redirect: {reason}"));
-                    }
-                    attempt.follow()
-                }))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new());
-        }
         self
     }
 
@@ -884,31 +819,10 @@ impl RssFeedEngine {
 
     async fn validate_url_and_resolved_ips(&self, raw: &str) -> Result<Url> {
         if self.allow_loopback_in_tests() {
-            return validate_http_url(raw);
+            return validate_http_url_with_policy(raw, IpScopePolicy::AllowPrivateButBlockMetadata);
         }
-        let parsed = FeedsDomain::validate_safe_feed_url(raw)
-            .map_err(|e| MonarrError::Policy(format!("unsafe feed URL: {e}")))?;
-        if let Some(host) = parsed.host_str() {
-            let port = parsed.port_or_known_default().unwrap_or(443);
-            if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
-                for addr in addrs {
-                    match addr.ip() {
-                        IpAddr::V4(v4) if is_disallowed_ipv4(v4) => {
-                            return Err(MonarrError::Policy(format!(
-                                "feed host '{host}' resolved to disallowed IPv4 {v4}"
-                            )));
-                        }
-                        IpAddr::V6(v6) if is_disallowed_ipv6(v6) => {
-                            return Err(MonarrError::Policy(format!(
-                                "feed host '{host}' resolved to disallowed IPv6 {v6}"
-                            )));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        Ok(parsed)
+        FeedsDomain::validate_safe_feed_url(raw)
+            .map_err(|e| MonarrError::Policy(format!("unsafe feed URL: {e}")))
     }
 
     pub async fn run_loop(&self, cancel: CancellationToken) -> Result<()> {
@@ -1273,17 +1187,31 @@ impl RssFeedEngine {
         last_modified: Option<&str>,
     ) -> Result<RssFetchOutcome> {
         self.validate_url_and_resolved_ips(url).await?;
-        let mut req = self.http.get(url);
-        if let Some(e) = etag {
-            req = req.header(IF_NONE_MATCH, e);
-        }
-        if let Some(lm) = last_modified {
-            req = req.header(IF_MODIFIED_SINCE, lm);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| MonarrError::Network(format!("rss fetch failed: {e}")))?;
+        let (policy, max_redirects) = if self.allow_loopback_in_tests() {
+            (IpScopePolicy::AllowPrivateButBlockMetadata, 0)
+        } else {
+            (IpScopePolicy::PublicOnly, MAX_SSRF_REDIRECT_HOPS)
+        };
+        let resp = send_with_ssrf_redirects_with_policy(
+            HttpClientPool::shared(),
+            reqwest::Method::GET,
+            url,
+            policy,
+            false,
+            max_redirects,
+            |mut req, same_origin| {
+                if same_origin {
+                    if let Some(e) = etag {
+                        req = req.header(IF_NONE_MATCH, e);
+                    }
+                    if let Some(lm) = last_modified {
+                        req = req.header(IF_MODIFIED_SINCE, lm);
+                    }
+                }
+                req
+            },
+        )
+        .await?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(RssFetchOutcome::NotModified);
@@ -1303,13 +1231,9 @@ impl RssFeedEngine {
             .get(LAST_MODIFIED)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| MonarrError::Network(format!("rss body read failed: {e}")))?;
-        let slice = &bytes[..bytes.len().min(MAX_RSS_BODY_BYTES)];
+        let bytes = read_bounded_bytes(resp, MAX_RSS_BODY_BYTES).await?;
         Ok(RssFetchOutcome::Fetched {
-            body: String::from_utf8_lossy(slice).into_owned(),
+            body: String::from_utf8_lossy(&bytes).into_owned(),
             etag: next_etag,
             last_modified: next_lm,
         })
@@ -1382,12 +1306,21 @@ impl RssFeedEngine {
             .map_err(|e| MonarrError::Storage(format!("failed creating rss staging dir: {e}")))?;
         let part_path = staging_dir.join(format!("rss-{}.part", sanitize_path_segment(&item.id)));
 
-        let mut resp = self
-            .http
-            .get(&item.media_url)
-            .send()
-            .await
-            .map_err(|e| MonarrError::Network(format!("rss enclosure GET failed: {e}")))?;
+        let (policy, max_redirects) = if self.allow_loopback_in_tests() {
+            (IpScopePolicy::AllowPrivateButBlockMetadata, 0)
+        } else {
+            (IpScopePolicy::PublicOnly, MAX_SSRF_REDIRECT_HOPS)
+        };
+        let mut resp = send_with_ssrf_redirects_with_policy(
+            HttpClientPool::shared(),
+            reqwest::Method::GET,
+            &item.media_url,
+            policy,
+            true,
+            max_redirects,
+            |req, _| req,
+        )
+        .await?;
         if !resp.status().is_success() {
             return Err(MonarrError::Network(format!(
                 "rss enclosure returned HTTP {}",
@@ -1791,27 +1724,6 @@ impl Module for FeedsMediaModule {
     }
 }
 
-fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64
-}
-
-fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_disallowed_ipv4(v4);
-    }
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (ip.segments()[0] & 0xfe00) == 0xfc00
-        || (ip.segments()[0] & 0xffc0) == 0xfe80
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2158,5 +2070,56 @@ mod tests {
             serde_json::from_value(serde_json::json!({"url": "https://example.com/feed.xml"}))
                 .expect("deserialize AddRssFeedReq with url alias");
         assert_eq!(req.feed_url, "https://example.com/feed.xml");
+    }
+
+    #[test]
+    fn ssrf_matrix_blocks_non_public_ipv4_ipv6_metadata_and_port_zero() {
+        for blocked in [
+            "http://0.0.0.0/feed.xml",
+            "http://0.1.2.3/feed.xml",
+            "http://100.64.0.1/feed.xml",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.0.0.1/feed.xml",
+            "http://192.0.2.1/feed.xml",
+            "http://198.18.0.1/feed.xml",
+            "http://240.0.0.1/feed.xml",
+            "http://255.255.255.255/feed.xml",
+            "http://[::]/feed.xml",
+            "http://[::1]/feed.xml",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:0:169.254.169.254]/latest/meta-data/",
+            "http://[::169.254.169.254]/latest/meta-data/",
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+            "http://[64:ff9b:1::1]/feed.xml",
+            "http://[2002:a9fe:a9fe::1]/latest/meta-data/",
+            "http://[2001::1]/feed.xml",
+            "http://[100::1]/feed.xml",
+            "http://[fe80::1]/feed.xml",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://metadata/feed.xml",
+            "http://metadata.goog/feed.xml",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://ip6-localhost/feed.xml",
+            "http://1.0.0.127.in-addr.arpa/feed.xml",
+            "https://1.1.1.1:0/feed.xml",
+            "https://user:pass@cdn.example.org/feed.xml",
+        ] {
+            assert!(
+                FeedsDomain::validate_safe_feed_url(blocked).is_err(),
+                "expected feed SSRF matrix to reject {blocked}"
+            );
+        }
+
+        for allowed in [
+            "https://1.1.1.1/feed.xml",
+            "https://[2606:4700:4700::1111]/feed.xml",
+            "https://cdn.example.org/podcast.xml",
+        ] {
+            assert!(
+                FeedsDomain::validate_safe_feed_url(allowed).is_ok(),
+                "expected feed SSRF matrix to allow {allowed}"
+            );
+        }
     }
 }

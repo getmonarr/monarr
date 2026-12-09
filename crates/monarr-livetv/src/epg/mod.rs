@@ -4,7 +4,9 @@ pub mod sd;
 pub mod xmltv;
 
 use crate::ingest::xtream::build_xc_xmltv_url;
-use crate::ingest::{load_json_vault_secret, load_source_secret};
+use crate::ingest::{
+    load_json_vault_secret, load_source_secret, validate_contained_local_source_path,
+};
 use chrono::Utc;
 use monarr_core::{EventBus, MonarrError, MonarrEvent, Result, SecretVault};
 use monarr_db::livetv::{LiveTvChannelRow, LiveTvEpgProgrammeRow, LiveTvEpgSourceRow};
@@ -69,6 +71,35 @@ pub async fn sync_epg_source(
     source: &LiveTvEpgSourceRow,
     force: bool,
 ) -> Result<EpgSyncSummary> {
+    sync_epg_source_with_allowed_roots(
+        db,
+        vault,
+        http,
+        admission,
+        memory,
+        events,
+        data_dir,
+        &[],
+        source,
+        force,
+    )
+    .await
+}
+
+/// Sync an EPG source while enforcing `allowed_local_roots` containment for `xmltv_file` paths.
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_epg_source_with_allowed_roots(
+    db: &Database,
+    vault: &SecretVault,
+    http: &HttpClientPool,
+    admission: &SharedAdmissionController,
+    memory: &MemoryPressureMonitor,
+    events: &EventBus,
+    data_dir: &Path,
+    allowed_local_roots: &[PathBuf],
+    source: &LiveTvEpgSourceRow,
+    force: bool,
+) -> Result<EpgSyncSummary> {
     if !force && memory.pressure_level() != MemoryPressureLevel::Normal {
         return Err(MonarrError::Policy(
             "deferring EPG sync due to container memory pressure".into(),
@@ -84,7 +115,8 @@ pub async fn sync_epg_source(
             xmltv::sync_xmltv_url(db, http, data_dir, source, &url, &headers).await
         }
         "xmltv_file" => {
-            let path = resolve_xmltv_file_path(db, vault, source).await?;
+            let path =
+                resolve_xmltv_file_path(db, vault, source, data_dir, allowed_local_roots).await?;
             xmltv::ingest_xmltv_file(db, source, &path).await
         }
         "xtream_epg" => {
@@ -275,29 +307,38 @@ async fn resolve_xmltv_file_path(
     db: &Database,
     vault: &SecretVault,
     source: &LiveTvEpgSourceRow,
+    data_dir: &Path,
+    allowed_local_roots: &[PathBuf],
 ) -> Result<PathBuf> {
-    if let Some(vk) = source.vault_secret_key.as_deref() {
-        if let Some(payload) = load_json_vault_secret::<EpgSecretPayload>(db, vault, vk).await? {
-            if let Some(fp) = payload
-                .file_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Ok(PathBuf::from(fp));
-            }
-        }
+    let raw_opt = if let Some(vk) = source.vault_secret_key.as_deref() {
+        load_json_vault_secret::<EpgSecretPayload>(db, vault, vk)
+            .await?
+            .and_then(|p| p.file_path.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
     }
-    if let Some(hint) = source
-        .url_hint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Ok(PathBuf::from(hint));
-    }
-    Err(MonarrError::Config(format!(
-        "EPG source '{}' has no local XMLTV file path configured",
-        source.id
-    )))
+    .or_else(|| {
+        source
+            .url_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+
+    let Some(raw) = raw_opt else {
+        return Err(MonarrError::Config(format!(
+            "EPG source '{}' has no local XMLTV file path configured",
+            source.id
+        )));
+    };
+    let data_dir_owned = data_dir.to_path_buf();
+    let roots_owned = allowed_local_roots.to_vec();
+    tokio::task::spawn_blocking(move || {
+        validate_contained_local_source_path(&raw, &data_dir_owned, &roots_owned)
+    })
+    .await
+    .map_err(|e| MonarrError::Internal(format!("local XMLTV path check panicked: {e}")))?
 }

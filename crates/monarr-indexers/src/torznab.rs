@@ -107,7 +107,7 @@ impl TorznabDownloadTokenCache {
 /// Constant-time credential comparison for `?apikey=` / `X-Api-Key`.
 pub fn validate_torznab_api_key(provided: Option<&str>, expected: Option<&str>) -> bool {
     let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
+        return false;
     };
     let Some(prov) = provided.map(str::trim) else {
         return false;
@@ -813,6 +813,10 @@ mod tests {
             Some("secret-key")
         ));
         assert!(!validate_torznab_api_key(None, Some("secret-key")));
+        assert!(!validate_torznab_api_key(None, None));
+        assert!(!validate_torznab_api_key(Some("secret-key"), None));
+        assert!(!validate_torznab_api_key(Some(""), Some("")));
+        assert!(!validate_torznab_api_key(Some("secret-key"), Some("   ")));
 
         let caps = render_caps_xml(
             "Monarr Test",
@@ -826,6 +830,16 @@ mod tests {
 
         let err = render_error_xml(100, "Incorrect user credentials");
         assert!(err.contains("code=\"100\""));
+    }
+
+    #[test]
+    fn torznab_empty_key_fails_closed() {
+        assert!(!validate_torznab_api_key(None, None));
+        assert!(!validate_torznab_api_key(Some("anything"), None));
+        assert!(!validate_torznab_api_key(None, Some("")));
+        assert!(!validate_torznab_api_key(Some(""), Some("")));
+        assert!(!validate_torznab_api_key(Some("   "), Some("   ")));
+        assert!(!validate_torznab_api_key(Some("anything"), Some("  ")));
     }
 
     #[test]

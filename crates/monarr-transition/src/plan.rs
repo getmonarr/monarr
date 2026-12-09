@@ -1,21 +1,14 @@
 use crate::types::{
-    AppCommandRunbook, DiscoveredApp, DiscoveryReport, DiscoverySource, ModuleId,
-    NativeIndexerPlan, ProxySnippets, TopologyReport, TransitionArtifacts, TransitionPlan,
-    TransitionPlanOptions, UpstreamAppKind,
+    AppCommandRunbook, DiscoveredApp, DiscoveryReport, DiscoverySource, HarvestedRemotePathMapping,
+    ModuleId, NativeIndexerPlan, ProxySnippets, TopologyReport, TransitionArtifacts,
+    TransitionPlan, TransitionPlanOptions, UpstreamAppKind,
 };
-use monarr_core::TransferBackendKind;
+use monarr_core::{RemotePathMapping, TransferBackendKind};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Choose the safe default BitTorrent/transfer backend based on discovered clients
-/// and whether `bt-native` is compiled into the active binary.
-pub fn preferred_default_backend(
-    discovery: &DiscoveryReport,
-    bt_native_available: bool,
-) -> TransferBackendKind {
-    if bt_native_available {
-        return TransferBackendKind::NativeBt;
-    }
+/// Choose the safe default BitTorrent/transfer backend based on discovered clients.
+pub fn preferred_default_backend(discovery: &DiscoveryReport) -> TransferBackendKind {
     let has_qbit = discovery
         .apps
         .iter()
@@ -46,10 +39,60 @@ pub fn preferred_default_backend(
     TransferBackendKind::Qbittorrent
 }
 
+fn extract_host_lc(raw_url: &str) -> Option<String> {
+    url::Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim().to_ascii_lowercase()))
+        .filter(|h| !h.is_empty())
+}
+
+/// Match harvested Sonarr/Radarr `remote_path_mappings` to a discovered qBittorrent instance
+/// by URL host, app id, or container name (or unconditionally when only a single qBit instance exists
+/// and the mapping host refers to a local/qbit alias).
+fn qbit_path_mappings_for_instance(
+    qbit_url: &str,
+    qbit_id: &str,
+    container_name: Option<&str>,
+    single_qbit: bool,
+    harvested: &[HarvestedRemotePathMapping],
+) -> Vec<RemotePathMapping> {
+    let url_host = extract_host_lc(qbit_url);
+    let id_lc = qbit_id.trim().to_ascii_lowercase();
+    let cname_lc = container_name.map(|s| s.trim().to_ascii_lowercase());
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut out = Vec::new();
+    for m in harvested {
+        let mh = m.host.trim().to_ascii_lowercase();
+        let host_matches = url_host.as_deref() == Some(mh.as_str())
+            || (!id_lc.is_empty() && mh == id_lc)
+            || cname_lc
+                .as_deref()
+                .is_some_and(|c| !c.is_empty() && mh == c)
+            || (single_qbit
+                && (mh.is_empty()
+                    || mh.contains("qbit")
+                    || matches!(mh.as_str(), "localhost" | "127.0.0.1" | "::1")));
+        if !host_matches {
+            continue;
+        }
+        let remote = m.remote_path.to_string_lossy().trim().to_string();
+        let local = m.local_path.to_string_lossy().trim().to_string();
+        if remote.is_empty() || local.is_empty() || remote == local {
+            continue;
+        }
+        if seen.insert((remote.clone(), local.clone())) {
+            out.push(RemotePathMapping {
+                remote_prefix: remote,
+                local_prefix: local,
+            });
+        }
+    }
+    out
+}
+
 pub fn module_config_key(id: ModuleId) -> &'static str {
     match id {
         ModuleId::Indexers => "indexers",
-        ModuleId::BtNative => "bt_native",
         ModuleId::BtExternal => "bt_external",
         ModuleId::Usenet => "usenet",
         ModuleId::MediaTv => "media_tv",
@@ -114,12 +157,6 @@ pub fn build_transition_plan_with_options(
         rec_modules.insert(ModuleId::LiveTv);
     }
 
-    let bt_native_compiled = opts.bt_native_compiled
-        && opts
-            .compiled_modules
-            .as_ref()
-            .is_none_or(|m| m.contains(&ModuleId::BtNative));
-
     let mut skipped_modules = Vec::new();
     let recommended_modules: Vec<ModuleId> = if let Some(ref compiled) = opts.compiled_modules {
         let mut kept = Vec::new();
@@ -132,17 +169,7 @@ pub fn build_transition_plan_with_options(
         }
         kept
     } else {
-        rec_modules
-            .into_iter()
-            .filter(|m| {
-                if !bt_native_compiled && *m == ModuleId::BtNative {
-                    skipped_modules.push(*m);
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect()
+        rec_modules.into_iter().collect()
     };
 
     let mut modules_obj = Map::new();
@@ -212,7 +239,7 @@ pub fn build_transition_plan_with_options(
             .or_insert(btn_backend);
     }
 
-    let default_backend = preferred_default_backend(discovery, bt_native_compiled);
+    let default_backend = preferred_default_backend(discovery);
     let mut clients_obj = Map::new();
     clients_obj.insert("default_backend".into(), json!(default_backend));
     clients_obj.insert("tracker_routes".into(), json!(tracker_routes));
@@ -222,8 +249,16 @@ pub fn build_transition_plan_with_options(
         .iter()
         .filter(|a| a.kind == UpstreamAppKind::Qbittorrent && a.url.is_some())
         .collect();
+    let single_qbit = qb_apps.len() <= 1;
     if let Some(primary_qb) = qb_apps.first() {
         if let Some(ref url) = primary_qb.url {
+            let mappings = qbit_path_mappings_for_instance(
+                url,
+                &primary_qb.id,
+                primary_qb.container_name.as_deref(),
+                single_qbit,
+                &discovery.ecosystem.remote_path_mappings,
+            );
             clients_obj.insert(
                 "qbittorrent".into(),
                 json!({
@@ -233,6 +268,7 @@ pub fn build_transition_plan_with_options(
                     "password": "",
                     "read_only": true,
                     "allowed_write_categories": [],
+                    "path_mappings": mappings,
                 }),
             );
         }
@@ -241,6 +277,13 @@ pub fn build_transition_plan_with_options(
                 .iter()
                 .filter_map(|qb| {
                     qb.url.as_ref().map(|u| {
+                        let mappings = qbit_path_mappings_for_instance(
+                            u,
+                            &qb.id,
+                            qb.container_name.as_deref(),
+                            false,
+                            &discovery.ecosystem.remote_path_mappings,
+                        );
                         json!({
                             "id": qb.id,
                             "url": u,
@@ -248,6 +291,7 @@ pub fn build_transition_plan_with_options(
                             "password": "",
                             "read_only": true,
                             "allowed_write_categories": [],
+                            "path_mappings": mappings,
                         })
                     })
                 })
@@ -262,6 +306,13 @@ pub fn build_transition_plan_with_options(
         .iter()
         .find(|d| d.kind == UpstreamAppKind::Qbittorrent)
     {
+        let mappings = qbit_path_mappings_for_instance(
+            &dc.url,
+            "qbittorrent",
+            None,
+            true,
+            &discovery.ecosystem.remote_path_mappings,
+        );
         clients_obj.insert(
             "qbittorrent".into(),
             json!({
@@ -271,6 +322,7 @@ pub fn build_transition_plan_with_options(
                 "password": "",
                 "read_only": true,
                 "allowed_write_categories": [],
+                "path_mappings": mappings,
             }),
         );
     }
@@ -759,7 +811,7 @@ fn render_secret_free_toml_with_options(
         "enable_ui = true".to_string(),
         "enable_mcp_http = true".to_string(),
         "auth_bypass_local_lan = true".to_string(),
-        "# Set web.auth_token (e.g. from ${MONARR_WEB_AUTH_TOKEN}) and set allow_unauthenticated_non_loopback = false before WAN exposure".to_string(),
+        "# Set web.auth_token (e.g. from ${MONARR_AUTH_TOKEN}) and set allow_unauthenticated_non_loopback = false before WAN exposure".to_string(),
         "allow_unauthenticated_non_loopback = true".to_string(),
         String::new(),
         "[modules]".to_string(),
@@ -864,6 +916,18 @@ fn render_secret_free_toml_with_options(
             );
             lines.push("read_only = true".to_string());
             lines.push("allowed_write_categories = []".to_string());
+            if let Some(pms) = qb.get("path_mappings").and_then(Value::as_array) {
+                for pm in pms.iter().filter_map(Value::as_object) {
+                    if let (Some(rem), Some(loc)) = (
+                        pm.get("remote_prefix").and_then(Value::as_str),
+                        pm.get("local_prefix").and_then(Value::as_str),
+                    ) {
+                        lines.push("[[clients.qbittorrent.path_mappings]]".to_string());
+                        lines.push(format!("remote_prefix = \"{}\"", escape_toml(rem)));
+                        lines.push(format!("local_prefix = \"{}\"", escape_toml(loc)));
+                    }
+                }
+            }
         }
         if let Some(qbs) = clients
             .get("qbittorrent_instances")
@@ -886,6 +950,20 @@ fn render_secret_free_toml_with_options(
                         .to_string(),
                 );
                 lines.push("read_only = true".to_string());
+                if let Some(pms) = qb.get("path_mappings").and_then(Value::as_array) {
+                    for pm in pms.iter().filter_map(Value::as_object) {
+                        if let (Some(rem), Some(loc)) = (
+                            pm.get("remote_prefix").and_then(Value::as_str),
+                            pm.get("local_prefix").and_then(Value::as_str),
+                        ) {
+                            lines.push(
+                                "[[clients.qbittorrent_instances.path_mappings]]".to_string(),
+                            );
+                            lines.push(format!("remote_prefix = \"{}\"", escape_toml(rem)));
+                            lines.push(format!("local_prefix = \"{}\"", escape_toml(loc)));
+                        }
+                    }
+                }
             }
         }
         if let Some(tr) = clients.get("transmission").and_then(Value::as_object) {
@@ -1062,19 +1140,66 @@ fn render_secret_free_toml_with_options(
 }
 
 fn render_docker_compose_with_port(topology: &TopologyReport, web_port: u16) -> String {
-    let mut vols = vec![
-        "      - ./monarr-data:/config".to_string(),
-        "      - /var/run/docker.sock:/var/run/docker.sock:ro".to_string(),
-    ];
+    let mut vols = vec!["      - ./monarr-data:/config".to_string()];
     for flag in &topology.docker_volume_flags {
         vols.push(format!("      - {flag}"));
     }
     format!(
-        "services:\n  monarr:\n    image: ghcr.io/monarr/monarr:latest\n    container_name: monarr\n    restart: unless-stopped\n    ports:\n      - \"{web_port}:{web_port}\"\n    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n    environment:\n      - PUID=${{PUID:-1000}}\n      - PGID=${{PGID:-1000}}\n      - TZ=${{TZ:-UTC}}\n      - MONARR_DATA_DIR=/config\n      - MONARR_CONFIG=/config/monarr.toml\n      - MONARR_VAULT_KEY_FILE=${{MONARR_VAULT_KEY_FILE:-/config/vault.key}}\n      - MIMALLOC_PURGE_DELAY=0\n      - MIMALLOC_PURGE_DECOMMITS=1\n      - MIMALLOC_ARENA_EAGER_COMMIT=0\n      # Optional secret placeholders (stored encrypted in SecretVault once imported):\n      # - MONARR_WEB_AUTH_TOKEN=${{MONARR_WEB_AUTH_TOKEN:-}}\n    volumes:\n{}\n    healthcheck:\n      test: [\"CMD-SHELL\", \"(command -v curl >/dev/null 2>&1 && curl -fsS http://127.0.0.1:{web_port}/healthz >/dev/null) || wget -qO- http://127.0.0.1:{web_port}/healthz >/dev/null 2>&1 || exit 1\"]\n      interval: 30s\n      timeout: 5s\n      retries: 3",
+        "services:\n  monarr:\n    image: ghcr.io/getmonarr/monarr:latest\n    container_name: monarr\n    restart: unless-stopped\n    ports:\n      - \"{web_port}:{web_port}\"\n    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n    environment:\n      - PUID=${{PUID:-1000}}\n      - PGID=${{PGID:-1000}}\n      - TZ=${{TZ:-UTC}}\n      - MONARR_DATA_DIR=/config\n      - MONARR_CONFIG=/config/monarr.toml\n      - MONARR_VAULT_KEY_FILE=${{MONARR_VAULT_KEY_FILE:-/config/vault.key}}\n      - MIMALLOC_PURGE_DELAY=0\n      - MIMALLOC_PURGE_DECOMMITS=1\n      - MIMALLOC_ARENA_EAGER_COMMIT=0\n      # Optional secret placeholders (stored encrypted in SecretVault once imported):\n      # - MONARR_AUTH_TOKEN=${{MONARR_AUTH_TOKEN:-}}\n      # Optional opt-in Docker discovery via read-only socket proxy (do not mount Docker socket directly):\n      # - DOCKER_HOST=tcp://docker-socket-proxy:2375\n    volumes:\n{}\n    healthcheck:\n      test: [\"CMD-SHELL\", \"(command -v curl >/dev/null 2>&1 && curl -fsS http://127.0.0.1:{web_port}/healthz >/dev/null) || wget -qO- http://127.0.0.1:{web_port}/healthz >/dev/null 2>&1 || exit 1\"]\n      interval: 30s\n      timeout: 5s\n      retries: 3",
         vols.join("\n")
     )
 }
 
 fn escape_toml(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docker_compose_and_toml_use_hardened_image_auth_env_and_no_default_docker_sock() {
+        let topo = TopologyReport::default();
+        let compose = render_docker_compose_with_port(&topo, 8787);
+        assert!(
+            !compose.contains("docker.sock:ro") && !compose.contains("/var/run/docker.sock"),
+            "default docker-compose.yml must not mount docker.sock:\n{compose}"
+        );
+        assert!(
+            compose.contains("DOCKER_HOST"),
+            "docker-compose.yml should include opt-in DOCKER_HOST proxy guidance:\n{compose}"
+        );
+        assert!(
+            compose.contains("image: ghcr.io/getmonarr/monarr:latest"),
+            "docker-compose.yml must reference ghcr.io/getmonarr/monarr:latest:\n{compose}"
+        );
+        assert!(
+            !compose.contains("ghcr.io/monarr/monarr:latest"),
+            "stale image org ghcr.io/monarr/monarr:latest must not appear"
+        );
+        assert!(
+            compose.contains("MONARR_AUTH_TOKEN"),
+            "docker-compose.yml must align auth env var to MONARR_AUTH_TOKEN:\n{compose}"
+        );
+        assert!(
+            !compose.contains("MONARR_WEB_AUTH_TOKEN"),
+            "stale MONARR_WEB_AUTH_TOKEN must not appear in compose"
+        );
+
+        let toml = render_secret_free_toml_with_options(
+            &[ModuleId::Web],
+            &topo,
+            &Value::Object(Default::default()),
+            &TransitionPlanOptions::default(),
+        );
+        assert!(
+            toml.contains("MONARR_AUTH_TOKEN"),
+            "generated monarr.toml comment must reference MONARR_AUTH_TOKEN:\n{toml}"
+        );
+        assert!(
+            !toml.contains("MONARR_WEB_AUTH_TOKEN"),
+            "stale MONARR_WEB_AUTH_TOKEN must not appear in monarr.toml"
+        );
+    }
 }

@@ -2,7 +2,7 @@ use chrono::Utc;
 use monarr_core::config::MakerConfig;
 use monarr_core::{MonarrError, Result};
 use monarr_metainfo::bencode::BencodeValue;
-use monarr_metainfo::metainfo::TorrentMetainfo;
+use monarr_metainfo::metainfo::{TorrentMetainfo, MAX_PIECE_LENGTH, MIN_PIECE_LENGTH};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
@@ -199,11 +199,13 @@ pub fn validate_btn_upload_preflight(
             }
         }
 
-        for entry in WalkDir::new(input_path)
-            .min_depth(1)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
+        for entry_res in WalkDir::new(input_path).min_depth(1) {
+            let entry = entry_res.map_err(|e| {
+                MonarrError::Storage(format!(
+                    "failed walking input directory '{}': {e}",
+                    input_path.display()
+                ))
+            })?;
             let rel = entry
                 .path()
                 .strip_prefix(input_path)
@@ -310,11 +312,13 @@ pub fn build_torrent(opts: &MakeTorrentOptions) -> Result<BuiltTorrent> {
     let is_dir = opts.input_path.is_dir();
     let mut files: Vec<(PathBuf, Vec<String>, u64)> = Vec::new();
     if is_dir {
-        for entry in WalkDir::new(&opts.input_path)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
+        for entry_res in WalkDir::new(&opts.input_path).sort_by_file_name() {
+            let entry = entry_res.map_err(|e| {
+                MonarrError::Storage(format!(
+                    "failed walking input directory '{}': {e}",
+                    opts.input_path.display()
+                ))
+            })?;
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -330,6 +334,13 @@ pub fn build_torrent(opts: &MakeTorrentOptions) -> Result<BuiltTorrent> {
                 .metadata()
                 .map_err(|e| MonarrError::Storage(e.to_string()))?
                 .len();
+            if i64::try_from(len).is_err() {
+                return Err(MonarrError::Storage(format!(
+                    "file '{}' length {} exceeds bencode i64 maximum",
+                    entry.path().display(),
+                    len
+                )));
+            }
             files.push((entry.path().to_path_buf(), components, len));
         }
         if files.is_empty() {
@@ -337,45 +348,35 @@ pub fn build_torrent(opts: &MakeTorrentOptions) -> Result<BuiltTorrent> {
         }
     } else {
         let len = std::fs::metadata(&opts.input_path)?.len();
+        if i64::try_from(len).is_err() {
+            return Err(MonarrError::Storage(format!(
+                "file '{}' length {} exceeds bencode i64 maximum",
+                opts.input_path.display(),
+                len
+            )));
+        }
         files.push((opts.input_path.clone(), vec![name.clone()], len));
     }
 
-    let total_bytes: u64 = files.iter().map(|f| f.2).sum();
+    let mut total_bytes: u64 = 0;
+    for (_, _, len) in &files {
+        total_bytes = total_bytes
+            .checked_add(*len)
+            .ok_or_else(|| MonarrError::Storage("total torrent size overflows u64".into()))?;
+    }
     let piece_length = opts
         .piece_length
         .unwrap_or_else(|| auto_piece_length(total_bytes));
-    if piece_length < 16 * 1024 || !piece_length.is_power_of_two() {
-        return Err(MonarrError::Config(
-            "piece_length must be a power of two >= 16384".into(),
-        ));
+    if !(MIN_PIECE_LENGTH..=MAX_PIECE_LENGTH).contains(&piece_length)
+        || !piece_length.is_power_of_two()
+    {
+        return Err(MonarrError::Config(format!(
+            "piece_length must be a power of two in {MIN_PIECE_LENGTH}..={MAX_PIECE_LENGTH}"
+        )));
     }
 
-    // Stream all files sequentially into SHA-1 piece hashes.
-    let mut pieces_bytes = Vec::new();
-    let mut hasher = Sha1::new();
-    let mut in_piece = 0usize;
-    let piece_len_usize = piece_length as usize;
-    let mut buf = vec![0u8; 64 * 1024];
-
-    for (path, _, _) in &files {
-        let mut f = File::open(path)?;
-        loop {
-            let max_read = buf.len().min(piece_len_usize - in_piece);
-            let n = f.read(&mut buf[..max_read])?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            in_piece += n;
-            if in_piece == piece_len_usize {
-                pieces_bytes.extend_from_slice(&hasher.finalize_reset());
-                in_piece = 0;
-            }
-        }
-    }
-    if in_piece > 0 {
-        pieces_bytes.extend_from_slice(&hasher.finalize());
-    }
+    // Stream all files sequentially into SHA-1 piece hashes, detecting size-change TOCTOU.
+    let pieces_bytes = hash_files_checked(&files, piece_length)?;
 
     let mut info = BTreeMap::new();
     info.insert(b"name".to_vec(), BencodeValue::Bytes(name.into_bytes()));
@@ -463,6 +464,56 @@ pub fn build_torrent(opts: &MakeTorrentOptions) -> Result<BuiltTorrent> {
     let bytes = BencodeValue::Dict(root).encode();
     let metainfo = TorrentMetainfo::from_bytes(&bytes)?;
     Ok(BuiltTorrent { metainfo, bytes })
+}
+
+fn hash_files_checked(files: &[(PathBuf, Vec<String>, u64)], piece_length: u64) -> Result<Vec<u8>> {
+    let mut pieces_bytes = Vec::new();
+    let mut hasher = Sha1::new();
+    let mut in_piece = 0usize;
+    let piece_len_usize = usize::try_from(piece_length)
+        .map_err(|_| MonarrError::Config("piece_length exceeds addressable usize".into()))?;
+    let mut buf = vec![0u8; 64 * 1024];
+
+    for (path, _, expected_len) in files {
+        let mut f = File::open(path)?;
+        let mut file_read: u64 = 0;
+        loop {
+            let max_read = buf.len().min(piece_len_usize - in_piece);
+            let n = f.read(&mut buf[..max_read])?;
+            if n == 0 {
+                break;
+            }
+            file_read = file_read
+                .checked_add(n as u64)
+                .ok_or_else(|| MonarrError::Storage("hashed byte count overflow".into()))?;
+            if file_read > *expected_len {
+                return Err(MonarrError::Storage(format!(
+                    "file '{}' grew during hashing (expected {} bytes, read > {})",
+                    path.display(),
+                    expected_len,
+                    expected_len
+                )));
+            }
+            hasher.update(&buf[..n]);
+            in_piece += n;
+            if in_piece == piece_len_usize {
+                pieces_bytes.extend_from_slice(&hasher.finalize_reset());
+                in_piece = 0;
+            }
+        }
+        if file_read != *expected_len {
+            return Err(MonarrError::Storage(format!(
+                "file '{}' changed size during hashing (expected {} bytes, read {} bytes)",
+                path.display(),
+                expected_len,
+                file_read
+            )));
+        }
+    }
+    if in_piece > 0 {
+        pieces_bytes.extend_from_slice(&hasher.finalize());
+    }
+    Ok(pieces_bytes)
 }
 
 #[derive(Clone)]
@@ -665,5 +716,115 @@ mod tests {
             "unexpected errors for pure BDMV pack: {:?}",
             rep_clean.errors
         );
+    }
+
+    #[test]
+    fn build_torrent_enforces_piece_length_upper_bound() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("demo.mkv");
+        std::fs::write(&f, vec![0xABu8; 32_768]).unwrap();
+
+        for bad_pl in [0u64, 8_192, 24_576, MAX_PIECE_LENGTH * 2, 1u64 << 63] {
+            let err = build_torrent(&MakeTorrentOptions {
+                input_path: f.clone(),
+                announce_urls: vec![],
+                private: true,
+                piece_length: Some(bad_pl),
+                source_tag: None,
+                entropy: None,
+                randomize_entropy: false,
+                comment: None,
+                created_by: "Monarr/0.1.0".into(),
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Config(_)),
+                "expected Config error for piece_length={bad_pl}, got {err}"
+            );
+        }
+
+        // Exact boundaries MIN_PIECE_LENGTH and MAX_PIECE_LENGTH must succeed.
+        for ok_pl in [MIN_PIECE_LENGTH, MAX_PIECE_LENGTH] {
+            let built = build_torrent(&MakeTorrentOptions {
+                input_path: f.clone(),
+                announce_urls: vec![],
+                private: true,
+                piece_length: Some(ok_pl),
+                source_tag: None,
+                entropy: None,
+                randomize_entropy: false,
+                comment: None,
+                created_by: "Monarr/0.1.0".into(),
+            })
+            .unwrap();
+            assert_eq!(built.metainfo.piece_length, ok_pl);
+        }
+    }
+
+    #[test]
+    fn hash_files_checked_detects_toctou_size_growth_and_shrinkage() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("ep.mkv");
+        std::fs::write(&f, vec![0x55u8; 4096]).unwrap();
+
+        // Exact length succeeds.
+        let ok = hash_files_checked(&[(f.clone(), vec!["ep.mkv".into()], 4096)], 16_384).unwrap();
+        assert_eq!(ok.len(), 20);
+
+        // File grew compared to sizing pass (actual 4096 > expected 2048).
+        let err_grew =
+            hash_files_checked(&[(f.clone(), vec!["ep.mkv".into()], 2048)], 16_384).unwrap_err();
+        assert!(err_grew.to_string().contains("grew during hashing"));
+
+        // File shrank compared to sizing pass (actual 4096 < expected 8192).
+        let err_shrank =
+            hash_files_checked(&[(f, vec!["ep.mkv".into()], 8192)], 16_384).unwrap_err();
+        assert!(err_shrank.to_string().contains("changed size"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_walkdir_entries_return_error_instead_of_silently_skipping() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let pack = dir.path().join("Show.S01.1080p.WEB-DL-Grp");
+        let locked = pack.join("LockedSub");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(pack.join("ep1.mkv"), b"video").unwrap();
+        std::fs::write(locked.join("bad.nfo"), b"nfo").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // When running as root (UID 0), chmod 000 is still readable; detect dynamically.
+        let can_still_read = std::fs::read_dir(&locked).is_ok();
+        if !can_still_read {
+            let preflight_err =
+                validate_btn_upload_preflight(&pack, "Show.S01.1080p.WEB-DL-Grp", true)
+                    .unwrap_err();
+            assert!(
+                preflight_err.to_string().contains("failed walking"),
+                "expected walk error, got {preflight_err}"
+            );
+
+            let build_err = build_torrent(&MakeTorrentOptions {
+                input_path: pack.clone(),
+                announce_urls: vec![],
+                private: true,
+                piece_length: Some(16_384),
+                source_tag: None,
+                entropy: None,
+                randomize_entropy: false,
+                comment: None,
+                created_by: "Monarr/0.1.0".into(),
+            })
+            .unwrap_err();
+            assert!(
+                build_err.to_string().contains("failed walking"),
+                "expected walk error, got {build_err}"
+            );
+        }
+
+        // Restore permissions so tempdir cleanup succeeds cleanly.
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
     }
 }

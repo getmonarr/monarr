@@ -1,27 +1,42 @@
 use crate::qbit_sync::parse_qbit_tracker_rows;
-use crate::{QbitFileJson, QbitTorrentJson, QbitTrackerJson, QbittorrentBackend};
+use crate::{
+    validate_btn_external_client, validate_ptp_external_client, QbitFileJson, QbitTorrentJson,
+    QbitTrackerJson, QbittorrentBackend,
+};
 use futures::stream::{self, StreamExt};
+use monarr_core::config::QbittorrentConfig;
 use monarr_core::{
-    GlobalSpeedLimits, MonarrError, Result, TorrentPeerBatch, TransferBackendKind,
-    TransferDetailView, TransferFile, TransferFilePriority, TransferPeerInfo, TransferTuningPatch,
+    is_valid_qbit_api_key, is_valid_share_limit_action, is_valid_share_limits_mode,
+    validate_safe_qbit_preferences_json, DeletePolicy, GlobalSpeedLimits, MonarrError,
+    QbitBatchTransferAction, QbitCapabilities, QbitCategory, QbitCategoryOptions,
+    QbitDiagnosticIssue, QbitInstanceDiagnosis, QbitInstanceSnapshot, QbitLogEntry,
+    QbitNetworkInterface, QbitPathVerifyItem, QbitPathVerifyReport, QbitPeerLogEntry,
+    QbitProcessInfo, QbitQueuePriorityAction, QbitSafePreferences, QbitSpeedLimitsV2,
+    QbitSyncStateKind, QbitTestResult, QbitTorrentCreatorRequest, QbitVpnHealth, QbitVpnStatus,
+    Result, SecretString, TorrentPeerBatch, TransferBackend, TransferBackendKind,
+    TransferDetailView, TransferFile, TransferFilePriority, TransferTuningPatch,
 };
 use monarr_metainfo::metainfo::TorrentMetainfo;
+use monarr_storage::StorageEngine;
 use reqwest::StatusCode;
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const QBIT_GLOBE_PEERS_FRESH_TTL: std::time::Duration = std::time::Duration::from_secs(4);
-const QBIT_GLOBE_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const QBIT_GLOBE_PER_TORRENT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
-const QBIT_GLOBE_FANOUT_BUDGET: std::time::Duration = std::time::Duration::from_millis(1200);
+const QBIT_GLOBE_PEERS_FRESH_TTL: Duration = Duration::from_secs(4);
+const QBIT_GLOBE_INFO_TIMEOUT: Duration = Duration::from_secs(5);
+const QBIT_GLOBE_PER_TORRENT_TIMEOUT: Duration = Duration::from_millis(750);
+const QBIT_GLOBE_FANOUT_BUDGET: Duration = Duration::from_millis(1200);
 const MAX_GLOBE_PEER_TORRENTS: usize = 24;
 const GLOBE_PEER_FETCH_CONCURRENCY: usize = 12;
-const QBIT_GLOBAL_LIMITS_FRESH_TTL: std::time::Duration = std::time::Duration::from_secs(15);
-const QBIT_GLOBAL_LIMITS_STALE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(300);
-const QBIT_GLOBAL_LIMITS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
-const QBIT_GLOBAL_LIMITS_RATE_PRESERVE_MAX_AGE: std::time::Duration =
-    std::time::Duration::from_secs(60);
+const QBIT_GLOBAL_LIMITS_FRESH_TTL: Duration = Duration::from_secs(15);
+const QBIT_GLOBAL_LIMITS_STALE_MAX_AGE: Duration = Duration::from_secs(300);
+const QBIT_GLOBAL_LIMITS_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
+const QBIT_GLOBAL_LIMITS_RATE_PRESERVE_MAX_AGE: Duration = Duration::from_secs(60);
+const QBIT_CAPABILITIES_TTL: Duration = Duration::from_secs(300);
+const QBIT_VPN_CACHE_TTL: Duration = Duration::from_secs(30);
+const QBIT_SYNC_CANDIDATES_FRESH_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Default, Deserialize)]
 struct QbitPropertiesJson {
@@ -34,7 +49,33 @@ struct QbitPropertiesJson {
     #[serde(default)]
     seeding_time: u64,
     #[serde(default)]
-    is_private: bool,
+    is_private: Option<bool>,
+    #[serde(default)]
+    comment: String,
+    #[serde(default)]
+    created_by: String,
+    #[serde(default)]
+    creation_date: i64,
+    #[serde(default)]
+    piece_size: u64,
+    #[serde(default)]
+    pieces_have: u64,
+    #[serde(default)]
+    pieces_num: u64,
+    #[serde(default)]
+    addition_date: i64,
+    #[serde(default)]
+    total_wasted: u64,
+    #[serde(default)]
+    reannounce: i64,
+    #[serde(default)]
+    nb_connections: i64,
+    #[serde(default)]
+    nb_connections_limit: i64,
+    #[serde(default)]
+    infohash_v1: String,
+    #[serde(default)]
+    infohash_v2: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -58,6 +99,10 @@ struct QbitRawTorrentFlags {
     #[serde(default)]
     inactive_seeding_time_limit: i64,
     #[serde(default)]
+    share_limit_action: Option<String>,
+    #[serde(default)]
+    share_limits_mode: Option<String>,
+    #[serde(default)]
     force_start: bool,
     #[serde(default)]
     seq_dl: bool,
@@ -71,6 +116,8 @@ struct QbitRawTorrentFlags {
     last_activity: i64,
     #[serde(default)]
     time_active: u64,
+    #[serde(default)]
+    priority: i64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -95,52 +142,366 @@ struct QbitPeerCandidateJson {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct QbitPeersResponse {
+struct QbitWebseedJson {
     #[serde(default)]
-    peers: HashMap<String, QbitPeerJson>,
+    url: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct QbitPeerJson {
+struct QbitCategoryJson {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "savePath")]
+    save_path: String,
+    #[serde(default)]
+    download_path: serde_json::Value,
+    #[serde(default)]
+    ratio_limit: Option<f64>,
+    #[serde(default)]
+    seeding_time_limit: Option<i64>,
+    #[serde(default)]
+    inactive_seeding_time_limit: Option<i64>,
+    #[serde(default)]
+    share_limits_mode: Option<String>,
+    #[serde(default)]
+    share_limit_action: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct QbitNetIfaceJson {
+    #[serde(default, alias = "value")]
+    id: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct QbitRawLogEntryJson {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    timestamp: i64,
+    #[serde(default, rename = "type")]
+    kind: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct QbitRawPeerLogEntryJson {
+    #[serde(default)]
+    id: i64,
     #[serde(default)]
     ip: String,
     #[serde(default)]
-    port: u16,
+    timestamp: i64,
     #[serde(default)]
-    client: String,
+    blocked: bool,
     #[serde(default)]
-    progress: f64,
-    #[serde(default)]
-    dl_speed: u64,
-    #[serde(default)]
-    up_speed: u64,
-    #[serde(default)]
-    downloaded: u64,
-    #[serde(default)]
-    uploaded: u64,
-    #[serde(default)]
-    flags: String,
-    #[serde(default)]
-    connection: String,
-    #[serde(default)]
-    country: Option<String>,
-    #[serde(default)]
-    country_code: Option<String>,
+    reason: String,
 }
 
-fn map_qbit_peer_country(p: &QbitPeerJson) -> Option<String> {
-    p.country_code
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            p.country
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
+#[derive(Debug, Default, Deserialize)]
+struct QbitRawPreferencesJson {
+    #[serde(default)]
+    listen_port: Option<u16>,
+    #[serde(default)]
+    random_port: Option<bool>,
+    #[serde(default)]
+    upnp: Option<bool>,
+    #[serde(default)]
+    dht: Option<bool>,
+    #[serde(default)]
+    pex: Option<bool>,
+    #[serde(default)]
+    lsd: Option<bool>,
+    #[serde(default)]
+    encryption: Option<i64>,
+    #[serde(default)]
+    anonymous_mode: Option<bool>,
+    #[serde(default)]
+    current_network_interface: Option<String>,
+    #[serde(default)]
+    current_interface_address: Option<String>,
+    #[serde(default)]
+    queueing_enabled: Option<bool>,
+    #[serde(default)]
+    max_active_downloads: Option<i64>,
+    #[serde(default)]
+    max_active_uploads: Option<i64>,
+    #[serde(default)]
+    max_active_torrents: Option<i64>,
+    #[serde(default)]
+    max_active_checking_torrents: Option<i64>,
+    #[serde(default)]
+    dont_count_slow_torrents: Option<bool>,
+    #[serde(default)]
+    save_path: Option<String>,
+    #[serde(default)]
+    temp_path_enabled: Option<bool>,
+    #[serde(default)]
+    temp_path: Option<String>,
+    #[serde(default)]
+    auto_tmm_enabled: Option<bool>,
+    #[serde(default)]
+    torrent_content_layout: Option<String>,
+    #[serde(default)]
+    max_ratio_enabled: Option<bool>,
+    #[serde(default)]
+    max_ratio: Option<f64>,
+    #[serde(default)]
+    max_seeding_time_enabled: Option<bool>,
+    #[serde(default)]
+    max_seeding_time: Option<i64>,
+    #[serde(default)]
+    max_inactive_seeding_time_enabled: Option<bool>,
+    #[serde(default)]
+    max_inactive_seeding_time: Option<i64>,
+    #[serde(default)]
+    max_ratio_act: Option<i64>,
+    #[serde(default)]
+    share_limits_mode: Option<String>,
+    #[serde(default)]
+    dl_limit: Option<i64>,
+    #[serde(default)]
+    up_limit: Option<i64>,
+    #[serde(default)]
+    alt_dl_limit: Option<i64>,
+    #[serde(default)]
+    alt_up_limit: Option<i64>,
+    #[serde(default)]
+    scheduler_enabled: Option<bool>,
+    #[serde(default)]
+    schedule_from_hour: Option<i64>,
+    #[serde(default)]
+    schedule_from_min: Option<i64>,
+    #[serde(default)]
+    schedule_to_hour: Option<i64>,
+    #[serde(default)]
+    schedule_to_min: Option<i64>,
+    #[serde(default)]
+    scheduler_days: Option<i64>,
+    #[serde(default)]
+    async_io_threads: Option<i64>,
+    #[serde(default)]
+    hashing_threads: Option<i64>,
+    #[serde(default)]
+    file_pool_size: Option<i64>,
+    #[serde(default)]
+    checking_memory_use: Option<i64>,
+    #[serde(default)]
+    memory_working_set_limit: Option<i64>,
+    #[serde(default)]
+    disk_cache: Option<i64>,
+    #[serde(default)]
+    disk_cache_ttl: Option<i64>,
+    #[serde(default)]
+    disk_queue_size: Option<i64>,
+    #[serde(default)]
+    disk_io_type: Option<i64>,
+    #[serde(default)]
+    disk_io_read_mode: Option<i64>,
+    #[serde(default)]
+    disk_io_write_mode: Option<i64>,
+    #[serde(default)]
+    resume_data_storage_type: Option<String>,
+    #[serde(default, alias = "coalesce_reads_writes")]
+    enable_coalesce_read_write: Option<bool>,
+    #[serde(default)]
+    enable_piece_extent_affinity: Option<bool>,
+    #[serde(default)]
+    send_buffer_watermark: Option<i64>,
+    #[serde(default)]
+    send_buffer_low_watermark: Option<i64>,
+    #[serde(default)]
+    send_buffer_watermark_factor: Option<i64>,
+    #[serde(default)]
+    connection_speed: Option<i64>,
+    #[serde(default)]
+    socket_backlog_size: Option<i64>,
+    #[serde(default)]
+    socket_send_buffer_size: Option<i64>,
+    #[serde(default)]
+    socket_receive_buffer_size: Option<i64>,
+    #[serde(default)]
+    peer_turnover: Option<i64>,
+    #[serde(default)]
+    peer_turnover_cutoff: Option<i64>,
+    #[serde(default)]
+    peer_turnover_interval: Option<i64>,
+    #[serde(default)]
+    request_queue_size: Option<i64>,
+    #[serde(default)]
+    max_concurrent_http_announces: Option<i64>,
+    #[serde(default)]
+    max_outstanding_block_requests: Option<i64>,
+    #[serde(default)]
+    stop_tracker_timeout: Option<i64>,
+    #[serde(default)]
+    shutdown_timeout: Option<i64>,
+    #[serde(default)]
+    upload_slots_behavior: Option<i64>,
+    #[serde(default)]
+    upload_choking_algorithm: Option<i64>,
+    #[serde(default)]
+    seeding_outgoing_connections: Option<bool>,
+    #[serde(default)]
+    bittorrent_protocol: Option<i64>,
+    #[serde(default)]
+    utp_tcp_mixed_mode: Option<i64>,
+    #[serde(default)]
+    ssrf_mitigation: Option<bool>,
+    #[serde(default)]
+    validate_https_tracker_certificate: Option<bool>,
+    #[serde(default)]
+    resolve_peer_countries: Option<bool>,
+    #[serde(default)]
+    announce_to_all_trackers: Option<bool>,
+    #[serde(default)]
+    announce_to_all_tiers: Option<bool>,
+    #[serde(default)]
+    ip_filter_enabled: Option<bool>,
+    #[serde(default)]
+    ip_filter_path: Option<String>,
+    #[serde(default)]
+    ip_filter_trackers: Option<bool>,
+    #[serde(default)]
+    max_connec: Option<i64>,
+    #[serde(default)]
+    max_connec_per_torrent: Option<i64>,
+    #[serde(default)]
+    max_uploads: Option<i64>,
+    #[serde(default)]
+    max_uploads_per_torrent: Option<i64>,
+    #[serde(default, rename = "banned_IPs")]
+    banned_ips: Option<String>,
+}
+
+impl From<QbitRawPreferencesJson> for QbitSafePreferences {
+    fn from(raw: QbitRawPreferencesJson) -> Self {
+        Self {
+            listen_port: raw.listen_port,
+            random_port: raw.random_port,
+            upnp: raw.upnp,
+            dht: raw.dht,
+            pex: raw.pex,
+            lsd: raw.lsd,
+            encryption: raw.encryption,
+            anonymous_mode: raw.anonymous_mode,
+            current_network_interface: raw.current_network_interface,
+            current_interface_address: raw.current_interface_address,
+            queueing_enabled: raw.queueing_enabled,
+            max_active_downloads: raw.max_active_downloads,
+            max_active_uploads: raw.max_active_uploads,
+            max_active_torrents: raw.max_active_torrents,
+            max_active_checking_torrents: raw.max_active_checking_torrents,
+            dont_count_slow_torrents: raw.dont_count_slow_torrents,
+            save_path: raw.save_path,
+            temp_path_enabled: raw.temp_path_enabled,
+            temp_path: raw.temp_path,
+            auto_tmm_enabled: raw.auto_tmm_enabled,
+            torrent_content_layout: raw.torrent_content_layout,
+            max_ratio_enabled: raw.max_ratio_enabled,
+            max_ratio: raw.max_ratio,
+            max_seeding_time_enabled: raw.max_seeding_time_enabled,
+            max_seeding_time: raw.max_seeding_time,
+            max_inactive_seeding_time_enabled: raw.max_inactive_seeding_time_enabled,
+            max_inactive_seeding_time: raw.max_inactive_seeding_time,
+            max_ratio_act: raw.max_ratio_act,
+            share_limits_mode: raw.share_limits_mode,
+            dl_limit: raw.dl_limit,
+            up_limit: raw.up_limit,
+            alt_dl_limit: raw.alt_dl_limit,
+            alt_up_limit: raw.alt_up_limit,
+            scheduler_enabled: raw.scheduler_enabled,
+            schedule_from_hour: raw.schedule_from_hour,
+            schedule_from_min: raw.schedule_from_min,
+            schedule_to_hour: raw.schedule_to_hour,
+            schedule_to_min: raw.schedule_to_min,
+            scheduler_days: raw.scheduler_days,
+            async_io_threads: raw.async_io_threads,
+            hashing_threads: raw.hashing_threads,
+            file_pool_size: raw.file_pool_size,
+            checking_memory_use: raw.checking_memory_use,
+            memory_working_set_limit: raw.memory_working_set_limit,
+            disk_cache: raw.disk_cache,
+            disk_cache_ttl: raw.disk_cache_ttl,
+            disk_queue_size: raw.disk_queue_size,
+            disk_io_type: raw.disk_io_type,
+            disk_io_read_mode: raw.disk_io_read_mode,
+            disk_io_write_mode: raw.disk_io_write_mode,
+            resume_data_storage_type: raw.resume_data_storage_type,
+            enable_coalesce_read_write: raw.enable_coalesce_read_write,
+            enable_piece_extent_affinity: raw.enable_piece_extent_affinity,
+            send_buffer_watermark: raw.send_buffer_watermark,
+            send_buffer_low_watermark: raw.send_buffer_low_watermark,
+            send_buffer_watermark_factor: raw.send_buffer_watermark_factor,
+            connection_speed: raw.connection_speed,
+            socket_backlog_size: raw.socket_backlog_size,
+            socket_send_buffer_size: raw.socket_send_buffer_size,
+            socket_receive_buffer_size: raw.socket_receive_buffer_size,
+            peer_turnover: raw.peer_turnover,
+            peer_turnover_cutoff: raw.peer_turnover_cutoff,
+            peer_turnover_interval: raw.peer_turnover_interval,
+            request_queue_size: raw.request_queue_size,
+            max_concurrent_http_announces: raw.max_concurrent_http_announces,
+            max_outstanding_block_requests: raw.max_outstanding_block_requests,
+            stop_tracker_timeout: raw.stop_tracker_timeout,
+            shutdown_timeout: raw.shutdown_timeout,
+            upload_slots_behavior: raw.upload_slots_behavior,
+            upload_choking_algorithm: raw.upload_choking_algorithm,
+            seeding_outgoing_connections: raw.seeding_outgoing_connections,
+            bittorrent_protocol: raw.bittorrent_protocol,
+            utp_tcp_mixed_mode: raw.utp_tcp_mixed_mode,
+            ssrf_mitigation: raw.ssrf_mitigation,
+            validate_https_tracker_certificate: raw.validate_https_tracker_certificate,
+            resolve_peer_countries: raw.resolve_peer_countries,
+            announce_to_all_trackers: raw.announce_to_all_trackers,
+            announce_to_all_tiers: raw.announce_to_all_tiers,
+            ip_filter_enabled: raw.ip_filter_enabled,
+            ip_filter_path: raw.ip_filter_path,
+            ip_filter_trackers: raw.ip_filter_trackers,
+            max_connec: raw.max_connec,
+            max_connec_per_torrent: raw.max_connec_per_torrent,
+            max_uploads: raw.max_uploads,
+            max_uploads_per_torrent: raw.max_uploads_per_torrent,
+            banned_ips: raw.banned_ips,
+        }
+    }
+}
+
+struct ProbeFileGuard(PathBuf);
+
+impl Drop for ProbeFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn validate_no_traversal(raw: &str, label: &str) -> Result<()> {
+    if raw.contains('\0') {
+        return Err(MonarrError::Policy(format!(
+            "{label} contains forbidden NUL byte"
+        )));
+    }
+    for comp in Path::new(raw).components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(MonarrError::Policy(format!(
+                "{label} '{raw}' contains forbidden '..' traversal segment"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn map_qbit_log_type(kind: i64) -> String {
+    match kind {
+        1 => "normal".into(),
+        2 => "info".into(),
+        4 => "warning".into(),
+        8 => "critical".into(),
+        other => format!("type({other})"),
+    }
 }
 
 fn apply_global_limits_patch(
@@ -179,39 +540,91 @@ impl QbittorrentBackend {
         path: &str,
         params: &[(&str, &str)],
     ) -> Result<String> {
-        self.ensure_auth().await?;
-        for attempt in 0..2 {
-            let resp = self
-                .http
-                .post(self.endpoint(path))
-                .form(params)
-                .send()
-                .await
-                .map_err(|e| MonarrError::Transfer {
-                    backend: "qbittorrent".into(),
-                    message: e.to_string(),
-                })?;
-            if resp.status() == StatusCode::FORBIDDEN && attempt == 0 {
-                self.authenticated
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                self.login().await?;
-                continue;
+        self.post_form_inner(path, params, false).await
+    }
+
+    pub(crate) async fn post_form_inner(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+        prefer_cookie_session: bool,
+    ) -> Result<String> {
+        let has_creds = self.has_cookie_credentials();
+        if prefer_cookie_session && has_creds {
+            self.ensure_cookie_auth_with_timeout(crate::QBIT_GET_REQUEST_TIMEOUT)
+                .await?;
+        } else {
+            self.ensure_auth().await?;
+        }
+        let api_key = if prefer_cookie_session && has_creds {
+            None
+        } else {
+            self.should_use_bearer_for_stateless().await?
+        };
+        let mut using_api_key = api_key.is_some();
+        let mut x_api_key_tried = false;
+        let mut auth_retried = false;
+
+        loop {
+            let client = if using_api_key {
+                &self.http_stateless
+            } else {
+                &self.http
+            };
+            let mut req = client.post(self.endpoint(path)).form(params);
+            if using_api_key {
+                if let Some(ref key) = api_key {
+                    req = Self::apply_api_key_header(req, key, x_api_key_tried);
+                }
             }
-            if !resp.status().is_success() {
+            let resp = req.send().await.map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: e.to_string(),
+            })?;
+            let status = resp.status();
+            if matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) {
+                if using_api_key && !x_api_key_tried && self.supports_x_api_key_fallback().await {
+                    x_api_key_tried = true;
+                    continue;
+                }
+                if using_api_key && has_creds && !auth_retried {
+                    using_api_key = false;
+                    auth_retried = true;
+                    self.authenticated
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    self.login().await?;
+                    continue;
+                }
+                if !using_api_key && !auth_retried && has_creds {
+                    auth_retried = true;
+                    self.authenticated
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    self.login().await?;
+                    continue;
+                }
+            }
+            crate::redirect_error_if_3xx("qbittorrent", path, &resp)?;
+            if !status.is_success() {
                 return Err(MonarrError::Transfer {
                     backend: "qbittorrent".into(),
-                    message: format!("{path} HTTP {}", resp.status()),
+                    message: format!("{path} HTTP {status}"),
                 });
             }
-            return resp.text().await.map_err(|e| MonarrError::Transfer {
-                backend: "qbittorrent".into(),
-                message: format!("{path} body read failed: {e}"),
-            });
+            return match crate::read_bounded_response_text(
+                resp,
+                crate::QBIT_MAX_CONTROL_RESPONSE_BYTES,
+                path,
+            )
+            .await
+            {
+                Ok(text) => Ok(text),
+                Err(crate::BoundedBodyError::Oversized(msg)) => Err(MonarrError::Policy(msg)),
+                Err(crate::BoundedBodyError::Transport(e)) => Err(MonarrError::Transfer {
+                    backend: "qbittorrent".into(),
+                    message: format!("{path} body read failed: {e}"),
+                }),
+            };
         }
-        Err(MonarrError::Transfer {
-            backend: "qbittorrent".into(),
-            message: format!("{path} failed after auth retry"),
-        })
     }
 
     pub(crate) async fn post_form_with_404_fallback_checked(
@@ -228,6 +641,78 @@ impl QbittorrentBackend {
                 .map(|_| ()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Negotiate and cache qBittorrent 4.x / 5.x WebUI API v2 capabilities once per session.
+    pub async fn ensure_capabilities(&self) -> Result<QbitCapabilities> {
+        {
+            let guard = self.capabilities_cache.read().await;
+            if let Some((at, caps)) = guard.as_ref() {
+                if at.elapsed() < QBIT_CAPABILITIES_TTL {
+                    return Ok(caps.clone());
+                }
+            }
+        }
+        // Reuse fresh reachable version_cache entry without issuing a duplicate /app/version probe.
+        if let Some(ver) = {
+            let guard = self.version_cache.read().await;
+            guard.as_ref().and_then(|(at, v)| {
+                (at.elapsed() < QBIT_CAPABILITIES_TTL && v.reachable).then(|| v.clone())
+            })
+        } {
+            let btn_whitelisted =
+                validate_btn_external_client("qBittorrent", &ver.app_version).is_ok();
+            let ptp_whitelisted =
+                validate_ptp_external_client("qBittorrent", &ver.app_version).is_ok();
+            let caps = QbitCapabilities::from_versions_with_trackers(
+                ver.app_version,
+                ver.api_version.unwrap_or_default(),
+                ver.engine_version,
+                btn_whitelisted,
+                ptp_whitelisted,
+            );
+            *self.capabilities_cache.write().await = Some((Instant::now(), caps.clone()));
+            return Ok(caps);
+        }
+        let ver = self.fetch_client_version().await?;
+        let btn_whitelisted = validate_btn_external_client("qBittorrent", &ver.app_version).is_ok();
+        let ptp_whitelisted = validate_ptp_external_client("qBittorrent", &ver.app_version).is_ok();
+        let caps = QbitCapabilities::from_versions_with_trackers(
+            ver.app_version.clone(),
+            ver.api_version.clone().unwrap_or_default(),
+            ver.engine_version.clone(),
+            btn_whitelisted,
+            ptp_whitelisted,
+        );
+        *self.version_cache.write().await = Some((Instant::now(), ver));
+        *self.capabilities_cache.write().await = Some((Instant::now(), caps.clone()));
+        Ok(caps)
+    }
+
+    pub async fn cached_capabilities(&self) -> Option<QbitCapabilities> {
+        self.capabilities_cache
+            .read()
+            .await
+            .as_ref()
+            .map(|(_, caps)| caps.clone())
+    }
+
+    pub(crate) async fn pause_endpoints(&self) -> (&'static str, &'static str) {
+        if let Ok(caps) = self.ensure_capabilities().await {
+            if caps.supports_stop_start {
+                return ("/api/v2/torrents/stop", "/api/v2/torrents/pause");
+            }
+        }
+        ("/api/v2/torrents/pause", "/api/v2/torrents/stop")
+    }
+
+    pub(crate) async fn resume_endpoints(&self) -> (&'static str, &'static str) {
+        if let Ok(caps) = self.ensure_capabilities().await {
+            if caps.supports_stop_start {
+                return ("/api/v2/torrents/start", "/api/v2/torrents/resume");
+            }
+        }
+        ("/api/v2/torrents/resume", "/api/v2/torrents/start")
     }
 
     pub(crate) async fn export_torrent_impl(&self, info_hash: &str) -> Result<Vec<u8>> {
@@ -267,12 +752,23 @@ impl QbittorrentBackend {
     ) -> Result<TransferDetailView> {
         self.ensure_auth().await?;
         let (raw_info, flags) = self.fetch_torrent_raw(info_hash).await?;
-        let mut info = Self::to_transfer_info(raw_info.clone());
+        let instance_id = self.instance_id().to_string();
+        let mut info = Self::to_transfer_info(raw_info.clone(), &instance_id);
 
-        if let Ok(files_body) = self
-            .get_json_or_text_with_retry(&format!("/api/v2/torrents/files?hash={info_hash}"))
-            .await
-        {
+        let files_path = format!("/api/v2/torrents/files?hash={info_hash}");
+        let trackers_path = format!("/api/v2/torrents/trackers?hash={info_hash}");
+        let props_path = format!("/api/v2/torrents/properties?hash={info_hash}");
+        let webseeds_path = format!("/api/v2/torrents/webseeds?hash={info_hash}");
+
+        let (files_res, trackers_res, peers_res, props_res, webseeds_res) = tokio::join!(
+            self.get_json_or_text_with_retry(&files_path),
+            self.get_json_or_text_with_retry(&trackers_path),
+            self.sync_torrent_peers_delta(info_hash, Duration::from_secs(4)),
+            self.get_json_or_text_with_retry(&props_path),
+            self.get_json_or_text_with_retry(&webseeds_path),
+        );
+
+        if let Ok(files_body) = files_res {
             if let Ok(rows) = serde_json::from_str::<Vec<QbitFileJson>>(&files_body) {
                 let files: Vec<TransferFile> = rows
                     .into_iter()
@@ -294,54 +790,30 @@ impl QbittorrentBackend {
             }
         }
 
-        let trackers = match self
-            .get_json_or_text_with_retry(&format!("/api/v2/torrents/trackers?hash={info_hash}"))
-            .await
-        {
+        let trackers = match trackers_res {
             Ok(body) => serde_json::from_str::<Vec<QbitTrackerJson>>(&body)
                 .map(parse_qbit_tracker_rows)
                 .unwrap_or_default(),
             Err(_) => Vec::new(),
         };
 
-        let peers = match self
-            .get_json_or_text_with_retry(&format!(
-                "/api/v2/sync/torrentPeers?hash={info_hash}&rid=0"
-            ))
-            .await
-        {
-            Ok(body) => serde_json::from_str::<QbitPeersResponse>(&body)
-                .map(|r| {
-                    r.peers
-                        .into_values()
-                        .map(|p| TransferPeerInfo {
-                            ip: p.ip,
-                            port: p.port,
-                            client: p.client,
-                            progress: p.progress,
-                            download_rate_bps: p.dl_speed,
-                            upload_rate_bps: p.up_speed,
-                            downloaded_bytes: p.downloaded,
-                            uploaded_bytes: p.uploaded,
-                            flags: p.flags,
-                            connection: p.connection,
-                            country: p.country,
-                            rtt_ms: None,
-                            is_inbound: None,
-                            have_rx_count: 0,
-                        })
+        let peers = peers_res.unwrap_or_default();
+
+        let props = match props_res {
+            Ok(body) => serde_json::from_str::<QbitPropertiesJson>(&body).unwrap_or_default(),
+            Err(_) => QbitPropertiesJson::default(),
+        };
+
+        let webseeds = match webseeds_res {
+            Ok(body) => serde_json::from_str::<Vec<QbitWebseedJson>>(&body)
+                .map(|rows| {
+                    rows.into_iter()
+                        .filter(|w| !w.url.trim().is_empty())
+                        .map(|w| monarr_core::redact_url_secrets(&w.url))
                         .collect()
                 })
                 .unwrap_or_default(),
             Err(_) => Vec::new(),
-        };
-
-        let props = match self
-            .get_json_or_text_with_retry(&format!("/api/v2/torrents/properties?hash={info_hash}"))
-            .await
-        {
-            Ok(body) => serde_json::from_str::<QbitPropertiesJson>(&body).unwrap_or_default(),
-            Err(_) => QbitPropertiesJson::default(),
         };
 
         let dl_limit = if flags.dl_limit > 0 {
@@ -359,6 +831,9 @@ impl QbittorrentBackend {
         }
         if info.seed_time_secs == 0 && props.seeding_time > 0 {
             info.seed_time_secs = props.seeding_time;
+        }
+        if props.is_private == Some(true) {
+            info.is_private = true;
         }
 
         let ratio_limit = if flags.ratio_limit >= -1.0 {
@@ -382,9 +857,15 @@ impl QbittorrentBackend {
         let content_path = if raw_info.content_path.is_empty() {
             None
         } else {
-            Some(std::path::PathBuf::from(&raw_info.content_path))
+            Some(PathBuf::from(&raw_info.content_path))
         };
-        let info_hash_v2 = raw_info.infohash_v2.clone();
+        let info_hash_v2 = raw_info
+            .infohash_v2
+            .clone()
+            .or_else(|| (!props.infohash_v2.trim().is_empty()).then(|| props.infohash_v2.clone()));
+        let queue_position = (flags.priority > 0)
+            .then(|| u32::try_from(flags.priority).ok())
+            .flatten();
 
         Ok(TransferDetailView {
             info,
@@ -400,11 +881,28 @@ impl QbittorrentBackend {
             super_seeding: flags.super_seeding,
             auto_tmm: flags.auto_tmm,
             inactive_seeding_time_limit_mins,
+            share_limit_action: flags.share_limit_action.filter(|s| !s.trim().is_empty()),
+            share_limits_mode: flags.share_limits_mode.filter(|s| !s.trim().is_empty()),
             inactive_seeding_secs: flags.time_active,
             last_activity_at,
-            queue_position: None,
+            queue_position,
             content_path,
             info_hash_v2,
+            comment: (!props.comment.trim().is_empty())
+                .then(|| monarr_core::redact_embedded_urls(&props.comment)),
+            created_by: (!props.created_by.trim().is_empty()).then_some(props.created_by),
+            creation_date: (props.creation_date > 0).then_some(props.creation_date),
+            piece_size: (props.piece_size > 0).then_some(props.piece_size),
+            pieces_have: (props.pieces_num > 0).then_some(props.pieces_have),
+            pieces_num: (props.pieces_num > 0).then_some(props.pieces_num),
+            addition_date: (props.addition_date > 0).then_some(props.addition_date),
+            total_wasted: Some(props.total_wasted),
+            reannounce_secs: (props.reannounce >= 0).then_some(props.reannounce),
+            nb_connections: Some(props.nb_connections),
+            nb_connections_limit: (props.nb_connections_limit > 0)
+                .then_some(props.nb_connections_limit),
+            infohash_v1: (!props.infohash_v1.trim().is_empty()).then_some(props.infohash_v1),
+            webseeds,
         })
     }
 
@@ -432,6 +930,8 @@ impl QbittorrentBackend {
         let need_existing_flags = patch.ratio_limit.is_some()
             || patch.seeding_time_limit_mins.is_some()
             || patch.inactive_seeding_time_limit_mins.is_some()
+            || patch.share_limit_action.is_some()
+            || patch.share_limits_mode.is_some()
             || patch.sequential_download.is_some()
             || patch.first_last_piece_prio.is_some();
 
@@ -483,6 +983,8 @@ impl QbittorrentBackend {
         if patch.ratio_limit.is_some()
             || patch.seeding_time_limit_mins.is_some()
             || patch.inactive_seeding_time_limit_mins.is_some()
+            || patch.share_limit_action.is_some()
+            || patch.share_limits_mode.is_some()
         {
             let ex = existing.as_ref();
             let ratio_s = match patch.ratio_limit {
@@ -503,16 +1005,70 @@ impl QbittorrentBackend {
                     .map(|f| f.inactive_seeding_time_limit.to_string())
                     .unwrap_or_else(|| "-2".to_string()),
             };
-            self.post_form_with_retry_checked(
-                "/api/v2/torrents/setShareLimits",
-                &[
-                    ("hashes", info_hash),
-                    ("ratioLimit", ratio_s.as_str()),
-                    ("seedingTimeLimit", seed_s.as_str()),
-                    ("inactiveSeedingTimeLimit", inact_s.as_str()),
-                ],
-            )
-            .await?;
+            let caps = self.ensure_capabilities().await.ok();
+            let explicit_action = patch
+                .share_limit_action
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let explicit_mode = patch
+                .share_limits_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref m) = explicit_mode {
+                if !is_valid_share_limits_mode(m) {
+                    return Err(MonarrError::Parse(format!(
+                        "invalid share_limits_mode '{m}'; expected Default, MatchAny, or MatchAll"
+                    )));
+                }
+            }
+            let effective_action = if caps.as_ref().is_some_and(|c| c.requires_share_limit_action) {
+                Some(
+                    explicit_action
+                        .or_else(|| {
+                            ex.and_then(|f| f.share_limit_action.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| "Default".to_string()),
+                )
+            } else if caps.as_ref().is_none_or(|c| c.supports_share_limit_action) {
+                explicit_action
+            } else {
+                None
+            };
+            let effective_mode = if caps.as_ref().is_some_and(|c| c.requires_share_limits_mode) {
+                Some(
+                    explicit_mode
+                        .or_else(|| {
+                            ex.and_then(|f| f.share_limits_mode.as_deref())
+                                .map(str::trim)
+                                .filter(|s| is_valid_share_limits_mode(s))
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| "Default".to_string()),
+                )
+            } else {
+                None
+            };
+            let mut params = vec![
+                ("hashes", info_hash),
+                ("ratioLimit", ratio_s.as_str()),
+                ("seedingTimeLimit", seed_s.as_str()),
+                ("inactiveSeedingTimeLimit", inact_s.as_str()),
+            ];
+            if let Some(ref act) = effective_action {
+                params.push(("shareLimitAction", act.as_str()));
+            }
+            if let Some(ref mode) = effective_mode {
+                params.push(("shareLimitsMode", mode.as_str()));
+            }
+            self.post_form_with_retry_checked("/api/v2/torrents/setShareLimits", &params)
+                .await?;
         }
         if let Some(force) = patch.force_start {
             let v = if force { "true" } else { "false" };
@@ -569,12 +1125,25 @@ impl QbittorrentBackend {
     }
 
     pub(crate) async fn is_torrent_private_impl(&self, info_hash: &str) -> bool {
+        let lower = info_hash.to_ascii_lowercase();
+        if let Some(is_priv) = self
+            .sync_state
+            .read()
+            .await
+            .torrents
+            .get(&lower)
+            .and_then(|t| t.is_private)
+        {
+            if is_priv {
+                return true;
+            }
+        }
         if let Ok(body) = self
             .get_json_or_text_with_retry(&format!("/api/v2/torrents/properties?hash={info_hash}"))
             .await
         {
             if let Ok(props) = serde_json::from_str::<QbitPropertiesJson>(&body) {
-                if props.is_private {
+                if props.is_private == Some(true) {
                     return true;
                 }
             }
@@ -584,7 +1153,8 @@ impl QbittorrentBackend {
 
     pub(crate) async fn set_location_impl(&self, info_hash: &str, new_path: &Path) -> Result<()> {
         self.ensure_hash_mutation_allowed(info_hash).await?;
-        let loc = new_path.to_string_lossy();
+        let mapped = self.cfg().translate_local_to_remote(new_path)?;
+        let loc = mapped.to_string_lossy();
         self.post_form_with_retry_checked(
             "/api/v2/torrents/setLocation",
             &[("hashes", info_hash), ("location", loc.as_ref())],
@@ -683,17 +1253,38 @@ impl QbittorrentBackend {
             .await?;
         }
         if let Some((orig_url, new_url)) = replace {
-            self.post_form_with_retry_checked(
-                "/api/v2/torrents/editTracker",
-                &[
-                    ("hash", info_hash),
-                    ("origUrl", orig_url),
-                    ("newUrl", new_url),
-                ],
-            )
-            .await?;
+            self.edit_tracker_with_tier(info_hash, orig_url, Some(new_url), None)
+                .await?;
         }
         Ok(())
+    }
+
+    /// Edit a tracker URL and/or tier on a transfer.
+    /// Sends `url` on WebAPI `>= 2.13.0` (`v5.2+`) and `origUrl` on `< 2.13.0` (fixes `400 Bad Request`).
+    pub async fn edit_tracker_with_tier(
+        &self,
+        info_hash: &str,
+        orig_url: &str,
+        new_url: Option<&str>,
+        tier: Option<i64>,
+    ) -> Result<()> {
+        self.ensure_hash_mutation_allowed(info_hash).await?;
+        let use_url_param = self
+            .ensure_capabilities()
+            .await
+            .is_ok_and(|c| c.edit_tracker_uses_url);
+        let url_key = if use_url_param { "url" } else { "origUrl" };
+        let tier_s = tier.map(|t| t.to_string());
+        let mut params = vec![("hash", info_hash), (url_key, orig_url)];
+        if let Some(nu) = new_url {
+            params.push(("newUrl", nu));
+        }
+        if let Some(ref ts) = tier_s {
+            params.push(("tier", ts.as_str()));
+        }
+        self.post_form_with_retry_checked("/api/v2/torrents/editTracker", &params)
+            .await
+            .map(|_| ())
     }
 
     pub(crate) async fn ban_peers_impl(&self, peers: &[String]) -> Result<()> {
@@ -707,16 +1298,17 @@ impl QbittorrentBackend {
         Ok(())
     }
 
-    async fn best_cached_global_limits(
-        &self,
-        max_age: std::time::Duration,
-    ) -> Option<GlobalSpeedLimits> {
+    async fn best_cached_global_limits(&self, max_age: Duration) -> Option<GlobalSpeedLimits> {
         let sync_entry = {
             let st = self.sync_state.read().await;
             if st.initialized {
-                st.last_sync
-                    .filter(|at| at.elapsed() <= max_age)
-                    .map(|at| (at, st.server_state.clone()))
+                st.last_sync.filter(|at| at.elapsed() <= max_age).map(|at| {
+                    let mut val = st.server_state.clone();
+                    if val.instance_id.is_empty() {
+                        val.instance_id = self.instance_id().to_string();
+                    }
+                    (at, val)
+                })
             } else {
                 None
             }
@@ -765,6 +1357,7 @@ impl QbittorrentBackend {
                     .cached_global_limits(QBIT_GLOBAL_LIMITS_RATE_PRESERVE_MAX_AGE)
                     .await;
                 let limits = GlobalSpeedLimits {
+                    instance_id: self.instance_id().to_string(),
                     download_limit_bps: dl_str.trim().parse::<u64>().unwrap_or(0),
                     upload_limit_bps: ul_str.trim().parse::<u64>().unwrap_or(0),
                     alt_speed_enabled: alt_str.trim() == "1",
@@ -773,12 +1366,15 @@ impl QbittorrentBackend {
                 };
                 {
                     let mut st = self.sync_state.write().await;
+                    st.server_state.instance_id = limits.instance_id.clone();
                     st.server_state.download_limit_bps = limits.download_limit_bps;
                     st.server_state.upload_limit_bps = limits.upload_limit_bps;
                     st.server_state.alt_speed_enabled = limits.alt_speed_enabled;
+                    st.full_server_state.dl_rate_limit = limits.download_limit_bps;
+                    st.full_server_state.up_rate_limit = limits.upload_limit_bps;
+                    st.full_server_state.use_alt_speed_limits = limits.alt_speed_enabled;
                 }
-                *self.global_limits_cache.write().await =
-                    Some((std::time::Instant::now(), limits.clone()));
+                *self.global_limits_cache.write().await = Some((Instant::now(), limits.clone()));
                 return Ok(limits);
             }
             Ok(Err(err)) => err,
@@ -832,19 +1428,22 @@ impl QbittorrentBackend {
                 .await?;
         }
         if let Some(want_alt) = toggle_alt {
-            let cur = self
-                .get_json_or_text_with_retry("/api/v2/transfer/speedLimitsMode")
-                .await
-                .map(|s| s.trim() == "1")
-                .unwrap_or(false);
-            if cur != want_alt {
-                self.post_form_with_retry("/api/v2/transfer/toggleSpeedLimitsMode", &[])
-                    .await?;
-            }
+            let mode = if want_alt { "1" } else { "0" };
+            self.post_form_with_retry("/api/v2/transfer/setSpeedLimitsMode", &[("mode", mode)])
+                .await?;
         }
         {
             let mut st = self.sync_state.write().await;
             apply_global_limits_patch(&mut st.server_state, dl_bps, ul_bps, toggle_alt);
+            if let Some(dl) = dl_bps {
+                st.full_server_state.dl_rate_limit = dl;
+            }
+            if let Some(ul) = ul_bps {
+                st.full_server_state.up_rate_limit = ul;
+            }
+            if let Some(alt) = toggle_alt {
+                st.full_server_state.use_alt_speed_limits = alt;
+            }
         }
         {
             let mut cache = self.global_limits_cache.write().await;
@@ -865,22 +1464,42 @@ impl QbittorrentBackend {
             }
         }
 
-        let body = tokio::time::timeout(QBIT_GLOBE_INFO_TIMEOUT, async {
-            self.ensure_auth().await?;
-            self.get_json_or_text_with_retry("/api/v2/torrents/info?filter=active")
-                .await
-        })
-        .await
-        .map_err(|_| MonarrError::Transfer {
-            backend: "qbittorrent".into(),
-            message: "timed out fetching /api/v2/torrents/info?filter=active for globe peers"
-                .into(),
-        })??;
-        let mut candidates: Vec<QbitPeerCandidateJson> =
+        // Prefer active candidates directly from fresh sync/maindata store (zero /torrents/info call!).
+        let mut candidates: Vec<QbitPeerCandidateJson> = if let Some(cached) = self
+            .cached_active_peer_candidates(QBIT_SYNC_CANDIDATES_FRESH_TTL)
+            .await
+        {
+            cached
+                .into_iter()
+                .map(|t| QbitPeerCandidateJson {
+                    hash: t.hash,
+                    name: t.name,
+                    state: t.state,
+                    dlspeed: t.dlspeed,
+                    upspeed: t.upspeed,
+                    num_seeds: t.num_seeds.unwrap_or(0),
+                    num_leechs: t.num_leechs.unwrap_or(0),
+                    connections_count: t.connections_count.unwrap_or(0),
+                    last_activity: t.last_activity,
+                })
+                .collect()
+        } else {
+            let body = tokio::time::timeout(QBIT_GLOBE_INFO_TIMEOUT, async {
+                self.ensure_auth().await?;
+                self.get_json_or_text_with_retry("/api/v2/torrents/info?filter=active")
+                    .await
+            })
+            .await
+            .map_err(|_| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: "timed out fetching /api/v2/torrents/info?filter=active for globe peers"
+                    .into(),
+            })??;
             serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
                 backend: "qbittorrent".into(),
                 message: format!("invalid /api/v2/torrents/info response: {e}"),
-            })?;
+            })?
+        };
 
         // Skip dormant/zero-peer torrents so large seeding libraries avoid redundant peer RPCs.
         candidates.retain(|t| {
@@ -906,61 +1525,38 @@ impl QbittorrentBackend {
         });
         candidates.truncate(MAX_GLOBE_PEER_TORRENTS);
 
+        let instance_id = self.instance_id().to_string();
         let mut out = Vec::with_capacity(candidates.len());
         if !candidates.is_empty() {
             let mut peer_stream = stream::iter(candidates)
-                .map(|t| async move {
-                    let path = format!("/api/v2/sync/torrentPeers?hash={}&rid=0", t.hash);
-                    let body = tokio::time::timeout(
-                        QBIT_GLOBE_PER_TORRENT_TIMEOUT,
-                        self.get_json_or_text_with_retry(&path),
-                    )
-                    .await
-                    .ok()?
-                    .ok()?;
-                    let parsed: QbitPeersResponse = serde_json::from_str(&body).ok()?;
-                    let peers: Vec<TransferPeerInfo> = parsed
-                        .peers
-                        .into_values()
-                        .map(|p| {
-                            let country = map_qbit_peer_country(&p);
-                            TransferPeerInfo {
-                                ip: p.ip,
-                                port: p.port,
-                                client: p.client,
-                                progress: p.progress,
-                                download_rate_bps: p.dl_speed,
-                                upload_rate_bps: p.up_speed,
-                                downloaded_bytes: p.downloaded,
-                                uploaded_bytes: p.uploaded,
-                                flags: p.flags,
-                                connection: p.connection,
-                                country,
-                                rtt_ms: None,
-                                is_inbound: None,
-                                have_rx_count: 0,
-                            }
+                .map(|t| {
+                    let instance_id = instance_id.clone();
+                    async move {
+                        let peers = self
+                            .sync_torrent_peers_delta(&t.hash, QBIT_GLOBE_PER_TORRENT_TIMEOUT)
+                            .await
+                            .ok()?;
+                        if peers.is_empty() {
+                            return None;
+                        }
+                        let candidate_peers = usize::try_from(
+                            t.num_seeds
+                                .max(0)
+                                .saturating_add(t.num_leechs.max(0))
+                                .max(t.connections_count.max(0)),
+                        )
+                        .unwrap_or(0)
+                        .max(peers.len());
+                        Some(TorrentPeerBatch {
+                            info_hash: t.hash,
+                            name: t.name,
+                            backend: TransferBackendKind::Qbittorrent,
+                            instance_id,
+                            state: Self::map_state(&t.state),
+                            candidate_peers,
+                            peers,
                         })
-                        .collect();
-                    if peers.is_empty() {
-                        return None;
                     }
-                    let candidate_peers = usize::try_from(
-                        t.num_seeds
-                            .max(0)
-                            .saturating_add(t.num_leechs.max(0))
-                            .max(t.connections_count.max(0)),
-                    )
-                    .unwrap_or(0)
-                    .max(peers.len());
-                    Some(TorrentPeerBatch {
-                        info_hash: t.hash,
-                        name: t.name,
-                        backend: TransferBackendKind::Qbittorrent,
-                        state: Self::map_state(&t.state),
-                        candidate_peers,
-                        peers,
-                    })
                 })
                 .buffer_unordered(GLOBE_PEER_FETCH_CONCURRENCY);
 
@@ -988,7 +1584,7 @@ impl QbittorrentBackend {
         }
 
         let mut guard = self.globe_peers_cache.lock().await;
-        *guard = Some((std::time::Instant::now(), out.clone()));
+        *guard = Some((Instant::now(), out.clone()));
         Ok(out)
     }
 
@@ -1010,96 +1606,1993 @@ impl QbittorrentBackend {
             .map(|_| ())
     }
 
-    pub async fn create_category(&self, category: &str, save_path: &str) -> Result<()> {
+    pub async fn piece_states_impl(&self, info_hash: &str) -> Result<Vec<u8>> {
         self.ensure_auth().await?;
+        let body = self
+            .get_json_or_text_with_retry(&format!("/api/v2/torrents/pieceStates?hash={info_hash}"))
+            .await?;
+        let raw: Vec<i64> = serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+            backend: "qbittorrent".into(),
+            message: format!("invalid /torrents/pieceStates JSON: {e}"),
+        })?;
+        Ok(raw.into_iter().map(|v| v.clamp(0, 2) as u8).collect())
+    }
+
+    pub async fn webseeds_impl(&self, info_hash: &str) -> Result<Vec<String>> {
+        self.ensure_auth().await?;
+        let body = self
+            .get_json_or_text_with_retry(&format!("/api/v2/torrents/webseeds?hash={info_hash}"))
+            .await?;
+        let rows: Vec<QbitWebseedJson> =
+            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid /torrents/webseeds JSON: {e}"),
+            })?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| !r.url.trim().is_empty())
+            .map(|r| monarr_core::redact_url_secrets(&r.url))
+            .collect())
+    }
+
+    pub async fn rename_transfer_impl(&self, info_hash: &str, new_name: &str) -> Result<()> {
+        self.ensure_hash_mutation_allowed(info_hash).await?;
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(MonarrError::Parse(
+                "new torrent name cannot be empty".into(),
+            ));
+        }
         self.post_form_with_retry_checked(
-            "/api/v2/torrents/createCategory",
-            &[("category", category), ("savePath", save_path)],
+            "/api/v2/torrents/rename",
+            &[("hash", info_hash), ("name", trimmed)],
         )
-        .await
-        .map(|_| ())
+        .await?;
+        self.invalidate_transfer_caches().await;
+        Ok(())
+    }
+
+    pub async fn list_categories_impl(&self) -> Result<Vec<QbitCategory>> {
+        if let Some(cached) = self.cached_categories(QBIT_GLOBAL_LIMITS_FRESH_TTL).await {
+            return Ok(cached);
+        }
+        self.ensure_auth().await?;
+        let body = self
+            .get_json_or_text_with_retry("/api/v2/torrents/categories")
+            .await?;
+        let map: BTreeMap<String, QbitCategoryJson> =
+            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid /torrents/categories JSON: {e}"),
+            })?;
+        Ok(map
+            .into_iter()
+            .map(|(k, v)| QbitCategory {
+                name: if v.name.is_empty() { k } else { v.name },
+                save_path: v.save_path,
+                download_path: v
+                    .download_path
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                ratio_limit: v.ratio_limit,
+                seeding_time_limit: v.seeding_time_limit,
+                inactive_seeding_time_limit: v.inactive_seeding_time_limit,
+                share_limits_mode: v.share_limits_mode.filter(|s| !s.trim().is_empty()),
+                share_limit_action: v.share_limit_action.filter(|s| !s.trim().is_empty()),
+            })
+            .collect())
+    }
+
+    pub async fn upsert_category_impl(
+        &self,
+        category: &str,
+        save_path: &str,
+        download_path: Option<&str>,
+    ) -> Result<()> {
+        let opts = QbitCategoryOptions {
+            save_path: save_path.to_string(),
+            download_path: download_path.map(str::to_string),
+            download_path_enabled: download_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|_| true),
+            ..Default::default()
+        };
+        self.upsert_category_with_options(category, &opts).await
+    }
+
+    /// Create or edit a category with optional `downloadPath` (always paired with
+    /// `downloadPathEnabled=true`) and `v5.3.1` (`2.16.2`) per-category share limits.
+    pub async fn upsert_category_with_options(
+        &self,
+        category: &str,
+        opts: &QbitCategoryOptions,
+    ) -> Result<()> {
+        let name = category.trim();
+        if name.is_empty() {
+            return Err(MonarrError::Parse("category name cannot be empty".into()));
+        }
+        if !opts.save_path.is_empty() {
+            validate_no_traversal(&opts.save_path, "category save_path")?;
+        }
+        let dp_clean = opts
+            .download_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(dp) = dp_clean {
+            validate_no_traversal(dp, "category download_path")?;
+        }
+        if let Some(ref mode) = opts.share_limits_mode {
+            let trimmed = mode.trim();
+            if !trimmed.is_empty() && !is_valid_share_limits_mode(trimmed) {
+                return Err(MonarrError::Parse(format!(
+                    "invalid category share_limits_mode '{trimmed}'; expected Default, MatchAny, or MatchAll"
+                )));
+            }
+        }
+        if let Some(ref act) = opts.share_limit_action {
+            let trimmed = act.trim();
+            if !trimmed.is_empty() && !is_valid_share_limit_action(trimmed) {
+                return Err(MonarrError::Parse(format!(
+                    "invalid category share_limit_action '{trimmed}'"
+                )));
+            }
+        }
+
+        let mut owned: Vec<(&'static str, String)> = vec![
+            ("category", name.to_string()),
+            ("savePath", opts.save_path.clone()),
+        ];
+        if let Some(dp) = dp_clean {
+            let enabled = opts.download_path_enabled.unwrap_or(true);
+            owned.push((
+                "downloadPathEnabled",
+                if enabled { "true" } else { "false" }.into(),
+            ));
+            owned.push(("downloadPath", dp.to_string()));
+        } else if let Some(enabled) = opts.download_path_enabled {
+            owned.push((
+                "downloadPathEnabled",
+                if enabled { "true" } else { "false" }.into(),
+            ));
+        }
+
+        let has_share_limits = opts.ratio_limit.is_some()
+            || opts.seeding_time_limit.is_some()
+            || opts.inactive_seeding_time_limit.is_some()
+            || opts.share_limits_mode.is_some()
+            || opts.share_limit_action.is_some();
+        if has_share_limits {
+            let allow_cat_limits = self
+                .ensure_capabilities()
+                .await
+                .map(|c| c.supports_category_share_limits)
+                .unwrap_or(false);
+            if allow_cat_limits {
+                if let Some(r) = opts.ratio_limit {
+                    owned.push(("ratioLimit", r.to_string()));
+                }
+                if let Some(s) = opts.seeding_time_limit {
+                    owned.push(("seedingTimeLimit", s.to_string()));
+                }
+                if let Some(i) = opts.inactive_seeding_time_limit {
+                    owned.push(("inactiveSeedingTimeLimit", i.to_string()));
+                }
+                if let Some(m) = opts
+                    .share_limits_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    owned.push(("shareLimitsMode", m.to_string()));
+                }
+                if let Some(a) = opts
+                    .share_limit_action
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    owned.push(("shareLimitAction", a.to_string()));
+                }
+            }
+        }
+
+        let params: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        match self
+            .post_form_with_retry("/api/v2/torrents/createCategory", &params)
+            .await
+        {
+            Ok(_) => {}
+            Err(MonarrError::Transfer { message, .. }) if message.contains("HTTP 409") => {
+                self.post_form_with_retry("/api/v2/torrents/editCategory", &params)
+                    .await?;
+            }
+            Err(e) => return Err(e),
+        }
+        self.invalidate_transfer_caches().await;
+        Ok(())
+    }
+
+    pub async fn create_category(&self, category: &str, save_path: &str) -> Result<()> {
+        self.upsert_category_impl(category, save_path, None).await
     }
 
     pub async fn edit_category(&self, category: &str, save_path: &str) -> Result<()> {
-        self.ensure_auth().await?;
-        self.post_form_with_retry_checked(
+        if !save_path.is_empty() {
+            validate_no_traversal(save_path, "category save_path")?;
+        }
+        self.post_form_with_retry(
             "/api/v2/torrents/editCategory",
             &[("category", category), ("savePath", save_path)],
         )
-        .await
-        .map(|_| ())
+        .await?;
+        self.invalidate_transfer_caches().await;
+        Ok(())
     }
 
-    pub async fn remove_categories(&self, categories: &[String]) -> Result<()> {
-        self.ensure_auth().await?;
+    pub async fn remove_categories_impl(&self, categories: &[String]) -> Result<()> {
+        if categories.is_empty() {
+            return Ok(());
+        }
         let joined = categories.join("\n");
-        self.post_form_with_retry_checked(
+        self.post_form_with_retry(
             "/api/v2/torrents/removeCategories",
             &[("categories", joined.as_str())],
         )
-        .await
-        .map(|_| ())
+        .await?;
+        self.invalidate_transfer_caches().await;
+        Ok(())
     }
 
-    pub async fn create_tags(&self, tags: &[String]) -> Result<()> {
+    pub async fn list_tags_impl(&self) -> Result<Vec<String>> {
+        if let Some(cached) = self.cached_tags(QBIT_GLOBAL_LIMITS_FRESH_TTL).await {
+            return Ok(cached);
+        }
         self.ensure_auth().await?;
-        let joined = tags.join(",");
-        self.post_form_with_retry_checked(
-            "/api/v2/torrents/createTags",
-            &[("tags", joined.as_str())],
-        )
-        .await
-        .map(|_| ())
+        let body = self
+            .get_json_or_text_with_retry("/api/v2/torrents/tags")
+            .await?;
+        let mut tags: Vec<String> =
+            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid /torrents/tags JSON: {e}"),
+            })?;
+        tags.sort();
+        Ok(tags)
     }
 
-    pub async fn delete_tags(&self, tags: &[String]) -> Result<()> {
-        self.ensure_auth().await?;
+    pub async fn create_tags_impl(&self, tags: &[String]) -> Result<()> {
+        if tags.is_empty() {
+            return Ok(());
+        }
         let joined = tags.join(",");
-        self.post_form_with_retry_checked(
-            "/api/v2/torrents/deleteTags",
-            &[("tags", joined.as_str())],
-        )
-        .await
-        .map(|_| ())
+        self.post_form_with_retry("/api/v2/torrents/createTags", &[("tags", joined.as_str())])
+            .await?;
+        self.invalidate_transfer_caches().await;
+        Ok(())
     }
 
-    pub async fn rename_file(&self, hash: &str, old_path: &str, new_path: &str) -> Result<()> {
+    pub async fn delete_tags_impl(&self, tags: &[String]) -> Result<()> {
+        if tags.is_empty() {
+            return Ok(());
+        }
+        let joined = tags.join(",");
+        self.post_form_with_retry("/api/v2/torrents/deleteTags", &[("tags", joined.as_str())])
+            .await?;
+        self.invalidate_transfer_caches().await;
+        Ok(())
+    }
+
+    /// Replace the tag set on one or more torrents.
+    /// Uses native atomic `torrents/setTags` on WebAPI >= 2.11.0 (qBit 5.x) and falls back cleanly
+    /// to `removeTags` + `addTags` on 4.x with zero 404 round-trips.
+    pub async fn set_tags_impl(&self, hashes: &[String], tags: &[String]) -> Result<()> {
+        if hashes.is_empty() {
+            return Err(MonarrError::Parse(
+                "hashes cannot be empty when replacing tags".into(),
+            ));
+        }
+        for h in hashes {
+            self.ensure_hash_mutation_allowed(h).await?;
+        }
+        let joined_hashes = hashes.join("|");
+        let joined_tags = tags
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        let use_native = self
+            .ensure_capabilities()
+            .await
+            .is_ok_and(|c| c.supports_set_tags);
+        if use_native {
+            self.post_form_with_retry_checked(
+                "/api/v2/torrents/setTags",
+                &[
+                    ("hashes", joined_hashes.as_str()),
+                    ("tags", joined_tags.as_str()),
+                ],
+            )
+            .await?;
+        } else {
+            self.post_form_with_retry_checked(
+                "/api/v2/torrents/removeTags",
+                &[("hashes", joined_hashes.as_str()), ("tags", "")],
+            )
+            .await?;
+            if !joined_tags.is_empty() {
+                self.post_form_with_retry_checked(
+                    "/api/v2/torrents/addTags",
+                    &[
+                        ("hashes", joined_hashes.as_str()),
+                        ("tags", joined_tags.as_str()),
+                    ],
+                )
+                .await?;
+            }
+        }
+        self.invalidate_transfer_caches().await;
+        Ok(())
+    }
+
+    pub async fn rename_file_impl(&self, hash: &str, old_path: &str, new_path: &str) -> Result<()> {
         self.ensure_hash_mutation_allowed(hash).await?;
-        self.ensure_auth().await?;
+        validate_no_traversal(old_path, "old_path")?;
+        validate_no_traversal(new_path, "new_path")?;
+        if old_path.trim().is_empty() || new_path.trim().is_empty() {
+            return Err(MonarrError::Parse(
+                "old_path and new_path cannot be empty".into(),
+            ));
+        }
         self.post_form_with_retry_checked(
             "/api/v2/torrents/renameFile",
             &[("hash", hash), ("oldPath", old_path), ("newPath", new_path)],
         )
-        .await
-        .map(|_| ())
+        .await?;
+        self.invalidate_transfer_caches().await;
+        Ok(())
     }
 
-    pub async fn rename_folder(&self, hash: &str, old_path: &str, new_path: &str) -> Result<()> {
+    pub async fn rename_folder_impl(
+        &self,
+        hash: &str,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<()> {
         self.ensure_hash_mutation_allowed(hash).await?;
-        self.ensure_auth().await?;
+        validate_no_traversal(old_path, "old_path")?;
+        validate_no_traversal(new_path, "new_path")?;
+        if old_path.trim().is_empty() || new_path.trim().is_empty() {
+            return Err(MonarrError::Parse(
+                "old_path and new_path cannot be empty".into(),
+            ));
+        }
         self.post_form_with_retry_checked(
             "/api/v2/torrents/renameFolder",
             &[("hash", hash), ("oldPath", old_path), ("newPath", new_path)],
+        )
+        .await?;
+        self.invalidate_transfer_caches().await;
+        Ok(())
+    }
+
+    pub async fn set_queue_priority_hashes_impl(
+        &self,
+        hashes: &[String],
+        op: QbitQueuePriorityAction,
+    ) -> Result<()> {
+        if hashes.is_empty() {
+            return Err(MonarrError::Parse(
+                "hashes cannot be empty for queue priority change".into(),
+            ));
+        }
+        for h in hashes {
+            self.ensure_hash_mutation_allowed(h).await?;
+        }
+        let joined = hashes.join("|");
+        self.post_form_with_retry_checked(op.as_qbit_endpoint(), &[("hashes", joined.as_str())])
+            .await?;
+        self.invalidate_transfer_caches().await;
+        Ok(())
+    }
+
+    pub async fn set_queue_priority(&self, hash: &str, op: &str) -> Result<()> {
+        let parsed = QbitQueuePriorityAction::parse(op)?;
+        self.set_queue_priority_hashes_impl(&[hash.to_string()], parsed)
+            .await
+    }
+
+    pub async fn batch_control_impl(
+        &self,
+        hashes: &[String],
+        action: &QbitBatchTransferAction,
+    ) -> Result<()> {
+        if hashes.is_empty() {
+            return Err(MonarrError::Parse(
+                "hashes cannot be empty for batch control".into(),
+            ));
+        }
+        for h in hashes {
+            self.ensure_hash_mutation_allowed(h).await?;
+        }
+        let joined = hashes.join("|");
+        match action {
+            QbitBatchTransferAction::Pause => {
+                let (primary, fallback) = self.pause_endpoints().await;
+                self.post_form_with_404_fallback_checked(
+                    primary,
+                    fallback,
+                    &[("hashes", joined.as_str())],
+                )
+                .await?;
+            }
+            QbitBatchTransferAction::Resume => {
+                let (primary, fallback) = self.resume_endpoints().await;
+                self.post_form_with_404_fallback_checked(
+                    primary,
+                    fallback,
+                    &[("hashes", joined.as_str())],
+                )
+                .await?;
+            }
+            QbitBatchTransferAction::Recheck => {
+                self.post_form_with_retry_checked(
+                    "/api/v2/torrents/recheck",
+                    &[("hashes", joined.as_str())],
+                )
+                .await?;
+            }
+            QbitBatchTransferAction::Reannounce => {
+                self.post_form_with_retry_checked(
+                    "/api/v2/torrents/reannounce",
+                    &[("hashes", joined.as_str())],
+                )
+                .await?;
+            }
+            QbitBatchTransferAction::Remove { delete_policy } => {
+                let del_files = match delete_policy {
+                    DeletePolicy::ForceDelete => "true",
+                    DeletePolicy::SafeHardlink | DeletePolicy::TorrentOnly => "false",
+                };
+                self.post_form_with_retry_checked(
+                    "/api/v2/torrents/delete",
+                    &[("hashes", joined.as_str()), ("deleteFiles", del_files)],
+                )
+                .await?;
+            }
+            QbitBatchTransferAction::SetCategory { category } => {
+                let cfg = self.cfg();
+                if cfg.read_only {
+                    let allowed = cfg
+                        .allowed_write_categories
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(category));
+                    if !allowed {
+                        return Err(MonarrError::Policy(
+                            "backend is configured read_only; target category is not in allowed_write_categories".into(),
+                        ));
+                    }
+                }
+                self.post_form_with_retry_checked(
+                    "/api/v2/torrents/setCategory",
+                    &[("hashes", joined.as_str()), ("category", category.as_str())],
+                )
+                .await?;
+            }
+            QbitBatchTransferAction::AddTags { tags } => {
+                if !tags.is_empty() {
+                    let t = tags.join(",");
+                    self.post_form_with_retry_checked(
+                        "/api/v2/torrents/addTags",
+                        &[("hashes", joined.as_str()), ("tags", t.as_str())],
+                    )
+                    .await?;
+                }
+            }
+            QbitBatchTransferAction::RemoveTags { tags } => {
+                if !tags.is_empty() {
+                    let t = tags.join(",");
+                    self.post_form_with_retry_checked(
+                        "/api/v2/torrents/removeTags",
+                        &[("hashes", joined.as_str()), ("tags", t.as_str())],
+                    )
+                    .await?;
+                }
+            }
+            QbitBatchTransferAction::SetTags { tags } => {
+                self.set_tags_impl(hashes, tags).await?;
+                return Ok(());
+            }
+            QbitBatchTransferAction::SetForceStart { enabled } => {
+                let v = if *enabled { "true" } else { "false" };
+                self.post_form_with_retry_checked(
+                    "/api/v2/torrents/setForceStart",
+                    &[("hashes", joined.as_str()), ("value", v)],
+                )
+                .await?;
+            }
+            QbitBatchTransferAction::SetAutoTmm { enabled } => {
+                let v = if *enabled { "true" } else { "false" };
+                self.post_form_with_retry_checked(
+                    "/api/v2/torrents/setAutoManagement",
+                    &[("hashes", joined.as_str()), ("enable", v)],
+                )
+                .await?;
+            }
+            QbitBatchTransferAction::SetShareLimits {
+                ratio_limit,
+                seeding_time_limit_mins,
+                inactive_seeding_time_limit_mins,
+                share_limit_action,
+                share_limits_mode,
+            } => {
+                let ratio_s = ratio_limit
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-2".into());
+                let seed_s = seeding_time_limit_mins
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-2".into());
+                let inact_s = inactive_seeding_time_limit_mins
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-2".into());
+                let mut params = vec![
+                    ("hashes", joined.as_str()),
+                    ("ratioLimit", ratio_s.as_str()),
+                    ("seedingTimeLimit", seed_s.as_str()),
+                    ("inactiveSeedingTimeLimit", inact_s.as_str()),
+                ];
+                let action_clean = share_limit_action
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mode_clean = share_limits_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(m) = mode_clean {
+                    if !is_valid_share_limits_mode(m) {
+                        return Err(MonarrError::Parse(format!(
+                            "invalid share_limits_mode '{m}'; expected Default, MatchAny, or MatchAll"
+                        )));
+                    }
+                }
+                let caps = self.ensure_capabilities().await.ok();
+                if caps.as_ref().is_some_and(|c| c.requires_share_limit_action) {
+                    params.push(("shareLimitAction", action_clean.unwrap_or("Default")));
+                } else if let Some(act) = action_clean {
+                    if caps.as_ref().is_none_or(|c| c.supports_share_limit_action) {
+                        params.push(("shareLimitAction", act));
+                    }
+                }
+                if caps.as_ref().is_some_and(|c| c.requires_share_limits_mode) {
+                    params.push(("shareLimitsMode", mode_clean.unwrap_or("Default")));
+                }
+                self.post_form_with_retry_checked("/api/v2/torrents/setShareLimits", &params)
+                    .await?;
+            }
+            QbitBatchTransferAction::SetSpeedLimits {
+                download_limit_bps,
+                upload_limit_bps,
+            } => {
+                if let Some(dl) = download_limit_bps {
+                    let s = dl.to_string();
+                    self.post_form_with_retry_checked(
+                        "/api/v2/torrents/setDownloadLimit",
+                        &[("hashes", joined.as_str()), ("limit", s.as_str())],
+                    )
+                    .await?;
+                }
+                if let Some(ul) = upload_limit_bps {
+                    let s = ul.to_string();
+                    self.post_form_with_retry_checked(
+                        "/api/v2/torrents/setUploadLimit",
+                        &[("hashes", joined.as_str()), ("limit", s.as_str())],
+                    )
+                    .await?;
+                }
+            }
+            QbitBatchTransferAction::SetLocation { location } => {
+                let mapped = self.cfg().translate_local_to_remote(Path::new(location))?;
+                let loc = mapped.to_string_lossy();
+                self.post_form_with_retry_checked(
+                    "/api/v2/torrents/setLocation",
+                    &[("hashes", joined.as_str()), ("location", loc.as_ref())],
+                )
+                .await?;
+            }
+            QbitBatchTransferAction::QueuePriority { op } => {
+                self.post_form_with_retry_checked(
+                    op.as_qbit_endpoint(),
+                    &[("hashes", joined.as_str())],
+                )
+                .await?;
+            }
+        }
+        self.invalidate_transfer_caches().await;
+        Ok(())
+    }
+
+    pub async fn default_save_path(&self) -> Result<String> {
+        self.ensure_auth().await?;
+        let path = self
+            .get_json_or_text_with_retry("/api/v2/app/defaultSavePath")
+            .await?;
+        Ok(path.trim().to_string())
+    }
+
+    pub async fn get_safe_preferences(&self) -> Result<QbitSafePreferences> {
+        self.ensure_auth().await?;
+        let body = self
+            .get_json_or_text_with_retry("/api/v2/app/preferences")
+            .await?;
+        let raw: QbitRawPreferencesJson =
+            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid /app/preferences JSON: {e}"),
+            })?;
+        Ok(QbitSafePreferences::from(raw))
+    }
+
+    pub async fn patch_safe_preferences(
+        &self,
+        raw_patch: &serde_json::Value,
+    ) -> Result<QbitSafePreferences> {
+        if self.cfg().read_only {
+            return Err(MonarrError::Policy(
+                "backend is configured read_only; preferences mutation refused".into(),
+            ));
+        }
+        let validated = validate_safe_qbit_preferences_json(raw_patch)?;
+        let json_str =
+            serde_json::to_string(&validated).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        self.post_form_with_retry("/api/v2/app/setPreferences", &[("json", json_str.as_str())])
+            .await?;
+        *self.vpn_cache.write().await = None;
+        self.get_safe_preferences().await
+    }
+
+    pub async fn network_interfaces(&self) -> Result<Vec<QbitNetworkInterface>> {
+        self.ensure_auth().await?;
+        let body = self
+            .get_json_or_text_with_retry("/api/v2/app/networkInterfaceList")
+            .await?;
+        let raw: Vec<QbitNetIfaceJson> =
+            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid /app/networkInterfaceList JSON: {e}"),
+            })?;
+        let results: Vec<QbitNetworkInterface> = stream::iter(raw)
+            .map(|iface| async move {
+                let effective_id = if iface.id.trim().is_empty() {
+                    iface.name.trim().to_string()
+                } else {
+                    iface.id.trim().to_string()
+                };
+                let effective_name = if iface.name.trim().is_empty() {
+                    effective_id.clone()
+                } else {
+                    iface.name.trim().to_string()
+                };
+                let encoded = url::form_urlencoded::byte_serialize(effective_id.as_bytes())
+                    .collect::<String>();
+                let path = format!("/api/v2/app/networkInterfaceAddressList?iface={encoded}");
+                let addresses = match self.get_json_or_text_with_retry(&path).await {
+                    Ok(ab) => serde_json::from_str::<Vec<String>>(&ab).unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+                QbitNetworkInterface {
+                    id: effective_id,
+                    name: effective_name,
+                    addresses,
+                }
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+        Ok(results)
+    }
+
+    pub async fn vpn_status(&self) -> Result<QbitVpnStatus> {
+        {
+            let guard = self.vpn_cache.read().await;
+            if let Some((at, status)) = guard.as_ref() {
+                if at.elapsed() < QBIT_VPN_CACHE_TTL {
+                    return Ok(status.clone());
+                }
+            }
+        }
+        let prefs = self.get_safe_preferences().await?;
+        let ifaces = self.network_interfaces().await.unwrap_or_default();
+        let cached_srv = self.cached_server_state().await;
+
+        let conn_status = if !cached_srv.connection_status.is_empty() {
+            cached_srv.connection_status.clone()
+        } else {
+            match self
+                .get_json_or_text_with_retry("/api/v2/transfer/info")
+                .await
+            {
+                Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("connection_status")
+                            .and_then(|c| c.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default(),
+                Err(_) => String::new(),
+            }
+        };
+
+        let configured_iface = prefs
+            .current_network_interface
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let configured_addr = prefs
+            .current_interface_address
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        let iface_present = !configured_iface.is_empty()
+            && ifaces.iter().any(|i| {
+                i.id.eq_ignore_ascii_case(&configured_iface)
+                    || i.name.eq_ignore_ascii_case(&configured_iface)
+            });
+
+        let mut warnings = Vec::new();
+        let health = if configured_iface.is_empty() || configured_iface.eq_ignore_ascii_case("any")
+        {
+            warnings.push(
+                "qBittorrent is not bound to a specific VPN network interface (current_network_interface is unset)".into(),
+            );
+            QbitVpnHealth::Unbound
+        } else if !ifaces.is_empty() && !iface_present {
+            warnings.push(format!(
+                "Bound network interface '{configured_iface}' is missing from qBittorrent host — VPN tunnel may be down"
+            ));
+            QbitVpnHealth::InterfaceMissing
+        } else {
+            match conn_status.as_str() {
+                "connected" => QbitVpnHealth::BoundConnected,
+                "firewalled" => {
+                    warnings.push(
+                        "qBittorrent reports connection_status='firewalled' — check VPN port forwarding".into(),
+                    );
+                    QbitVpnHealth::BoundFirewalled
+                }
+                "disconnected" => {
+                    warnings.push(
+                        "qBittorrent reports connection_status='disconnected' — bound interface has no active connectivity".into(),
+                    );
+                    QbitVpnHealth::BoundDisconnected
+                }
+                _ => QbitVpnHealth::Unknown,
+            }
+        };
+
+        if prefs.dht == Some(true) {
+            warnings.push("Global DHT enabled (private torrents still honor BEP-27)".into());
+        }
+        if prefs.pex == Some(true) {
+            warnings.push("Global PeX enabled".into());
+        }
+        if prefs.lsd == Some(true) {
+            warnings.push("Global LSD enabled".into());
+        }
+        if prefs.anonymous_mode == Some(true) {
+            warnings.push(
+                "CRITICAL: anonymous_mode=true strips User-Agent / randomizes peer ID and breaks strict-whitelist private trackers (BTN/PTP)"
+                    .into(),
+            );
+        }
+
+        let status = QbitVpnStatus {
+            health,
+            configured_interface: configured_iface,
+            configured_address: configured_addr,
+            interface_present: iface_present,
+            connection_status: conn_status,
+            external_ipv4: cached_srv.last_external_address_v4,
+            external_ipv6: cached_srv.last_external_address_v6,
+            listen_port: prefs.listen_port,
+            dht_enabled: prefs.dht,
+            pex_enabled: prefs.pex,
+            lsd_enabled: prefs.lsd,
+            anonymous_mode: prefs.anonymous_mode,
+            warnings,
+        };
+        *self.vpn_cache.write().await = Some((Instant::now(), status.clone()));
+        Ok(status)
+    }
+
+    pub async fn logs_main(
+        &self,
+        last_known_id: i64,
+        normal: bool,
+        info: bool,
+        warning: bool,
+        critical: bool,
+    ) -> Result<Vec<QbitLogEntry>> {
+        self.ensure_auth().await?;
+        let path = format!(
+            "/api/v2/log/main?normal={normal}&info={info}&warning={warning}&critical={critical}&last_known_id={last_known_id}"
+        );
+        let body = self.get_json_or_text_with_retry(&path).await?;
+        let rows: Vec<QbitRawLogEntryJson> =
+            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid /log/main JSON: {e}"),
+            })?;
+        Ok(rows
+            .into_iter()
+            .map(|r| QbitLogEntry {
+                id: r.id,
+                message: monarr_core::redact_audit_detail(&monarr_core::redact_embedded_urls(
+                    &r.message,
+                )),
+                timestamp: r.timestamp,
+                kind: map_qbit_log_type(r.kind),
+            })
+            .collect())
+    }
+
+    pub async fn logs_peers(&self, last_known_id: i64) -> Result<Vec<QbitPeerLogEntry>> {
+        self.ensure_auth().await?;
+        let path = format!("/api/v2/log/peers?last_known_id={last_known_id}");
+        let body = self.get_json_or_text_with_retry(&path).await?;
+        let rows: Vec<QbitRawPeerLogEntryJson> =
+            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid /log/peers JSON: {e}"),
+            })?;
+        Ok(rows
+            .into_iter()
+            .map(|r| QbitPeerLogEntry {
+                id: r.id,
+                ip: r.ip,
+                timestamp: r.timestamp,
+                blocked: r.blocked,
+                reason: monarr_core::redact_audit_detail(&monarr_core::redact_embedded_urls(
+                    &r.reason,
+                )),
+            })
+            .collect())
+    }
+
+    /// Live remote-to-local path mapping and zero-copy hardlink/`EXDEV` verifier.
+    pub async fn verify_paths(&self, media_roots: &[PathBuf]) -> Result<QbitPathVerifyReport> {
+        let cfg = self.cfg();
+        let instance_id = self.instance_id().to_string();
+        let default_save = self
+            .default_save_path()
+            .await
+            .ok()
+            .filter(|s| !s.is_empty());
+        let categories = self.list_categories_impl().await.unwrap_or_default();
+
+        let mut targets: Vec<(String, String)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        if let Some(ref sp) = default_save {
+            if seen.insert(sp.clone()) {
+                targets.push(("default_save_path".into(), sp.clone()));
+            }
+        }
+        for cat in &categories {
+            let sp = cat.save_path.trim();
+            if !sp.is_empty() && seen.insert(sp.to_string()) {
+                targets.push((format!("category:{}", cat.name), sp.to_string()));
+            }
+            if let Some(ref dp) = cat.download_path {
+                let dp = dp.trim();
+                if !dp.is_empty() && seen.insert(dp.to_string()) {
+                    targets.push((format!("category:{}:incomplete", cat.name), dp.to_string()));
+                }
+            }
+        }
+        for (idx, m) in cfg.path_mappings.iter().enumerate() {
+            let rp = m.remote_prefix.trim();
+            if !rp.is_empty() && seen.insert(rp.to_string()) {
+                targets.push((format!("mapping[{idx}]"), rp.to_string()));
+            }
+        }
+
+        let existing_media_roots: Vec<PathBuf> = media_roots
+            .iter()
+            .filter(|r| !r.as_os_str().is_empty())
+            .cloned()
+            .collect();
+
+        let mut items = Vec::with_capacity(targets.len());
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+
+        for (idx, (label, remote_path)) in targets.into_iter().enumerate() {
+            let mapped = match cfg.translate_remote_to_local(Path::new(&remote_path)) {
+                Ok(p) => p,
+                Err(e) => {
+                    items.push(QbitPathVerifyItem {
+                        label,
+                        remote_path,
+                        mapped_local_path: String::new(),
+                        exists: false,
+                        readable: false,
+                        writable: false,
+                        hardlink_ok: None,
+                        same_device_as_media: None,
+                        error: Some(e.to_string()),
+                    });
+                    continue;
+                }
+            };
+
+            let mapped_str = mapped.to_string_lossy().to_string();
+            let exists = mapped.exists() && mapped.is_dir();
+            if !exists {
+                items.push(QbitPathVerifyItem {
+                    label,
+                    remote_path,
+                    mapped_local_path: mapped_str,
+                    exists: false,
+                    readable: false,
+                    writable: false,
+                    hardlink_ok: None,
+                    same_device_as_media: None,
+                    error: Some(format!(
+                        "mapped local directory '{}' does not exist on Monarr host",
+                        mapped.display()
+                    )),
+                });
+                continue;
+            }
+
+            let readable = std::fs::read_dir(&mapped).is_ok();
+            let probe_name = format!(".monarr-probe-{pid}-{nonce}-{idx}.tmp");
+            let src_probe = mapped.join(&probe_name);
+            let mut writable = false;
+            let mut err_msg: Option<String> = None;
+            let mut hardlink_ok: Option<bool> = None;
+            let mut same_device_as_media: Option<bool> = None;
+
+            let _src_guard = match std::fs::write(&src_probe, b"monarr-path-probe") {
+                Ok(()) => {
+                    writable = true;
+                    Some(ProbeFileGuard(src_probe.clone()))
+                }
+                Err(e) => {
+                    err_msg = Some(format!("directory not writable: {e}"));
+                    None
+                }
+            };
+
+            if !existing_media_roots.is_empty() {
+                let mut all_same_fs = true;
+                let mut any_media_checked = false;
+                let mut hl_all_ok = true;
+                let mut hl_any_tested = false;
+
+                for (m_idx, media_root) in existing_media_roots.iter().enumerate() {
+                    if !media_root.exists() {
+                        continue;
+                    }
+                    any_media_checked = true;
+                    match StorageEngine::same_filesystem(&mapped, media_root) {
+                        Ok(same) => {
+                            if !same {
+                                all_same_fs = false;
+                                if err_msg.is_none() {
+                                    err_msg = Some(format!(
+                                        "EXDEV cross-filesystem boundary between '{}' and media root '{}' (hardlinks will fail)",
+                                        mapped.display(),
+                                        media_root.display()
+                                    ));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            all_same_fs = false;
+                            if err_msg.is_none() {
+                                err_msg = Some(format!(
+                                    "filesystem check failed against '{}': {e}",
+                                    media_root.display()
+                                ));
+                            }
+                        }
+                    }
+
+                    if writable {
+                        hl_any_tested = true;
+                        let dst_probe = media_root
+                            .join(format!(".monarr-hl-probe-{pid}-{nonce}-{idx}-{m_idx}.tmp"));
+                        match std::fs::hard_link(&src_probe, &dst_probe) {
+                            Ok(()) => {
+                                let _dst_guard = ProbeFileGuard(dst_probe);
+                            }
+                            Err(e) => {
+                                hl_all_ok = false;
+                                if err_msg.is_none() {
+                                    err_msg = Some(format!(
+                                        "hardlink probe failed into '{}': {e}",
+                                        media_root.display()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if any_media_checked {
+                    same_device_as_media = Some(all_same_fs);
+                }
+                if hl_any_tested {
+                    hardlink_ok = Some(hl_all_ok);
+                }
+            }
+
+            items.push(QbitPathVerifyItem {
+                label,
+                remote_path,
+                mapped_local_path: mapped_str,
+                exists,
+                readable,
+                writable,
+                hardlink_ok,
+                same_device_as_media,
+                error: err_msg,
+            });
+        }
+
+        let all_ok = !items.is_empty()
+            && items.iter().all(|i| {
+                i.exists
+                    && i.readable
+                    && i.error.is_none()
+                    && i.hardlink_ok != Some(false)
+                    && i.same_device_as_media != Some(false)
+            });
+
+        Ok(QbitPathVerifyReport {
+            instance_id,
+            default_save_path: default_save,
+            media_roots_checked: existing_media_roots,
+            items,
+            all_ok,
+        })
+    }
+
+    pub async fn diagnose_instance(&self) -> Result<QbitInstanceDiagnosis> {
+        let instance_id = self.instance_id().to_string();
+        let freshness = self.sync_freshness().await;
+        let server_state = self.cached_server_state().await;
+        let caps = self.ensure_capabilities().await.ok();
+        let vpn = self.vpn_status().await.ok();
+        let mut issues = Vec::new();
+
+        match freshness.state {
+            QbitSyncStateKind::Offline => issues.push(QbitDiagnosticIssue {
+                code: "sync_offline".into(),
+                severity: "critical".into(),
+                summary: format!(
+                    "qBittorrent instance '{instance_id}' is offline ({})",
+                    freshness.last_error.as_deref().unwrap_or("not synced yet")
+                ),
+                suggested_action:
+                    "Run Test Connection to verify URL, credentials, and network reachability"
+                        .into(),
+            }),
+            QbitSyncStateKind::Degraded => issues.push(QbitDiagnosticIssue {
+                code: "sync_degraded".into(),
+                severity: "warning".into(),
+                summary: format!(
+                    "qBittorrent sync degraded ({} consecutive failures)",
+                    freshness.consecutive_failures
+                ),
+                suggested_action: "Check qBittorrent WebUI responsiveness and authentication"
+                    .into(),
+            }),
+            QbitSyncStateKind::Stale => issues.push(QbitDiagnosticIssue {
+                code: "sync_stale".into(),
+                severity: "warning".into(),
+                summary: "qBittorrent sync cache is stale".into(),
+                suggested_action: "Trigger a sync refresh or check sync_interval_secs".into(),
+            }),
+            QbitSyncStateKind::Fresh => {}
+        }
+
+        if let Some(ref c) = caps {
+            if c.is_prerelease {
+                issues.push(QbitDiagnosticIssue {
+                    code: "prerelease_client_version".into(),
+                    severity: "critical".into(),
+                    summary: format!(
+                        "qBittorrent '{}' is a prerelease/dev build and is banned on strict-whitelist private trackers",
+                        c.app_version
+                    ),
+                    suggested_action: "Switch to a stable pinned release such as v5.3.1".into(),
+                });
+            }
+            if !c.btn_whitelisted {
+                issues.push(QbitDiagnosticIssue {
+                    code: "btn_version_unapproved".into(),
+                    severity: "warning".into(),
+                    summary: format!(
+                        "qBittorrent '{}' is not on the BTN approved client whitelist",
+                        c.app_version
+                    ),
+                    suggested_action: "Upgrade/pin qBittorrent to an approved 4.6.x or 5.x release before adding strict-whitelist tracker torrents".into(),
+                });
+            }
+            if !c.ptp_whitelisted {
+                issues.push(QbitDiagnosticIssue {
+                    code: "ptp_version_unapproved".into(),
+                    severity: "warning".into(),
+                    summary: format!(
+                        "qBittorrent '{}' is not on the PTP approved client whitelist",
+                        c.app_version
+                    ),
+                    suggested_action:
+                        "Pin qBittorrent to a PTP-approved stable release (e.g. v5.3.1 or v5.2.4)"
+                            .into(),
+                });
+            }
+        }
+
+        if server_state.session_paused {
+            issues.push(QbitDiagnosticIssue {
+                code: "session_paused".into(),
+                severity: "warning".into(),
+                summary: "qBittorrent BitTorrent session is paused (session_state=true)".into(),
+                suggested_action: "Resume the session when ready to restore seeding and announces"
+                    .into(),
+            });
+        }
+
+        if let Some(ref v) = vpn {
+            if v.anonymous_mode == Some(true) {
+                issues.push(QbitDiagnosticIssue {
+                    code: "anonymous_mode_enabled".into(),
+                    severity: "critical".into(),
+                    summary: "qBittorrent anonymous_mode is enabled (strips User-Agent and randomizes peer ID)".into(),
+                    suggested_action: "Disable anonymous_mode in qBit Preferences before announcing to BTN/PTP".into(),
+                });
+            }
+            match v.health {
+                QbitVpnHealth::InterfaceMissing => issues.push(QbitDiagnosticIssue {
+                    code: "vpn_interface_missing".into(),
+                    severity: "critical".into(),
+                    summary: format!(
+                        "Bound VPN interface '{}' is missing on qBittorrent host",
+                        v.configured_interface
+                    ),
+                    suggested_action: "Restore VPN tunnel or update current_network_interface in qBit Preferences".into(),
+                }),
+                QbitVpnHealth::BoundDisconnected => issues.push(QbitDiagnosticIssue {
+                    code: "vpn_disconnected".into(),
+                    severity: "critical".into(),
+                    summary: "qBittorrent reports connection_status='disconnected'".into(),
+                    suggested_action: "Verify VPN gateway and kill-switch routing".into(),
+                }),
+                QbitVpnHealth::BoundFirewalled => issues.push(QbitDiagnosticIssue {
+                    code: "vpn_firewalled".into(),
+                    severity: "warning".into(),
+                    summary: "qBittorrent is firewalled (not connectable)".into(),
+                    suggested_action: "Verify listen_port forwarding on VPN provider or router".into(),
+                }),
+                QbitVpnHealth::Unbound => issues.push(QbitDiagnosticIssue {
+                    code: "vpn_unbound".into(),
+                    severity: "info".into(),
+                    summary: "qBittorrent is not bound to a specific network interface".into(),
+                    suggested_action: "Bind current_network_interface to your VPN interface (e.g. wg0/tun0) for kill-switch protection".into(),
+                }),
+                QbitVpnHealth::BoundConnected | QbitVpnHealth::Unknown => {}
+            }
+        }
+
+        if server_state.free_space_on_disk > 0 {
+            const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+            const TEN_GIB: u64 = 10 * 1024 * 1024 * 1024;
+            if server_state.free_space_on_disk < TWO_GIB {
+                issues.push(QbitDiagnosticIssue {
+                    code: "disk_space_critical".into(),
+                    severity: "critical".into(),
+                    summary: format!(
+                        "Critically low free disk space on qBittorrent host ({:.2} GiB)",
+                        server_state.free_space_on_disk as f64 / (1024.0 * 1024.0 * 1024.0)
+                    ),
+                    suggested_action:
+                        "Run Guardian prune or move completed transfers before adding new torrents"
+                            .into(),
+                });
+            } else if server_state.free_space_on_disk < TEN_GIB {
+                issues.push(QbitDiagnosticIssue {
+                    code: "disk_space_low".into(),
+                    severity: "warning".into(),
+                    summary: format!(
+                        "Low free disk space on qBittorrent host ({:.2} GiB)",
+                        server_state.free_space_on_disk as f64 / (1024.0 * 1024.0 * 1024.0)
+                    ),
+                    suggested_action: "Review disk headroom or schedule Guardian cleanup".into(),
+                });
+            }
+        }
+
+        if server_state.queued_io_jobs > 200 {
+            issues.push(QbitDiagnosticIssue {
+                code: "disk_io_queue_high".into(),
+                severity: "warning".into(),
+                summary: format!(
+                    "High qBittorrent disk I/O queue ({} queued jobs)",
+                    server_state.queued_io_jobs
+                ),
+                suggested_action: "Check disk contention or tune async_io_threads / disk_cache"
+                    .into(),
+            });
+        }
+
+        let errored_count = {
+            let st = self.sync_state.read().await;
+            st.torrents
+                .values()
+                .filter(|t| matches!(t.state.as_str(), "error" | "missingFiles"))
+                .count()
+        };
+        if errored_count > 0 {
+            issues.push(QbitDiagnosticIssue {
+                code: "errored_torrents".into(),
+                severity: "warning".into(),
+                summary: format!("{errored_count} torrent(s) in error/missingFiles state"),
+                suggested_action:
+                    "Inspect errored transfers in Pipeline and verify path mappings or recheck"
+                        .into(),
+            });
+        }
+
+        let status = if issues.iter().any(|i| i.severity == "critical") {
+            "critical"
+        } else if issues.iter().any(|i| i.severity == "warning") {
+            "warning"
+        } else {
+            "healthy"
+        }
+        .to_string();
+
+        Ok(QbitInstanceDiagnosis {
+            instance_id,
+            status,
+            issues,
+            server_state,
+            vpn,
+            freshness,
+        })
+    }
+
+    /// Hydrate `capabilities` (300s TTL) and `vpn_status` (30s TTL) concurrently within `budget`.
+    /// When caches are warm this returns immediately with zero HTTP round-trips.
+    pub(crate) async fn hydrate_telemetry_caches_bounded(&self, budget: Duration) {
+        let _ = tokio::join!(
+            tokio::time::timeout(budget, self.ensure_capabilities()),
+            tokio::time::timeout(budget, self.vpn_status()),
+        );
+    }
+
+    pub async fn snapshot(&self) -> QbitInstanceSnapshot {
+        let cfg = self.cfg();
+        let freshness = self.sync_freshness().await;
+        let reachable = matches!(
+            freshness.state,
+            QbitSyncStateKind::Fresh | QbitSyncStateKind::Stale
+        ) || self
+            .version_cache
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|(_, v)| v.reachable);
+
+        if reachable {
+            let caps_missing = self.cached_capabilities().await.is_none();
+            let vpn_missing = self.vpn_cache.read().await.is_none();
+            if caps_missing || vpn_missing {
+                self.hydrate_telemetry_caches_bounded(Duration::from_millis(1500))
+                    .await;
+            }
+        }
+
+        let capabilities = self.cached_capabilities().await;
+        let vpn = self.vpn_cache.read().await.as_ref().map(|(_, v)| v.clone());
+        let (server_state, torrent_count, categories_count, tags_count) = {
+            let st = self.sync_state.read().await;
+            (
+                st.full_server_state.clone(),
+                st.torrents.len(),
+                st.categories.len(),
+                st.tags.len(),
+            )
+        };
+
+        QbitInstanceSnapshot {
+            instance_id: cfg.effective_instance_id(),
+            display_name: cfg.effective_display_name(),
+            url: cfg.url,
+            mode: cfg.mode,
+            read_only: cfg.read_only,
+            allowed_write_categories: cfg.allowed_write_categories,
+            default_category: cfg.default_category,
+            path_mappings: cfg.path_mappings,
+            reachable,
+            capabilities,
+            freshness,
+            server_state,
+            vpn,
+            torrent_count,
+            categories_count,
+            tags_count,
+        }
+    }
+
+    /// Ephemeral connection & capability diagnostic probe for Setup Wizard / Settings Test button.
+    pub async fn test_connection(cfg: QbittorrentConfig) -> QbitTestResult {
+        let instance_id = cfg.effective_instance_id();
+        let started = Instant::now();
+        let backend = match Self::new(cfg) {
+            Ok(b) => b,
+            Err(e) => {
+                return QbitTestResult {
+                    instance_id,
+                    reachable: false,
+                    authenticated: false,
+                    capabilities: None,
+                    default_save_path: None,
+                    vpn: None,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    error: Some(monarr_core::redact_audit_detail(&e.to_string())),
+                };
+            }
+        };
+
+        if let Err(e) = backend.ensure_auth().await {
+            return QbitTestResult {
+                instance_id,
+                reachable: false,
+                authenticated: false,
+                capabilities: None,
+                default_save_path: None,
+                vpn: None,
+                latency_ms: started.elapsed().as_millis() as u64,
+                error: Some(monarr_core::redact_audit_detail(&e.to_string())),
+            };
+        }
+
+        match backend.ensure_capabilities().await {
+            Ok(caps) => {
+                let default_save_path = backend.default_save_path().await.ok();
+                let vpn = backend.vpn_status().await.ok();
+                QbitTestResult {
+                    instance_id,
+                    reachable: true,
+                    authenticated: true,
+                    capabilities: Some(caps),
+                    default_save_path,
+                    vpn,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    error: None,
+                }
+            }
+            Err(e) => QbitTestResult {
+                instance_id,
+                reachable: false,
+                authenticated: false,
+                capabilities: None,
+                default_save_path: None,
+                vpn: None,
+                latency_ms: started.elapsed().as_millis() as u64,
+                error: Some(monarr_core::redact_audit_detail(&e.to_string())),
+            },
+        }
+    }
+
+    // ---- Phase 2: Native qBittorrent v5.1–v5.3.1 (WebAPI 2.11.4–2.16.2) Power API ----
+
+    /// Query free disk space in bytes at a path on the qBittorrent host (`WebAPI >= 2.15.2`).
+    pub async fn get_free_space_at_path(&self, path: &str) -> Result<u64> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(MonarrError::Parse("path cannot be empty".into()));
+        }
+        validate_no_traversal(trimmed, "path")?;
+        self.ensure_auth().await?;
+        let encoded: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+        let body = self
+            .get_json_or_text_with_retry(&format!("/api/v2/app/getFreeSpaceAtPath?path={encoded}"))
+            .await?;
+        let raw = body
+            .trim()
+            .parse::<i64>()
+            .map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid /app/getFreeSpaceAtPath response '{body}': {e}"),
+            })?;
+        if raw < 0 {
+            return Err(MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!(
+                    "qBittorrent could not determine free space for '{trimmed}' ({raw})"
+                ),
+            });
+        }
+        Ok(raw as u64)
+    }
+
+    /// Pause the entire libtorrent session (`WebAPI >= 2.16.2`). Note: `server_state.session_state == true` means PAUSED.
+    pub async fn pause_session(&self) -> Result<()> {
+        self.post_form_with_retry("/api/v2/transfer/pauseSession", &[])
+            .await?;
+        self.sync_state
+            .write()
+            .await
+            .full_server_state
+            .session_paused = true;
+        Ok(())
+    }
+
+    /// Resume the paused libtorrent session (`WebAPI >= 2.16.2`).
+    pub async fn resume_session(&self) -> Result<()> {
+        self.post_form_with_retry("/api/v2/transfer/resumeSession", &[])
+            .await?;
+        self.sync_state
+            .write()
+            .await
+            .full_server_state
+            .session_paused = false;
+        Ok(())
+    }
+
+    /// Fetch all 4 speed limits atomically (`transfer/getSpeedLimits`, `WebAPI >= 2.16.0`),
+    /// falling back to `app/preferences` on older releases.
+    pub async fn get_speed_limits_v2(&self) -> Result<QbitSpeedLimitsV2> {
+        self.ensure_auth().await?;
+        let use_v2 = self
+            .ensure_capabilities()
+            .await
+            .map(|c| c.supports_speed_limits_v2)
+            .unwrap_or(true);
+        if use_v2 {
+            match self
+                .get_json_or_text_with_retry("/api/v2/transfer/getSpeedLimits")
+                .await
+            {
+                Ok(body) => {
+                    return serde_json::from_str::<QbitSpeedLimitsV2>(&body).map_err(|e| {
+                        MonarrError::Transfer {
+                            backend: "qbittorrent".into(),
+                            message: format!("invalid /transfer/getSpeedLimits JSON: {e}"),
+                        }
+                    });
+                }
+                Err(MonarrError::Transfer { message, .. }) if message.contains("HTTP 404") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let prefs = self.get_safe_preferences().await?;
+        Ok(QbitSpeedLimitsV2 {
+            dl_limit: prefs.dl_limit.unwrap_or(0),
+            up_limit: prefs.up_limit.unwrap_or(0),
+            alt_dl_limit: prefs.alt_dl_limit.unwrap_or(0),
+            alt_up_limit: prefs.alt_up_limit.unwrap_or(0),
+        })
+    }
+
+    /// Update all 4 speed limits atomically (`transfer/setSpeedLimits`, `WebAPI >= 2.16.0`).
+    /// Always sends all 4 required keys (`dl_limit`, `up_limit`, `alt_dl_limit`, `alt_up_limit`).
+    pub async fn set_speed_limits_v2(
+        &self,
+        limits: QbitSpeedLimitsV2,
+    ) -> Result<QbitSpeedLimitsV2> {
+        if self.cfg().read_only {
+            return Err(MonarrError::Policy(
+                "backend is configured read_only; mutation refused".into(),
+            ));
+        }
+        if limits.dl_limit < 0
+            || limits.up_limit < 0
+            || limits.alt_dl_limit < 0
+            || limits.alt_up_limit < 0
+        {
+            return Err(MonarrError::Parse(
+                "speed limits must be non-negative (use 0 for unlimited)".into(),
+            ));
+        }
+        let dl = limits.dl_limit.to_string();
+        let ul = limits.up_limit.to_string();
+        let alt_dl = limits.alt_dl_limit.to_string();
+        let alt_ul = limits.alt_up_limit.to_string();
+        self.post_form_with_retry(
+            "/api/v2/transfer/setSpeedLimits",
+            &[
+                ("dl_limit", dl.as_str()),
+                ("up_limit", ul.as_str()),
+                ("alt_dl_limit", alt_dl.as_str()),
+                ("alt_up_limit", alt_ul.as_str()),
+            ],
+        )
+        .await?;
+        {
+            let mut st = self.sync_state.write().await;
+            if !st.full_server_state.use_alt_speed_limits {
+                st.full_server_state.dl_rate_limit = limits.dl_limit as u64;
+                st.full_server_state.up_rate_limit = limits.up_limit as u64;
+                st.server_state.download_limit_bps = limits.dl_limit as u64;
+                st.server_state.upload_limit_bps = limits.up_limit as u64;
+            } else {
+                st.full_server_state.dl_rate_limit = limits.alt_dl_limit as u64;
+                st.full_server_state.up_rate_limit = limits.alt_up_limit as u64;
+                st.server_state.download_limit_bps = limits.alt_dl_limit as u64;
+                st.server_state.upload_limit_bps = limits.alt_up_limit as u64;
+            }
+        }
+        Ok(limits)
+    }
+
+    /// Return `app/processInfo` (`{"launch_time": epoch}`, `WebAPI >= 2.15.1`).
+    pub async fn process_info(&self) -> Result<QbitProcessInfo> {
+        self.ensure_auth().await?;
+        let body = self
+            .get_json_or_text_with_retry("/api/v2/app/processInfo")
+            .await?;
+        serde_json::from_str::<QbitProcessInfo>(&body).map_err(|e| MonarrError::Transfer {
+            backend: "qbittorrent".into(),
+            message: format!("invalid /app/processInfo JSON: {e}"),
+        })
+    }
+
+    /// Download bytes of a completed file inside a torrent (`torrents/downloadFile`, `WebAPI >= 2.16.0`).
+    /// `file` may be a decimal file index or relative path inside the torrent.
+    pub async fn download_file_bytes(&self, info_hash: &str, file: &str) -> Result<Vec<u8>> {
+        let trimmed = file.trim();
+        if trimmed.is_empty() {
+            return Err(MonarrError::Parse("file selector cannot be empty".into()));
+        }
+        validate_no_traversal(trimmed, "file")?;
+        self.ensure_auth().await?;
+        let enc_hash: String = url::form_urlencoded::byte_serialize(info_hash.as_bytes()).collect();
+        let enc_file: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+        self.get_bytes_with_retry(&format!(
+            "/api/v2/torrents/downloadFile?hash={enc_hash}&file={enc_file}"
+        ))
+        .await
+    }
+
+    /// Queue magnet/URL metadata pre-fetch inside the dedicated cookie session (`WebAPI >= 2.11.9`).
+    pub async fn fetch_metadata(&self, source: &str) -> Result<()> {
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return Err(MonarrError::Parse("metadata source cannot be empty".into()));
+        }
+        self.post_form_inner(
+            "/api/v2/torrents/fetchMetadata",
+            &[("source", trimmed)],
+            true,
         )
         .await
         .map(|_| ())
     }
 
-    pub async fn set_queue_priority(&self, hash: &str, op: &str) -> Result<()> {
-        self.ensure_hash_mutation_allowed(hash).await?;
+    /// Parse cached metadata inside the same session (`WebAPI >= 2.11.9`; returns JSON array on `>= 2.13.0`).
+    pub async fn parse_metadata(&self, source: &str) -> Result<serde_json::Value> {
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return Err(MonarrError::Parse("metadata source cannot be empty".into()));
+        }
+        let body = self
+            .post_form_inner(
+                "/api/v2/torrents/parseMetadata",
+                &[("source", trimmed)],
+                true,
+            )
+            .await?;
+        serde_json::from_str::<serde_json::Value>(&body).map_err(|e| MonarrError::Transfer {
+            backend: "qbittorrent".into(),
+            message: format!("invalid /torrents/parseMetadata JSON: {e}"),
+        })
+    }
+
+    /// Export cached metadata as raw `.torrent` bytes (`torrents/saveMetadata`, `WebAPI >= 2.11.9`).
+    pub async fn save_metadata(&self, source: &str) -> Result<Vec<u8>> {
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return Err(MonarrError::Parse("metadata source cannot be empty".into()));
+        }
+        let enc: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+        let bytes = self
+            .get_bytes_inner(&format!("/api/v2/torrents/saveMetadata?source={enc}"), true)
+            .await?;
+        Ok(bytes)
+    }
+
+    /// Cancel an in-flight metadata fetch (`torrents/cancelFetchMetadata`, `WebAPI >= 2.17.0` / `v5.4+`).
+    pub async fn cancel_fetch_metadata(&self, source: &str) -> Result<()> {
+        let caps = self.ensure_capabilities().await?;
+        if !caps.supports_cancel_fetch_metadata {
+            return Err(MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!(
+                    "torrents/cancelFetchMetadata requires WebAPI >= 2.17.0 (got {})",
+                    caps.webapi_version
+                ),
+            });
+        }
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return Err(MonarrError::Parse("metadata source cannot be empty".into()));
+        }
+        self.post_form_inner(
+            "/api/v2/torrents/cancelFetchMetadata",
+            &[("source", trimmed)],
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Update the comment on one or more torrents (`torrents/setComment`).
+    pub async fn set_comment(&self, hashes: &[String], comment: &str) -> Result<()> {
+        if hashes.is_empty() {
+            return Err(MonarrError::Parse(
+                "hashes cannot be empty when setting comment".into(),
+            ));
+        }
+        if comment.contains('\0') {
+            return Err(MonarrError::Policy(
+                "torrent comment contains forbidden NUL byte".into(),
+            ));
+        }
+        for h in hashes {
+            self.ensure_hash_mutation_allowed(h).await?;
+        }
+        let joined = hashes.join("|");
+        self.post_form_with_retry_checked(
+            "/api/v2/torrents/setComment",
+            &[("hashes", joined.as_str()), ("comment", comment)],
+        )
+        .await?;
+        self.invalidate_transfer_caches().await;
+        Ok(())
+    }
+
+    /// Return per-piece swarm availability counts (`torrents/pieceAvailability`).
+    pub async fn piece_availability(&self, info_hash: &str) -> Result<Vec<f64>> {
         self.ensure_auth().await?;
-        let path = match op {
-            "top" | "topPrio" => "/api/v2/torrents/topPrio",
-            "bottom" | "bottomPrio" => "/api/v2/torrents/bottomPrio",
-            "increase" | "increasePrio" => "/api/v2/torrents/increasePrio",
-            "decrease" | "decreasePrio" => "/api/v2/torrents/decreasePrio",
-            _ => {
-                return Err(MonarrError::Config(format!(
-                    "invalid qBittorrent queue priority op '{op}'"
-                )))
+        let body = self
+            .get_json_or_text_with_retry(&format!(
+                "/api/v2/torrents/pieceAvailability?hash={info_hash}"
+            ))
+            .await?;
+        serde_json::from_str::<Vec<f64>>(&body).map_err(|e| MonarrError::Transfer {
+            backend: "qbittorrent".into(),
+            message: format!("invalid /torrents/pieceAvailability JSON: {e}"),
+        })
+    }
+
+    fn validate_webseed_url(raw: &str) -> Result<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return Err(MonarrError::Policy(
+                "webseed URL cannot be empty or contain control characters".into(),
+            ));
+        }
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|e| MonarrError::Parse(format!("invalid webseed URL '{trimmed}': {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(MonarrError::Policy(format!(
+                "webseed URL scheme '{}' is forbidden; only http/https allowed",
+                parsed.scheme()
+            )));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    /// Add one or more BEP-19 webseed URLs to a torrent (`torrents/addWebSeeds`).
+    pub async fn add_web_seeds(&self, info_hash: &str, urls: &[String]) -> Result<()> {
+        self.ensure_hash_mutation_allowed(info_hash).await?;
+        if urls.is_empty() {
+            return Ok(());
+        }
+        let validated: Vec<String> = urls
+            .iter()
+            .map(|u| Self::validate_webseed_url(u))
+            .collect::<Result<_>>()?;
+        let joined = validated.join("|");
+        self.post_form_with_retry_checked(
+            "/api/v2/torrents/addWebSeeds",
+            &[("hash", info_hash), ("urls", joined.as_str())],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Replace an existing BEP-19 webseed URL on a torrent (`torrents/editWebSeed`).
+    pub async fn edit_web_seed(
+        &self,
+        info_hash: &str,
+        orig_url: &str,
+        new_url: &str,
+    ) -> Result<()> {
+        self.ensure_hash_mutation_allowed(info_hash).await?;
+        let orig = Self::validate_webseed_url(orig_url)?;
+        let next = Self::validate_webseed_url(new_url)?;
+        self.post_form_with_retry_checked(
+            "/api/v2/torrents/editWebSeed",
+            &[
+                ("hash", info_hash),
+                ("origUrl", orig.as_str()),
+                ("newUrl", next.as_str()),
+            ],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Remove one or more BEP-19 webseed URLs from a torrent (`torrents/removeWebSeeds`).
+    pub async fn remove_web_seeds(&self, info_hash: &str, urls: &[String]) -> Result<()> {
+        self.ensure_hash_mutation_allowed(info_hash).await?;
+        if urls.is_empty() {
+            return Ok(());
+        }
+        let joined = urls
+            .iter()
+            .map(|u| u.trim())
+            .filter(|u| !u.is_empty())
+            .collect::<Vec<_>>()
+            .join("|");
+        if joined.is_empty() {
+            return Ok(());
+        }
+        self.post_form_with_retry_checked(
+            "/api/v2/torrents/removeWebSeeds",
+            &[("hash", info_hash), ("urls", joined.as_str())],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Manually connect peers (`ip:port` or `[ipv6]:port`) to one or more torrents (`torrents/addPeers`).
+    pub async fn add_peers(
+        &self,
+        hashes: &[String],
+        peers: &[String],
+    ) -> Result<serde_json::Value> {
+        if hashes.is_empty() || peers.is_empty() {
+            return Err(MonarrError::Parse(
+                "hashes and peers cannot be empty for addPeers".into(),
+            ));
+        }
+        for h in hashes {
+            self.ensure_hash_mutation_allowed(h).await?;
+        }
+        for p in peers {
+            if p.trim().is_empty() || p.chars().any(char::is_control) {
+                return Err(MonarrError::Policy(
+                    "peer endpoint cannot be empty or contain control characters".into(),
+                ));
             }
+        }
+        let joined_hashes = hashes.join("|");
+        let joined_peers = peers.iter().map(|p| p.trim()).collect::<Vec<_>>().join("|");
+        let body = self
+            .post_form_with_retry_checked(
+                "/api/v2/torrents/addPeers",
+                &[
+                    ("hashes", joined_hashes.as_str()),
+                    ("peers", joined_peers.as_str()),
+                ],
+            )
+            .await?;
+        Ok(serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({ "ok": true })))
+    }
+
+    /// Rotate the qBittorrent WebUI Bearer API key (`app/rotateAPIKey`, `WebAPI >= 2.14.1`).
+    /// Validates the returned `qbt_<28>` key and updates the backend's in-memory `cfg.api_key`.
+    pub async fn rotate_api_key(&self) -> Result<SecretString> {
+        let body = self
+            .post_form_with_retry("/api/v2/app/rotateAPIKey", &[])
+            .await?;
+        #[derive(Deserialize)]
+        struct RotateResp {
+            #[serde(rename = "apiKey", alias = "api_key")]
+            api_key: String,
+        }
+        let parsed: RotateResp =
+            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid /app/rotateAPIKey JSON: {e}"),
+            })?;
+        let key = parsed.api_key.trim();
+        if !is_valid_qbit_api_key(key) {
+            return Err(MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: "qBittorrent /app/rotateAPIKey returned malformed API key".into(),
+            });
+        }
+        let secret = SecretString::new(key.to_string());
+        {
+            let mut g = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+            g.api_key = Some(secret.clone());
+        }
+        Ok(secret)
+    }
+
+    /// Delete/revoke the qBittorrent WebUI Bearer API key (`app/deleteAPIKey`, `WebAPI >= 2.14.1`).
+    pub async fn delete_api_key(&self) -> Result<()> {
+        self.post_form_with_retry("/api/v2/app/deleteAPIKey", &[])
+            .await?;
+        {
+            let mut g = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+            g.api_key = None;
+        }
+        Ok(())
+    }
+
+    /// Reannounce specific tracker URLs on a torrent (`torrents/reannounce` `trackers` param).
+    pub async fn reannounce_transfer_trackers(
+        &self,
+        info_hash: &str,
+        trackers: &[String],
+    ) -> Result<()> {
+        self.ensure_hash_mutation_allowed(info_hash).await?;
+        if trackers.is_empty() {
+            return self.reannounce_transfer(info_hash).await;
+        }
+        let joined = trackers
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("|");
+        self.post_form_with_retry_checked(
+            "/api/v2/torrents/reannounce",
+            &[("hashes", info_hash), ("trackers", joined.as_str())],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Queue a remote `.torrent` creation task on qBittorrent (`torrentcreator/addTask`).
+    pub async fn creator_add_task(&self, req: &QbitTorrentCreatorRequest) -> Result<String> {
+        let src = req.source_path.trim();
+        if src.is_empty() {
+            return Err(MonarrError::Parse("source_path cannot be empty".into()));
+        }
+        validate_no_traversal(src, "source_path")?;
+        if let Some(ref tfp) = req.torrent_file_path {
+            if !tfp.trim().is_empty() {
+                validate_no_traversal(tfp.trim(), "torrent_file_path")?;
+            }
+        }
+        if let Some(ref fmt) = req.format {
+            if !matches!(fmt.trim(), "v1" | "v2" | "hybrid") {
+                return Err(MonarrError::Parse(format!(
+                    "invalid torrent format '{fmt}'; expected v1, v2, or hybrid"
+                )));
+            }
+        }
+        let mut owned: Vec<(&'static str, String)> = vec![("sourcePath", src.to_string())];
+        if let Some(tfp) = req
+            .torrent_file_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            owned.push(("torrentFilePath", tfp.to_string()));
+        }
+        if let Some(fmt) = req
+            .format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            owned.push(("format", fmt.to_string()));
+        }
+        if let Some(ps) = req.piece_size {
+            owned.push(("pieceSize", ps.to_string()));
+        }
+        if let Some(priv_flag) = req.private {
+            owned.push(("private", if priv_flag { "true" } else { "false" }.into()));
+        }
+        if let Some(seed) = req.start_seeding {
+            owned.push(("startSeeding", if seed { "true" } else { "false" }.into()));
+        }
+        if let Some(ref comment) = req.comment {
+            if !comment.is_empty() {
+                owned.push(("comment", comment.clone()));
+            }
+        }
+        if let Some(ref source) = req.source {
+            if !source.is_empty() {
+                owned.push(("source", source.clone()));
+            }
+        }
+        if !req.trackers.is_empty() {
+            owned.push(("trackers", req.trackers.join("|")));
+        }
+        if !req.url_seeds.is_empty() {
+            owned.push(("urlSeeds", req.url_seeds.join("|")));
+        }
+        if let Some(opt) = req.optimize_alignment {
+            owned.push((
+                "optimizeAlignment",
+                if opt { "true" } else { "false" }.into(),
+            ));
+        }
+        if let Some(pad) = req.padded_file_size_limit {
+            owned.push(("paddedFileSizeLimit", pad.to_string()));
+        }
+        let params: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let body = self
+            .post_form_with_retry("/api/v2/torrentcreator/addTask", &params)
+            .await?;
+        let val: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid /torrentcreator/addTask JSON: {e}"),
+            })?;
+        val.get("taskID")
+            .or_else(|| val.get("task_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: "missing taskID in /torrentcreator/addTask response".into(),
+            })
+    }
+
+    /// Query remote torrent creator task status (`torrentcreator/status`).
+    pub async fn creator_status(&self, task_id: Option<&str>) -> Result<serde_json::Value> {
+        self.ensure_auth().await?;
+        let path = match task_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                let enc: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+                format!("/api/v2/torrentcreator/status?taskID={enc}")
+            }
+            None => "/api/v2/torrentcreator/status".to_string(),
         };
-        self.post_form_with_retry_checked(path, &[("hashes", hash)])
+        let body = self.get_json_or_text_with_retry(&path).await?;
+        serde_json::from_str::<serde_json::Value>(&body).map_err(|e| MonarrError::Transfer {
+            backend: "qbittorrent".into(),
+            message: format!("invalid /torrentcreator/status JSON: {e}"),
+        })
+    }
+
+    /// Download finished `.torrent` bytes from qBittorrent's torrent creator (`torrentcreator/torrentFile`).
+    pub async fn creator_torrent_file(&self, task_id: &str) -> Result<Vec<u8>> {
+        let id = task_id.trim();
+        if id.is_empty() {
+            return Err(MonarrError::Parse("task_id cannot be empty".into()));
+        }
+        self.ensure_auth().await?;
+        let enc: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+        self.get_bytes_with_retry(&format!("/api/v2/torrentcreator/torrentFile?taskID={enc}"))
+            .await
+    }
+
+    /// Delete a remote torrent creator task (`torrentcreator/deleteTask`).
+    pub async fn creator_delete_task(&self, task_id: &str) -> Result<()> {
+        let id = task_id.trim();
+        if id.is_empty() {
+            return Err(MonarrError::Parse("task_id cannot be empty".into()));
+        }
+        self.post_form_with_retry("/api/v2/torrentcreator/deleteTask", &[("taskID", id)])
             .await
             .map(|_| ())
     }
@@ -1108,21 +3601,40 @@ impl QbittorrentBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::qbit_sync::QbitPeerRecord;
+    use std::collections::HashMap;
 
     #[test]
-    fn qbit_peer_json_prefers_country_code_over_full_country_name() {
-        let with_both: QbitPeerJson = serde_json::from_str(
-            r#"{"ip":"1.2.3.4","port":51413,"country":"United States","country_code":"us"}"#,
-        )
-        .unwrap();
-        assert_eq!(map_qbit_peer_country(&with_both).as_deref(), Some("us"));
-
-        let empty_code: QbitPeerJson = serde_json::from_str(
-            r#"{"ip":"1.2.3.4","port":51413,"country":"Netherlands","country_code":"  "}"#,
-        )
-        .unwrap();
+    fn qbit_peer_record_prefers_country_code_over_full_country_name() {
+        let mut with_both = QbitPeerRecord::default();
+        with_both.apply_patch(
+            serde_json::json!({
+                "ip": "1.2.3.4",
+                "port": 51413,
+                "country": "United States",
+                "country_code": "us"
+            })
+            .as_object()
+            .unwrap(),
+        );
         assert_eq!(
-            map_qbit_peer_country(&empty_code).as_deref(),
+            with_both.to_transfer_peer_info().country.as_deref(),
+            Some("us")
+        );
+
+        let mut empty_code = QbitPeerRecord::default();
+        empty_code.apply_patch(
+            serde_json::json!({
+                "ip": "1.2.3.4",
+                "port": 51413,
+                "country": "Netherlands",
+                "country_code": "  "
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_eq!(
+            empty_code.to_transfer_peer_info().country.as_deref(),
             Some("Netherlands")
         );
     }
@@ -1141,7 +3653,6 @@ mod tests {
         let queried_c = Arc::clone(&queried_hashes);
 
         let mut torrents = Vec::new();
-        // 30 dormant torrents (must be skipped completely).
         for i in 0..30 {
             torrents.push(serde_json::json!({
                 "hash": format!("dormant{i:033}"),
@@ -1155,7 +3666,6 @@ mod tests {
                 "last_activity": 100
             }));
         }
-        // 28 active torrents + 4 idle torrents with connected peers (only top 24 active must run).
         for i in 0..28 {
             torrents.push(serde_json::json!({
                 "hash": format!("active{i:034}"),
@@ -1205,8 +3715,7 @@ mod tests {
                         let h = q.get("hash").cloned().unwrap_or_default();
                         queried_c.lock().unwrap().push(h.clone());
                         if h == slow_hash {
-                            // Exceeds per-torrent 750ms timeout so it must not stall fan-out.
-                            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                            tokio::time::sleep(Duration::from_millis(900)).await;
                         }
                         Json(serde_json::json!({
                             "peers": {
@@ -1236,23 +3745,20 @@ mod tests {
         });
 
         let client = QbittorrentBackend::new(QbittorrentConfig {
-            id: None,
             url: format!("http://{addr}"),
             username: String::new(),
             password: SecretString::new(""),
-            default_category: None,
-            read_only: false,
-            allowed_write_categories: Vec::new(),
             audit_concurrency: 4,
+            ..Default::default()
         })
         .unwrap();
 
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let batches = client.list_all_peers_impl().await.unwrap();
         let elapsed = started.elapsed();
 
         assert!(
-            elapsed < std::time::Duration::from_millis(2000),
+            elapsed < Duration::from_millis(2000),
             "list_all_peers_impl took too long: {elapsed:?}"
         );
         let queried = queried_hashes.lock().unwrap().clone();
@@ -1260,10 +3766,9 @@ mod tests {
         assert!(queried.iter().all(|h| h.starts_with("active")));
         assert!(!queried.iter().any(|h| h.starts_with("dormant")));
         assert!(!queried.iter().any(|h| h.starts_with("idlepeer")));
-        // The 23 fast active torrents completed within budget even while one timed out.
         assert_eq!(batches.len(), MAX_GLOBE_PEER_TORRENTS - 1);
+        assert_eq!(batches[0].instance_id, "qbittorrent");
 
-        // Second call within TTL hits cache with zero extra HTTP requests.
         let cached = client.list_all_peers_impl().await.unwrap();
         assert_eq!(cached.len(), batches.len());
         assert_eq!(
@@ -1282,7 +3787,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use tokio::net::TcpListener;
 
-        assert_eq!(QBIT_GLOBE_INFO_TIMEOUT, std::time::Duration::from_secs(5));
+        assert_eq!(QBIT_GLOBE_INFO_TIMEOUT, Duration::from_secs(5));
 
         let seen_filters = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
         let seen_filters_srv = Arc::clone(&seen_filters);
@@ -1341,14 +3846,11 @@ mod tests {
         });
 
         let client = QbittorrentBackend::new(QbittorrentConfig {
-            id: None,
             url: format!("http://{addr}"),
             username: String::new(),
             password: SecretString::new(""),
-            default_category: None,
-            read_only: false,
-            allowed_write_categories: Vec::new(),
             audit_concurrency: 4,
+            ..Default::default()
         })
         .unwrap();
 
@@ -1365,14 +3867,11 @@ mod tests {
         use monarr_core::SecretString;
 
         QbittorrentBackend::new(QbittorrentConfig {
-            id: None,
             url,
             username: String::new(),
             password: SecretString::new(""),
-            default_category: None,
-            read_only: false,
-            allowed_write_categories: Vec::new(),
             audit_concurrency: 2,
+            ..Default::default()
         })
         .unwrap()
     }
@@ -1383,7 +3882,6 @@ mod tests {
         use axum::Router;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
-        use std::time::{Duration, Instant};
         use tokio::net::TcpListener;
 
         let get_hits = Arc::new(AtomicUsize::new(0));
@@ -1419,13 +3917,13 @@ mod tests {
 
         let client = make_test_qbit_client(format!("http://{addr}"));
 
-        // Seed sync_state as 25s old (> 15s fresh TTL, <= 60s rate preservation window).
         {
             let mut st = client.sync_state.write().await;
             st.initialized = true;
             st.rid = 7;
             st.last_sync = Some(Instant::now() - Duration::from_secs(25));
             st.server_state = GlobalSpeedLimits {
+                instance_id: "qbittorrent".into(),
                 download_limit_bps: 500,
                 upload_limit_bps: 600,
                 alt_speed_enabled: false,
@@ -1434,7 +3932,6 @@ mod tests {
             };
         }
 
-        // 1. Live fetch populates local cache & updates server_state limits without touching initialized/rid.
         let live = client.get_global_limits_impl().await.unwrap();
         assert_eq!(live.download_limit_bps, 1_200_000);
         assert_eq!(live.upload_limit_bps, 600_000);
@@ -1451,14 +3948,12 @@ mod tests {
             assert!(st.server_state.alt_speed_enabled);
         }
 
-        // 2. Within 15s TTL, returns fresh cache with 0 HTTP calls even when qBit fails.
         error_mode.store(true, Ordering::SeqCst);
         let fresh = client.get_global_limits_impl().await.unwrap();
         assert_eq!(fresh.download_limit_bps, 1_200_000);
         assert_eq!(fresh.current_dl_rate_bps, 45_000);
         assert_eq!(get_hits.load(Ordering::SeqCst), 3);
 
-        // 3. Stale local cache (> 15s, <= 300s) is returned as fallback when live fetch errors.
         {
             let mut st = client.sync_state.write().await;
             st.last_sync = Some(Instant::now() - Duration::from_secs(90));
@@ -1472,7 +3967,6 @@ mod tests {
         assert!(stale.alt_speed_enabled);
         assert!(get_hits.load(Ordering::SeqCst) > 3);
 
-        // 4. Fresh sync_state cache (<= 15s) serves directly without HTTP when local cache is empty.
         *client.global_limits_cache.write().await = None;
         {
             let mut st = client.sync_state.write().await;
@@ -1484,7 +3978,6 @@ mod tests {
         assert_eq!(from_sync.download_limit_bps, 9_999_999);
         assert_eq!(get_hits.load(Ordering::SeqCst), hits_before);
 
-        // 5. Stale sync_state cache (<= 300s) serves fallback when local cache is empty and qBit fails.
         {
             let mut st = client.sync_state.write().await;
             st.last_sync = Some(Instant::now() - Duration::from_secs(120));
@@ -1498,10 +3991,8 @@ mod tests {
     async fn get_global_limits_cold_and_unreachable_returns_bounded_error() {
         use axum::routing::get;
         use axum::Router;
-        use std::time::{Duration, Instant};
         use tokio::net::TcpListener;
 
-        // Part A: connection refused on closed port fails immediately with cold cache.
         let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_addr = closed_listener.local_addr().unwrap();
         drop(closed_listener);
@@ -1512,7 +4003,6 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(2));
         assert!(matches!(err_closed, MonarrError::Transfer { .. }));
 
-        // Part B: hanging server is bounded by the 4s timeout (never >12s).
         let hang = || async {
             tokio::time::sleep(Duration::from_secs(10)).await;
             "100"
@@ -1547,7 +4037,6 @@ mod tests {
         use axum::{Form, Router};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
-        use std::time::Instant;
         use tokio::net::TcpListener;
 
         let state = Arc::new(Mutex::new((1_000_000u64, 2_000_000u64, false)));
@@ -1619,14 +4108,15 @@ mod tests {
                 }),
             )
             .route(
-                "/api/v2/transfer/toggleSpeedLimitsMode",
+                "/api/v2/transfer/setSpeedLimitsMode",
                 post({
                     let state = Arc::clone(&state);
-                    move || {
+                    move |Form(form): Form<HashMap<String, String>>| {
                         let state = Arc::clone(&state);
                         async move {
-                            let mut g = state.lock().unwrap();
-                            g.2 = !g.2;
+                            if let Some(m) = form.get("mode") {
+                                state.lock().unwrap().2 = m.trim() == "1";
+                            }
                             "Ok."
                         }
                     }
@@ -1641,12 +4131,10 @@ mod tests {
 
         let client = make_test_qbit_client(format!("http://{addr}"));
 
-        // Warm 15s fresh cache first while sync_state is uninitialized.
         let initial = client.get_global_limits_impl().await.unwrap();
         assert_eq!(initial.download_limit_bps, 1_000_000);
         assert!(!client.sync_state.read().await.initialized);
 
-        // Set new limits: must NOT return stale cached 1_000_000 and must NOT flip initialized.
         let updated = client
             .set_global_limits_impl(Some(5_000_000), Some(3_000_000), Some(true))
             .await
@@ -1663,7 +4151,6 @@ mod tests {
             assert!(st.server_state.alt_speed_enabled);
         }
 
-        // Immediate read reflects updated limits from fresh cache with 0 extra HTTP GETs.
         let hits_after_set = get_hits.load(Ordering::SeqCst);
         let immediate = client.get_global_limits_impl().await.unwrap();
         assert_eq!(immediate.download_limit_bps, 5_000_000);
@@ -1671,7 +4158,6 @@ mod tests {
         assert!(immediate.alt_speed_enabled);
         assert_eq!(get_hits.load(Ordering::SeqCst), hits_after_set);
 
-        // Even when sync_state is freshly initialized, set_global_limits updates both caches and preserves rates.
         {
             let mut st = client.sync_state.write().await;
             st.initialized = true;
@@ -1697,7 +4183,6 @@ mod tests {
         assert_eq!(immediate2.current_dl_rate_bps, 77_777);
         assert_eq!(get_hits.load(Ordering::SeqCst), hits_after_set2);
 
-        // If post-POST GET fails, patched caches still serve the updated limit via fallback.
         fail_gets.store(true, Ordering::SeqCst);
         let updated3 = client
             .set_global_limits_impl(Some(9_000_000), None, None)

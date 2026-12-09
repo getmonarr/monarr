@@ -14,7 +14,6 @@ allow_movie_mutations_in_shadow = false
 # Runtime feature toggles — turn any compiled module on or off cleanly.
 [modules]
 indexers = true
-bt_native = true
 bt_external = true
 usenet = false
 media_tv = true
@@ -42,13 +41,13 @@ mcp = true
 bind_addr = "127.0.0.1:8787"
 enable_ui = true
 enable_mcp_http = true
-# Opt-in qBittorrent WebUI API v2 compatibility shim at /qbit/api/v2/...
-enable_qbit_compat = false
 # Opt-in Sonarr v3 & Radarr v3 compatibility REST shims:
 enable_sonarr_compat = false
 enable_radarr_compat = false
 # Disable auth_token prompt for direct RFC1918/loopback LAN clients (Sonarr/Radarr style):
 auth_bypass_local_lan = false
+# Number of trusted loopback reverse-proxy hops for X-Forwarded-For (0 = ignore proxy headers):
+# trusted_proxy_hops = 0
 # auth_token = "set-a-long-random-token-if-binding-lan"
 # Autonomous AGY incident research & root-cause remediation for live warnings/faults:
 assistant_auto_triage = true
@@ -77,109 +76,75 @@ import_mode = "hardlink_or_copy"
 delete_policy = "safe_hardlink"
 preserve_hardlinks_default = true
 
-[bt_native]
-# --- Core & Identity ---
-listen_addr = "0.0.0.0:6881"
-download_dir = "./monarr-data/downloads/bt"
-resume_dir = "./monarr-data/bt-resume"
-peer_id_prefix = "-MN0100-"
-user_agent = "Monarr/0.1.0"
-# Enable global default share ratio/seeding-time limits for newly admitted torrents:
-default_share_limits_enabled = false
-
-# --- Private Tracker & Whitelist Gate ---
-# BEP-27 `private=1` is ALWAYS enforced (DHT/PEX/LSD/WebSeeds are hard-disabled on private torrents).
-# "auto" (engage strict private mode when private torrents or approved trackers exist) | "always_strict" | "public_allowed"
-private_tracker_mode = "auto"
-# Explicit private tracker domains approved by staff for native_bt (empty = strict-whitelist trackers blocked fail-closed).
-# WARNING: Do NOT add BTN (`broadcasthe.net`) or PTP unless explicitly whitelisted by tracker staff — route them via `[clients.tracker_routes]` to qBittorrent.
-approved_private_trackers = []
-# Reject non-private torrents (`private=0`) and `magnet:` links at admission:
-require_private_torrents = false
-# Enforce the built-in strict-whitelist domain blocklist (BTN/PTP) unless listed in `approved_private_trackers`:
-use_default_strict_whitelist = true
-# Additional tracker domains blocked from being contacted by `native_bt` (unless listed in `approved_private_trackers`):
-blocked_trackers = []
-# Public-only peer discovery toggles (ignored on private=1 torrents and under `private_tracker_mode = "always_strict"`):
-enable_dht_public = true
-enable_pex_public = true
-enable_lsd_public = false
-# BEP-42 IP-bound DHT node ID validation and /24 Sybil bucket cap:
-enable_bep42_dht = true
-# Opt-in BEP-19 HTTP WebSeeds for public non-strict torrents (always disabled on private/strict torrents):
-enable_webseeds_public = false
-announce_timeout_secs = 15
-shutdown_announce_timeout_secs = 5
-
-# --- Network Guard, VPN & Transport ---
-# Block private/loopback/link-local/CGNAT IPs and ports <1024 on public announces, redirects, DHT, PEX, and outbound dials:
-ssrf_mitigation = true
-# VPN kill-switch: bind ALL BitTorrent TCP/UDP/tracker sockets to a specific interface (`SO_BINDTODEVICE`/`IP_BOUND_IF`).
-# Fail-closed if the interface is missing or down; auto-disables UPnP/NAT-PMP port mapping.
-# bind_interface = "wg0"
-# Fail-closed SOCKS5/SOCKS5h proxy tunneling all TCP peer/tracker traffic and blocking UDP trackers, DHT, and uTP.
-# Auto-disables port mapping and dual-stack IP announce hints.
-# proxy_url = "socks5h://127.0.0.1:1080"
-# Opt-in UPnP IGD / NAT-PMP port mapping for incoming reachability (auto-disabled when `bind_interface` or `proxy_url` is set):
-enable_port_mapping = false
-# Enable uTP (BEP-29) peer transport alongside TCP (auto-disabled under `proxy_url`):
-enable_utp = true
-# Maximum concurrent active uTP peers across all torrents:
-max_utp_peers = 150
-# MSE/PE protocol encryption policy: "prefer" | "require" | "allow" | "disabled"
-encryption_mode = "prefer"
-# Report complementary global IPv6/IPv4 address on dual-stack HTTP announces (BEP-7; auto-disabled under `proxy_url`):
-announce_dual_stack_ip = true
-# Optional explicit global IPv4/IPv6 overrides for BEP-7 dual-stack tracker hints:
-# announce_ipv4 = "203.0.113.10"
-# announce_ipv6 = "2001:db8::1"
-
-# --- Disk & Performance Safeguards ---
-# Issue `file.sync_data()` before marking downloads complete and announcing completion:
-fsync_on_complete = true
-# Minimum free disk reserve (GiB) required beyond remaining torrent bytes before admitting a new transfer (`<= 0.0` disables):
-min_free_disk_gib = 1.0
-max_peers_per_torrent = 50
-# Outbound peer dial rate cap in connections/second (0 = unlimited):
-connection_speed_per_sec = 0
-# Maximum concurrent half-open outbound TCP+handshake dials (0 = unlimited):
-max_half_open_connections = 0
-# Outbound DHT UDP packet budget in bytes/second (0 = unlimited):
-dht_upload_rate_limit_bps = 0
-# Minimum interval in seconds between slow-peer turnover evictions:
-peer_turnover_interval_secs = 5
-# Interval in seconds between JSONL telemetry snapshots in `resume_dir/telemetry.jsonl`:
-telemetry_interval_secs = 60
-
 [clients]
-# native_bt | qbittorrent | transmission
-default_backend = "native_bt"
+# qbittorrent | transmission | usenet
+default_backend = "qbittorrent"
+# Poll external clients using incremental delta sync (/api/v2/sync/maindata) when supported:
+enable_delta_sync = true
+sync_interval_secs = 5
 # Bounded automatic tracker reannounce for newly added torrents reporting unregistered status:
 auto_reannounce_unregistered = false
 reannounce_grace_secs = 300
 
-# Route strict-whitelist private trackers to an external whitelisted client:
+# Optional per-tracker routing overrides (e.g. direct specific trackers to qBittorrent or Transmission):
 [clients.tracker_routes]
 # "passthepopcorn.me" = "qbittorrent"
 # "broadcasthe.net" = "qbittorrent"
 
+# Primary qBittorrent 4.x / 5.x (target v5.3.1 / WebAPI 2.16.2) instance.
+# Store secrets in the AES-256-GCM Vault:
+#   - Password lookup order: clients.qbittorrent.<id>.password -> clients.qbittorrent.password -> qbit.password
+#   - API key lookup order:  clients.qbittorrent.<id>.api_key  -> clients.qbittorrent.api_key  -> qbit.api_key
+# On v5.2+/v5.3.1, pairing `api_key` (stateless `Authorization: Bearer qbt_<28>` RPCs) with `username`/`password`
+# (dedicated cookie session for stateful `sync/maindata` & `sync/torrentPeers`) avoids shared `rid` clobber.
+# See docs/QBITTORRENT_INTEGRATION.md for Modes A/B/C and MigrationVersion=12 `[WebUI]` provisioning.
 # [clients.qbittorrent]
-# id = "primary-qbit"
+# id = "primary"
+# # "external" (Mode C, default) | "sidecar" (Mode B Docker/Compose) | "managed" (Mode A bare-metal/NAS)
+# mode = "external"
 # url = "http://127.0.0.1:8080"
 # username = "admin"
-# password = "change-me"
+# password = "${secret:clients.qbittorrent.primary.password}"
+# # Optional v5.2+ WebUI API key (exact 32 chars: `qbt_` + 28 alphanumeric chars; uses Bearer on v5.3.1):
+# api_key = "${secret:clients.qbittorrent.primary.api_key}"
 # default_category = "monarr"
-# When true, adapter refuses all transfer mutations (add/pause/resume/recheck/remove) fail-closed.
+# # Optional same-host qBittorrent profile dir (for Mode A provisioning & torrents.db health / 0600 VACUUM INTO backups):
+# profile_dir = "/var/lib/monarr/qbit/primary"
+# # Optional Mode A static qbittorrent-nox binary path (pinned SHA-256 from deploy/qbit-release-manifest.json):
+# binary_path = "/var/lib/monarr/qbit/bin/qbittorrent-nox"
+# # Optional expected libtorrent series ("2.1" | "2.0" | "1.2") for Mode A installs & attestation:
+# lt_series = "2.1"
+# # Optional sub-100ms completion push via `monarr qbit-hook` (reads HMAC secret from 0600 file; never pass in argv):
+# hook_enabled = false
+# hook_secret_path = "/var/lib/monarr/qbit/primary/qbit-hook.secret"
+# # Optional external Discounted-UCB adaptive preference tuner (safe advisory dry-run by default):
+# tuner_enabled = false
+# tuner_dry_run = true
+# # When true, adapter refuses all transfer mutations (add/pause/resume/recheck/remove) fail-closed
+# # unless `add_transfer` matches `allowed_write_categories`.
 # read_only = false
-# Bounded concurrency for per-torrent file/tracker hydration during exhaustive audits.
+# allowed_write_categories = ["tv-sonarr", "radarr"]
+# # Bounded concurrency for per-torrent file/tracker hydration during exhaustive audits.
 # audit_concurrency = 4
+# # Optional remote-to-local path mappings (used for cross-seed, media import, SafeHardlink, and orphan checks):
+# [[clients.qbittorrent.path_mappings]]
+# remote_prefix = "/downloads"
+# local_prefix = "/data/downloads"
 
-# Additional qBittorrent instances for multi-seedbox setups:
+# Additional qBittorrent instances for multi-instance / multi-seedbox fleets:
 # [[clients.qbittorrent_instances]]
 # id = "seedbox-2"
+# mode = "external"
 # url = "http://10.0.0.2:8080"
 # username = "admin"
-# password = "change-me"
+# password = "${secret:clients.qbittorrent.seedbox-2.password}"
+# # api_key = "${secret:clients.qbittorrent.seedbox-2.api_key}"
+# default_category = "monarr"
+# read_only = false
+# audit_concurrency = 4
+# [[clients.qbittorrent_instances.path_mappings]]
+# remote_prefix = "/mnt/seedbox/downloads"
+# local_prefix = "/data/seedbox-2/downloads"
 
 # [clients.transmission]
 # url = "http://127.0.0.1:9091/transmission/rpc"
@@ -392,6 +357,8 @@ ffmpeg_bin = "ffmpeg"
 hw_accel = "none"
 # Automatically trigger Plex DVR guide reload when an EPG sync finishes:
 plex_dvr_reload_on_epg_sync = false
+# Additional explicit host directories permitted for local M3U/XMLTV file_path ingestion (beyond <data_dir>/imports):
+# allowed_local_roots = []
 
 [arr.feeds]
 root_path = "./monarr-data/media/feeds"

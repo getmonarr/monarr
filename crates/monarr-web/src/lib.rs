@@ -7,11 +7,10 @@ pub mod livetv_routes;
 pub(crate) use cache::*;
 pub mod parity_routes;
 pub mod prowlarr_routes;
-pub mod qbit_bridge;
-pub mod qbit_compat;
 pub mod radarr_compat;
 pub mod seerr_compat;
 pub mod sonarr_compat;
+pub mod transfer_ops;
 
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -28,14 +27,17 @@ use monarr_core::{
     ModuleId, MonarrError, MonarrEvent, Result, SearchQuery, SecretString, TransferAction,
     TransferInfo, TransferSource, TransferState,
 };
-use monarr_kernel::{ControlPlane, McpHttpBridge};
+use monarr_kernel::{
+    read_bounded_json, validate_http_url_with_policy, ControlPlane, HttpClientPool, IpScopePolicy,
+    McpHttpAuthContext, McpHttpAuthError, McpHttpBridge,
+};
 use monarr_scoring::{parse_episode_title, parse_movie_title};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -49,12 +51,20 @@ pub struct WebAppState {
     pub events: EventBus,
 }
 
+/// Request-scoped snapshot of the effective (live-reloaded or boot) `WebConfig`.
+#[derive(Clone)]
+pub(crate) struct EffectiveWebConfig(pub(crate) Arc<WebConfig>);
+
+pub use auth::internal_session_auth_header;
+
 const MAX_TELEMETRY_ROUTES: usize = 512;
 const MAX_TELEMETRY_ERRORS: usize = 200;
 const MAX_ACTIVE_SITE_ERRORS: usize = 64;
 const AUTO_REMEDIATE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const AUTO_REMEDIATE_MAX_PER_HOUR: usize = 6;
 const MAX_CONCURRENT_WS_CONNECTIONS: usize = 32;
+pub(crate) const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 pub const INTERNAL_AUTH_FAILED_HEADER: &str = "x-monarr-auth-failed";
 
 fn is_unsafe_unsigned_artwork_url(s: &str) -> bool {
@@ -725,7 +735,7 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
             "async_mode": true,
         });
         monarr_core::secret::redact_json_secrets(&mut body);
-        let (status, resp) = proxy_json_post(url, body, 15).await;
+        let (status, resp) = assistant_json_post(url, body, 15).await;
         let inc = resp.get("incident").and_then(Value::as_object);
         let skipped_reason = resp.get("skipped").and_then(Value::as_str);
         let stage = if skipped_reason.is_some() {
@@ -939,11 +949,18 @@ fn normalize_api_v1_route(segs: &[&str]) -> Option<String> {
                 segs[3],
                 "limits"
                     | "routing"
-                    | "bt-telemetry"
-                    | "bt-dials"
-                    | "bt-strict-mode"
+                    | "batch"
+                    | "categories"
+                    | "tags"
                     | "migrate"
                     | "ban-peers"
+                    | "create-torrent"
+                    | "bt-telemetry"
+                    | "bt-diagnose"
+                    | "bt-rl"
+                    | "bt-dials"
+                    | "bt-strict-mode"
+                    | "bt-banned-ips"
             ) =>
         {
             match segs.len() {
@@ -952,6 +969,19 @@ fn normalize_api_v1_route(segs: &[&str]) -> Option<String> {
                 _ => None,
             }
         }
+        "transfers" if matches!(segs[3], "categories" | "tags") && segs.len() == 5 => {
+            Some(format!("/api/v1/transfers/{}/:name", segs[3]))
+        }
+        "bt" if matches!(segs[3], "categories" | "tags") && segs.len() == 5 => {
+            Some(format!("/api/v1/bt/{}/:name", segs[3]))
+        }
+        "qbit" if segs[3] == "instances" => match segs.len() {
+            5 if segs[4] == "test" => Some("/api/v1/qbit/instances/test".to_string()),
+            5 => Some("/api/v1/qbit/instances/:id".to_string()),
+            6 => Some(format!("/api/v1/qbit/instances/:id/{}", segs[5])),
+            7 if segs[5] == "db" => Some(format!("/api/v1/qbit/instances/:id/db/{}", segs[6])),
+            _ => None,
+        },
         "library" if !matches!(segs[3], "wall" | "discover" | "bulk-delete") => match segs.len() {
             4 => Some("/api/v1/library/:id".to_string()),
             5 => Some(format!("/api/v1/library/:id/{}", segs[4])),
@@ -1782,10 +1812,38 @@ struct RenameApplyBody {
 struct AddTransferBody {
     magnet: Option<String>,
     torrent_base64: Option<String>,
+    nzb_base64: Option<String>,
+    save_path: Option<String>,
+    download_path: Option<String>,
+    use_download_path: Option<bool>,
     category: Option<String>,
+    tags: Option<Value>,
+    auto_tmm: Option<bool>,
+    content_layout: Option<String>,
+    stop_condition: Option<String>,
+    skip_hash_check: Option<bool>,
+    #[serde(alias = "stopped")]
     paused: Option<bool>,
+    sequential_download: Option<bool>,
+    first_last_piece_prio: Option<bool>,
+    ratio_limit: Option<f64>,
+    seeding_time_limit_mins: Option<i64>,
+    inactive_seeding_time_limit_mins: Option<i64>,
+    share_limit_action: Option<String>,
+    share_limits_mode: Option<String>,
+    forced: Option<bool>,
+    downloader: Option<String>,
+    dl_limit_bps: Option<i64>,
+    up_limit_bps: Option<i64>,
+    rename: Option<String>,
+    #[serde(alias = "addToTopOfQueue")]
+    add_to_top_of_queue: Option<bool>,
+    instance_id: Option<String>,
     preferred_backend: Option<monarr_core::TransferBackendKind>,
+    preferred_backend_name: Option<String>,
     tracker_hint: Option<String>,
+    initial_file_priorities:
+        Option<std::collections::BTreeMap<usize, monarr_core::TransferFilePriority>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1811,6 +1869,7 @@ struct GuardianHistoryParams {
 #[derive(Debug, Deserialize)]
 struct WsAuthParams {
     token: Option<String>,
+    ticket: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1819,12 +1878,19 @@ struct TransfersParams {
     category: Option<String>,
     tag: Option<String>,
     state: Option<String>,
+    instance_id: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
 }
 
 const INTERNAL_LAN_BYPASS_HEADER: &str = "x-monarr-internal-lan-bypass";
 static LAN_BYPASS_NONCE: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+
+/// Return the process-internal LAN-bypass header name and per-boot random nonce
+/// injected by `monarr-web` for verified direct LAN connections (and stripped on ingress).
+pub fn internal_lan_bypass_header() -> (&'static str, &'static str) {
+    (INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE.as_str())
+}
 
 pub(crate) fn is_local_lan_ip(ip: IpAddr) -> bool {
     match ip {
@@ -1841,7 +1907,7 @@ pub(crate) fn is_local_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn has_proxy_forwarding_header(headers: &HeaderMap) -> bool {
+pub(crate) fn has_proxy_forwarding_header(headers: &HeaderMap) -> bool {
     const PROXY_HEADERS: [&str; 4] = [
         "x-forwarded-for",
         "forwarded",
@@ -1949,10 +2015,19 @@ fn host_without_port(host_hdr: &str) -> String {
     trimmed.split(':').next().unwrap_or("").to_ascii_lowercase()
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AuthRateEntry {
+    failures: u32,
+    banned_until: Option<Instant>,
+    last_seen: Instant,
+}
+
+const MAX_AUTH_RATE_LIMIT_ENTRIES: usize = 4096;
+
 struct AuthRateLimiter {
     max_failures: u32,
     ban_secs: u64,
-    entries: Mutex<HashMap<IpAddr, (u32, Option<Instant>)>>,
+    entries: Mutex<HashMap<IpAddr, AuthRateEntry>>,
 }
 
 impl AuthRateLimiter {
@@ -1974,8 +2049,8 @@ impl AuthRateLimiter {
         }
         let now = Instant::now();
         let mut guard = self.entries.lock().ok()?;
-        let (_, banned_until) = guard.get(&ip).copied()?;
-        match banned_until {
+        let entry = guard.get(&ip).copied()?;
+        match entry.banned_until {
             Some(until) if until > now => {
                 let rem = until.saturating_duration_since(now).as_secs().max(1);
                 Some(rem)
@@ -1996,20 +2071,41 @@ impl AuthRateLimiter {
         let Ok(mut guard) = self.entries.lock() else {
             return;
         };
-        if guard.len() >= 4096 && !guard.contains_key(&ip) {
-            guard.retain(|_, (_, until)| until.is_some_and(|u| u > now));
-            if guard.len() >= 4096 {
-                guard.clear();
+        if guard.len() >= MAX_AUTH_RATE_LIMIT_ENTRIES && !guard.contains_key(&ip) {
+            let stale_window = Duration::from_secs(self.ban_secs.max(60));
+            // 1. Purge expired bans and stale non-banned failure counters; never evict active bans.
+            guard.retain(|_, e| match e.banned_until {
+                Some(until) => until > now,
+                None => now.duration_since(e.last_seen) < stale_window,
+            });
+            // 2. If still at capacity, evict the single oldest non-banned entry; preserve active bans.
+            if guard.len() >= MAX_AUTH_RATE_LIMIT_ENTRIES {
+                if let Some(oldest_unbanned) = guard
+                    .iter()
+                    .filter(|(_, e)| e.banned_until.is_none_or(|u| u <= now))
+                    .min_by_key(|(_, e)| e.last_seen)
+                    .map(|(k, _)| *k)
+                {
+                    guard.remove(&oldest_unbanned);
+                } else {
+                    return;
+                }
             }
         }
-        let entry = guard.entry(ip).or_insert((0, None));
-        if entry.1.is_some_and(|u| u <= now) {
-            *entry = (0, None);
+        let entry = guard.entry(ip).or_insert(AuthRateEntry {
+            failures: 0,
+            banned_until: None,
+            last_seen: now,
+        });
+        if entry.banned_until.is_some_and(|u| u <= now) {
+            entry.failures = 0;
+            entry.banned_until = None;
         }
-        entry.0 = entry.0.saturating_add(1);
-        if entry.0 >= self.max_failures {
-            entry.0 = 0;
-            entry.1 = Some(now + Duration::from_secs(self.ban_secs));
+        entry.last_seen = now;
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= self.max_failures {
+            entry.failures = 0;
+            entry.banned_until = Some(now + Duration::from_secs(self.ban_secs));
         }
     }
 
@@ -2021,6 +2117,115 @@ impl AuthRateLimiter {
             guard.remove(&ip);
         }
     }
+}
+
+fn parse_host_and_port(host_hdr: &str, default_port: u16) -> Option<(String, u16)> {
+    let trimmed = host_hdr.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || c.is_control() || matches!(c, '/' | '@' | '?'))
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (inner, after) = rest.split_once(']')?;
+        let v6: std::net::Ipv6Addr = inner.parse().ok()?;
+        let port = if after.is_empty() {
+            default_port
+        } else {
+            let p_str = after.strip_prefix(':')?;
+            if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            p_str.parse::<u16>().ok().filter(|&p| p > 0)?
+        };
+        return Some((format!("[{v6}]"), port));
+    }
+    if trimmed.contains('[') || trimmed.contains(']') {
+        return None;
+    }
+    if let Some((host_part, port_str)) = trimmed.split_once(':') {
+        if host_part.is_empty()
+            || port_str.is_empty()
+            || port_str.contains(':')
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        return Some((host_part.to_ascii_lowercase(), port));
+    }
+    Some((trimmed.to_ascii_lowercase(), default_port))
+}
+
+fn expected_origin_scheme(
+    cfg: &WebConfig,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> &'static str {
+    let trusted_proxy = cfg.trusted_proxy_hops > 0
+        && peer_ip.is_some_and(|ip| monarr_core::net::canonicalize_ip(ip).is_loopback());
+    if trusted_proxy {
+        if let Some(proto) = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+        {
+            if proto.eq_ignore_ascii_case("https") {
+                return "https";
+            }
+            if proto.eq_ignore_ascii_case("http") {
+                return "http";
+            }
+        }
+    }
+    if cfg.cookie_secure {
+        "https"
+    } else {
+        "http"
+    }
+}
+
+fn is_same_origin_header(origin_hdr: &str, host_hdr: &str, expected_scheme: &str) -> bool {
+    if !matches!(expected_scheme, "http" | "https") {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(origin_hdr.trim()) else {
+        return false;
+    };
+    if !parsed.scheme().eq_ignore_ascii_case(expected_scheme) {
+        return false;
+    }
+    let Some(origin_host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let Some(origin_port) = parsed.port_or_known_default() else {
+        return false;
+    };
+    let default_port = if expected_scheme == "https" { 443 } else { 80 };
+    let Some((expected_host, expected_port)) = parse_host_and_port(host_hdr, default_port) else {
+        return false;
+    };
+    origin_host == expected_host && origin_port == expected_port
+}
+
+fn request_presented_auth_credential(headers: &HeaderMap, query: Option<&str>) -> bool {
+    if auth::extract_bearer_token(headers).is_some()
+        || auth::extract_session_cookie(headers).is_some()
+        || headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
+    query.is_some_and(|q| {
+        url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| {
+            matches!(k.as_ref(), "apikey" | "token" | "ticket") && !v.trim().is_empty()
+        })
+    })
 }
 
 fn is_allowed_host(cfg: &WebConfig, raw_host: &str) -> bool {
@@ -2090,20 +2295,22 @@ async fn local_lan_auth_middleware(
     // Always strip any client-supplied internal headers to prevent spoofing.
     req.headers_mut().remove(INTERNAL_LAN_BYPASS_HEADER);
     req.headers_mut().remove(INTERNAL_AUTH_FAILED_HEADER);
+    req.headers_mut().remove(auth::INTERNAL_SESSION_AUTH_HEADER);
 
-    let live_snapshot = if let Some(ref live) = live_web_cfg {
-        Some(live.read().await.clone())
+    let eff_cfg: Arc<WebConfig> = if let Some(ref live) = live_web_cfg {
+        Arc::new(live.read().await.clone())
     } else {
-        None
+        Arc::new(st.cfg.clone())
     };
-    let eff_cfg = live_snapshot.as_ref().unwrap_or(&st.cfg);
+    req.extensions_mut()
+        .insert(EffectiveWebConfig(Arc::clone(&eff_cfg)));
 
     if let Some(host_val) = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
     {
-        if !is_allowed_host(eff_cfg, host_val) {
+        if !is_allowed_host(&eff_cfg, host_val) {
             let mut resp = json_err(
                 StatusCode::FORBIDDEN,
                 "request Host header not permitted (DNS-rebinding guard)",
@@ -2114,13 +2321,16 @@ async fn local_lan_auth_middleware(
     }
 
     let limiter = req.extensions().get::<Arc<AuthRateLimiter>>().cloned();
-    let peer_ip = req
+    let peer_sa = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(sa)| sa.ip());
+        .map(|ConnectInfo(sa)| *sa);
+    let peer_ip = peer_sa.map(|sa| sa.ip());
+    let rate_limit_ip =
+        auth::resolve_request_client_ip(peer_sa, req.headers(), eff_cfg.trusted_proxy_hops);
 
-    if let (Some(ip), Some(ref l)) = (peer_ip, &limiter) {
-        if let Some(retry_after) = l.check_banned(ip) {
+    if let Some(ref l) = limiter {
+        if let Some(retry_after) = l.check_banned(rate_limit_ip) {
             let mut resp = json_err(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many failed authentication attempts; temporarily locked out",
@@ -2143,8 +2353,8 @@ async fn local_lan_auth_middleware(
         }
     }
 
-    // CSRF / CSWSH Origin check on browser state-mutating requests and WebSocket upgrades
-    // when an Origin header is sent (including GET upgrades with auth_bypass_local_lan).
+    // Strict full-origin (scheme + host + port) CSRF / CSWSH Origin check on browser
+    // state-mutating requests and WebSocket upgrades when an Origin header is sent.
     let is_ws_upgrade = req
         .headers()
         .get(header::UPGRADE)
@@ -2152,51 +2362,26 @@ async fn local_lan_auth_middleware(
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     if matches!(req.method().as_str(), "POST" | "PUT" | "PATCH" | "DELETE") || is_ws_upgrade {
         if let Some(origin_hdr) = req.headers().get(header::ORIGIN) {
-            let origin_host = origin_hdr
-                .to_str()
-                .ok()
-                .and_then(|s| url::Url::parse(s.trim()).ok())
-                .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-            let expected_host = req
-                .headers()
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .map(host_without_port)
-                .filter(|h| !h.is_empty());
-            match (origin_host, expected_host) {
-                (Some(oh), Some(eh)) if oh == eh => {}
-                _ => {
-                    let mut resp =
-                        json_err(StatusCode::FORBIDDEN, "cross-origin request blocked (CSRF)");
-                    apply_security_headers(&mut resp);
-                    return resp;
-                }
-            }
-        }
-    }
-
-    // Require auth on /media/* requests when auth_token is configured.
-    // Loopback (without proxy forwarding headers) or verified LAN bypass is permitted;
-    // missing peer_ip must never bypass auth.
-    if req.uri().path() == "/media" || req.uri().path().starts_with("/media/") {
-        let is_direct_loopback = peer_ip.is_some_and(|ip| ip.is_loopback())
-            && !has_proxy_forwarding_header(req.headers());
-        if !is_direct_loopback && !check_auth(eff_cfg, req.headers()) {
-            let query_tok = req.uri().query().and_then(|q| {
-                url::form_urlencoded::parse(q.as_bytes())
-                    .find(|(k, _)| k == "token")
-                    .map(|(_, v)| v.into_owned())
+            let exp_scheme = expected_origin_scheme(&eff_cfg, req.headers(), peer_ip);
+            let origin_ok = origin_hdr.to_str().ok().is_some_and(|origin_str| {
+                req.headers()
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|host_str| is_same_origin_header(origin_str, host_str, exp_scheme))
             });
-            if !check_ws_query_token(eff_cfg, query_tok.as_deref()) {
-                if let (Some(ip), Some(ref l)) = (peer_ip, &limiter) {
-                    l.record_failure(ip);
-                }
-                let mut resp = json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+            if !origin_ok {
+                let mut resp =
+                    json_err(StatusCode::FORBIDDEN, "cross-origin request blocked (CSRF)");
                 apply_security_headers(&mut resp);
                 return resp;
             }
         }
     }
+
+    let req_method = req.method().clone();
+    let req_path = req.uri().path().to_string();
+    let is_public_route = auth::is_public_unauth_route(&req_method, &req_path);
+    let presented_cred = request_presented_auth_credential(req.headers(), req.uri().query());
 
     let mut resp = next.run(req).await;
     // Check & strip handler-emitted x-monarr-auth-failed: 1 (e.g., Xtream Codes HTTP 200 auth:0)
@@ -2206,11 +2391,18 @@ async fn local_lan_auth_middleware(
         .remove(INTERNAL_AUTH_FAILED_HEADER)
         .and_then(|v| v.to_str().ok().map(|s| s.trim() == "1"))
         .unwrap_or(false);
-    if let (Some(ip), Some(ref l)) = (peer_ip, &limiter) {
+    let login_succeeded = req_method == axum::http::Method::POST
+        && req_path == "/api/v1/auth/login"
+        && resp.status().is_success()
+        && resp.headers().contains_key(header::SET_COOKIE);
+    let authenticated_success = resp.status().is_success()
+        && !handler_flagged_auth_failed
+        && (login_succeeded || (!is_public_route && presented_cred));
+    if let Some(ref l) = limiter {
         if handler_flagged_auth_failed || resp.status() == StatusCode::UNAUTHORIZED {
-            l.record_failure(ip);
-        } else if resp.status().is_success() {
-            l.record_success(ip);
+            l.record_failure(rate_limit_ip);
+        } else if authenticated_success {
+            l.record_success(rate_limit_ip);
         }
     }
     apply_security_headers(&mut resp);
@@ -2395,17 +2587,6 @@ async fn require_module_middleware(
     next.run(req).await
 }
 
-async fn require_any_module_middleware(
-    State((control, modules)): State<(Arc<dyn ControlPlane>, &'static [ModuleId])>,
-    req: axum::extract::Request,
-    next: Next,
-) -> Response {
-    if let Err(e) = control.require_any_module_enabled(modules).await {
-        return monarr_err_response(&e);
-    }
-    next.run(req).await
-}
-
 async fn prowlarr_gate_middleware(
     State(gate): State<CompatRouterGateState>,
     req: axum::extract::Request,
@@ -2463,13 +2644,85 @@ fn transfer_state_str(s: TransferState) -> &'static str {
     }
 }
 
-const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self'; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+fn parse_validated_csp_host(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.chars().any(|c| {
+            c.is_ascii_whitespace()
+                || c.is_control()
+                || matches!(c, ';' | ',' | '/' | '\\' | '?' | '#' | '@' | '%')
+        })
+    {
+        return None;
+    }
+    if raw.starts_with('[') {
+        let (bracketed_host, rest) = raw.split_once(']')?;
+        let host_with_brackets = format!("{bracketed_host}]");
+        let url::Host::Ipv6(v6) = url::Host::parse(&host_with_brackets).ok()? else {
+            return None;
+        };
+        if rest.is_empty() {
+            return Some(format!("[{v6}]"));
+        }
+        let port_str = rest.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        return Some(format!("[{v6}]:{port}"));
+    }
+    if raw.contains('[') || raw.contains(']') {
+        return None;
+    }
+    if let Some((host_part, port_str)) = raw.split_once(':') {
+        if host_part.is_empty()
+            || port_str.is_empty()
+            || host_part.contains(':')
+            || port_str.contains(':')
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        let parsed = url::Host::parse(host_part).ok()?;
+        if matches!(parsed, url::Host::Ipv6(_)) {
+            return None;
+        }
+        return Some(format!("{parsed}:{port}"));
+    }
+    let parsed = url::Host::parse(raw).ok()?;
+    if matches!(parsed, url::Host::Ipv6(_)) {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+fn build_csp_header_value(raw_host: Option<&str>, status: StatusCode) -> HeaderValue {
+    if status != StatusCode::FORBIDDEN {
+        if let Some(host) = raw_host.and_then(parse_validated_csp_host) {
+            let csp = format!(
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' ws://{host} wss://{host}; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+            );
+            if let Ok(hv) = HeaderValue::from_str(&csp) {
+                return hv;
+            }
+        }
+    }
+    HeaderValue::from_static(CONTENT_SECURITY_POLICY_VALUE)
+}
 
 async fn security_headers_middleware(req: axum::extract::Request, next: Next) -> Response {
+    let raw_host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let mut resp = next.run(req).await;
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         return resp;
     }
+    let csp_val = build_csp_header_value(raw_host.as_deref(), resp.status());
     let headers = resp.headers_mut();
     headers
         .entry(header::X_CONTENT_TYPE_OPTIONS)
@@ -2481,8 +2734,18 @@ async fn security_headers_middleware(req: axum::extract::Request, next: Next) ->
         .entry(header::REFERRER_POLICY)
         .or_insert_with(|| HeaderValue::from_static("no-referrer"));
     headers
+        .entry(header::HeaderName::from_static(
+            "cross-origin-opener-policy",
+        ))
+        .or_insert_with(|| HeaderValue::from_static("same-origin"));
+    headers
+        .entry(header::HeaderName::from_static(
+            "cross-origin-resource-policy",
+        ))
+        .or_insert_with(|| HeaderValue::from_static("same-origin"));
+    headers
         .entry(header::CONTENT_SECURITY_POLICY)
-        .or_insert_with(|| HeaderValue::from_static(CONTENT_SECURITY_POLICY_VALUE));
+        .or_insert(csp_val);
     resp
 }
 
@@ -2501,9 +2764,6 @@ impl CompatRouterGateState {
         let mut cfg = self.boot_cfg.clone();
         if let Ok(status) = self.control.status_json().await {
             if let Some(shims) = status.get("compat_shims").and_then(Value::as_object) {
-                if let Some(v) = shims.get("enable_qbit_compat").and_then(Value::as_bool) {
-                    cfg.enable_qbit_compat = v;
-                }
                 if let Some(v) = shims.get("enable_sonarr_compat").and_then(Value::as_bool) {
                     cfg.enable_sonarr_compat = v;
                 }
@@ -2532,24 +2792,61 @@ fn non_empty_secret(sec: &Option<SecretString>) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn check_torznab_cfg_key(cfg: &WebConfig, headers: &HeaderMap, query_apikey: Option<&str>) -> bool {
+#[derive(Clone, Copy)]
+pub(crate) struct TorznabGateVerified;
+
+async fn control_has_db_users(control: &Arc<dyn ControlPlane>) -> bool {
+    match control.seerr_auth_check().await {
+        Ok(v) => {
+            v.get("users_total")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 0)
+                || v.get("setup_required").and_then(Value::as_bool) == Some(false)
+        }
+        Err(e) if e.is_module_unavailable() => false,
+        Err(_) => true,
+    }
+}
+
+/// Unified fail-closed Torznab API key check shared by `torznab_gate_middleware`
+/// and `prowlarr_routes`.
+///
+/// When neither `torznab_api_key` nor `auth_token` is configured, fails closed unless
+/// `cfg.allow_unauthenticated_non_loopback` is true or the request arrives on a direct
+/// non-proxied loopback connection with zero DB users.
+pub(crate) async fn validate_torznab_api_key(
+    cfg: &WebConfig,
+    control: &Arc<dyn ControlPlane>,
+    headers: &HeaderMap,
+    query_apikey: Option<&str>,
+    connect_info: Option<SocketAddr>,
+) -> bool {
     let expected =
         non_empty_secret(&cfg.torznab_api_key).or_else(|| non_empty_secret(&cfg.auth_token));
-    let Some(expected) = expected else {
+    if let Some(expected) = expected {
+        let expected_sec = SecretString::new(expected.to_string());
+        if let Some(hdr) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+            if SecretString::new(hdr.trim().to_string()) == expected_sec {
+                return true;
+            }
+        }
+        if let Some(qk) = query_apikey {
+            if SecretString::new(qk.trim().to_string()) == expected_sec {
+                return true;
+            }
+        }
+        return false;
+    }
+    if cfg.allow_unauthenticated_non_loopback {
         return true;
-    };
-    let expected_sec = SecretString::new(expected.to_string());
-    if let Some(hdr) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-        if SecretString::new(hdr.trim().to_string()) == expected_sec {
-            return true;
-        }
     }
-    if let Some(qk) = query_apikey {
-        if SecretString::new(qk.trim().to_string()) == expected_sec {
-            return true;
-        }
+    let peer_ip = connect_info.map(|sa| monarr_core::net::canonicalize_ip(sa.ip()));
+    let direct_loopback =
+        peer_ip.is_some_and(|ip| ip.is_loopback()) && !has_proxy_forwarding_header(headers);
+    if !direct_loopback {
+        return false;
     }
-    false
+    !control_has_db_users(control).await
 }
 
 async fn torznab_gate_middleware(
@@ -2557,6 +2854,7 @@ async fn torznab_gate_middleware(
     mut req: axum::extract::Request,
     next: Next,
 ) -> Response {
+    req.extensions_mut().remove::<TorznabGateVerified>();
     let live_cfg = gate.resolve_web_config().await;
     if !live_cfg.enable_torznab_proxy {
         return StatusCode::NOT_FOUND.into_response();
@@ -2566,14 +2864,20 @@ async fn torznab_gate_middleware(
             .find(|(k, _)| k == "apikey")
             .map(|(_, v)| v.into_owned())
     });
-    if !check_torznab_cfg_key(&live_cfg, req.headers(), q_apikey.as_deref()) {
-        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<error code=\"100\" description=\"Incorrect user credentials\"/>";
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
-            body,
-        )
-            .into_response();
+    let connect_info = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(sa)| *sa);
+    if !validate_torznab_api_key(
+        &live_cfg,
+        &gate.control,
+        req.headers(),
+        q_apikey.as_deref(),
+        connect_info,
+    )
+    .await
+    {
+        return prowlarr_routes::torznab_unauth_xml();
     }
     if let Err(e) = gate
         .control
@@ -2582,27 +2886,7 @@ async fn torznab_gate_middleware(
     {
         return torznab_xml_unavailable_response(&e);
     }
-    if !check_torznab_cfg_key(&gate.boot_cfg, req.headers(), q_apikey.as_deref()) {
-        if let Some(boot_key) = non_empty_secret(&gate.boot_cfg.torznab_api_key)
-            .or_else(|| non_empty_secret(&gate.boot_cfg.auth_token))
-        {
-            if let Ok(hv) = HeaderValue::from_str(boot_key) {
-                req.headers_mut().insert("x-api-key", hv);
-            }
-        }
-    }
-    next.run(req).await
-}
-
-async fn qbit_gate_middleware(
-    State(gate): State<CompatRouterGateState>,
-    req: axum::extract::Request,
-    next: Next,
-) -> Response {
-    let live_cfg = gate.resolve_web_config().await;
-    if !live_cfg.enable_qbit_compat {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+    req.extensions_mut().insert(TorznabGateVerified);
     next.run(req).await
 }
 
@@ -2782,33 +3066,14 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/api/v1/search", get(api_search))
         .route("/api/v1/transfers", get(api_transfers_list))
         .route("/api/v1/transfers", post(api_transfer_add))
-        .route("/api/v1/transfers/limits", get(api_transfer_limits_get))
-        .route("/api/v1/transfers/limits", post(api_transfer_limits_set))
+        .route(
+            "/api/v1/transfers/limits",
+            get(api_transfer_limits_get)
+                .put(api_transfer_limits_set)
+                .post(api_transfer_limits_set),
+        )
         .route("/api/v1/transfers/routing", get(api_transfer_routing_get))
         .route("/api/v1/transfers/routing", post(api_transfer_routing_set))
-        .route("/api/v1/transfers/bt-telemetry", get(api_bt_telemetry))
-        .route(
-            "/api/v1/transfers/bt-telemetry/windows",
-            get(api_bt_telemetry_windows),
-        )
-        .route("/api/v1/transfers/bt-diagnose", get(api_bt_diagnose))
-        .route("/api/v1/transfers/bt-rl", post(api_bt_rl_control))
-        .route(
-            "/api/v1/transfers/bt-dials",
-            get(api_bt_dials_get).post(api_bt_dials_patch),
-        )
-        .route(
-            "/api/v1/transfers/bt-dials/commit",
-            post(api_bt_dials_commit),
-        )
-        .route(
-            "/api/v1/transfers/bt-dials/rollback",
-            post(api_bt_dials_rollback),
-        )
-        .route(
-            "/api/v1/transfers/bt-strict-mode",
-            post(api_bt_strict_mode_set),
-        )
         .route("/api/v1/transfers/migrate", post(api_transfer_migrate))
         .route("/api/v1/transfers/ban-peers", post(api_transfer_ban_peers))
         .route("/api/v1/transfers/{hash}", get(api_transfer_inspect))
@@ -3261,7 +3526,16 @@ fn build_router_with_telemetry_live_config_and_livetv(
             post(api_web_errors_dismiss),
         )
         .route("/api/v1/mcp/audit", get(api_mcp_audit_list))
-        .route("/mcp", post(mcp_http_handler))
+        .route(
+            "/mcp",
+            post(mcp_http_handler).layer(axum::extract::DefaultBodyLimit::max(
+                state
+                    .mcp
+                    .as_ref()
+                    .map(|m| m.max_message_bytes())
+                    .unwrap_or(24 * 1024 * 1024),
+            )),
+        )
         .with_state(state.clone());
 
     let compat_gate = CompatRouterGateState {
@@ -3269,13 +3543,9 @@ fn build_router_with_telemetry_live_config_and_livetv(
         control: Arc::clone(&state.control),
         live_web_cfg: live_web_cfg.clone(),
     };
-    let qbit_bridge = Arc::new(qbit_bridge::ControlPlaneQbitBridge::new(Arc::clone(
-        &state.control,
-    )));
-    const QBIT_REQUIRED_MODULES: &[ModuleId] = &[ModuleId::BtExternal, ModuleId::BtNative];
     app = app
         .merge(auth::router().with_state(state.clone()))
-        .merge(qbit_bridge::router().with_state(state.clone()))
+        .merge(transfer_ops::router().with_state(state.clone()))
         .merge(prowlarr_routes::indexer_parity_router().with_state(state.clone()))
         .merge(
             prowlarr_routes::prowlarr_router()
@@ -3293,19 +3563,6 @@ fn build_router_with_telemetry_live_config_and_livetv(
                 .layer(middleware::from_fn_with_state(
                     compat_gate.clone(),
                     torznab_gate_middleware,
-                )),
-        )
-        .nest(
-            "/qbit",
-            qbit_compat::router_with_bridge(Some(qbit_bridge))
-                .with_state(state.clone())
-                .layer(middleware::from_fn_with_state(
-                    (Arc::clone(&state.control), QBIT_REQUIRED_MODULES),
-                    require_any_module_middleware,
-                ))
-                .layer(middleware::from_fn_with_state(
-                    compat_gate.clone(),
-                    qbit_gate_middleware,
                 )),
         )
         .nest(
@@ -3385,10 +3642,8 @@ fn build_router_with_telemetry_live_config_and_livetv(
     }
 
     let read_cache = Arc::new(WebReadCache::new());
-    let bt_telemetry_cache = Arc::new(BtTelemetryCache::new());
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let reaper_cache = Arc::clone(&read_cache);
-        let reaper_bt = Arc::clone(&bt_telemetry_cache);
         handle.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3398,7 +3653,6 @@ fn build_router_with_telemetry_live_config_and_livetv(
                         _ = tok.cancelled() => break,
                         _ = interval.tick() => {
                             reaper_cache.prune_expired().await;
-                            reaper_bt.prune_expired().await;
                         }
                     }
                 }
@@ -3406,7 +3660,6 @@ fn build_router_with_telemetry_live_config_and_livetv(
                 loop {
                     interval.tick().await;
                     reaper_cache.prune_expired().await;
-                    reaper_bt.prune_expired().await;
                 }
             }
         });
@@ -3415,23 +3668,26 @@ fn build_router_with_telemetry_live_config_and_livetv(
         layer_state.cfg.auth_max_failures,
         layer_state.cfg.auth_ban_secs,
     ));
+    let auth_ip_limiter = Arc::new(auth::AuthIpLimiter::new());
+    let ws_tickets = Arc::new(auth::WsTicketStore::new());
     let tel_state = (
         Arc::clone(&web_tel),
         layer_state.cfg.clone(),
         live_web_cfg.clone(),
     );
     app.layer(Extension(read_cache))
-        .layer(Extension(bt_telemetry_cache))
         .layer(Extension(Arc::clone(&web_tel)))
         .layer(middleware::from_fn_with_state(
             layer_state.clone(),
             auth::session_rbac_middleware,
         ))
+        .layer(Extension(ws_tickets))
         .layer(middleware::from_fn_with_state(
             (layer_state, live_web_cfg),
             local_lan_auth_middleware,
         ))
         .layer(Extension(auth_limiter))
+        .layer(Extension(auth_ip_limiter))
         .layer(middleware::from_fn_with_state(
             tel_state,
             web_telemetry_middleware,
@@ -3506,7 +3762,7 @@ async fn api_web_errors_config(
     let url = format!("{}/v1/config", resolved_assistant_url(&st.cfg));
     let enabled = body.auto_remediate_enabled;
     tokio::spawn(async move {
-        let _ = proxy_json_post(url, json!({ "auto_triage_enabled": enabled }), 5).await;
+        let _ = assistant_json_post(url, json!({ "auto_triage_enabled": enabled }), 5).await;
     });
     Json(tel.errors_snapshot()).into_response()
 }
@@ -3550,8 +3806,56 @@ async fn api_web_errors_dismiss(
     Json(tel.errors_snapshot()).into_response()
 }
 
-async fn healthz() -> impl IntoResponse {
-    Json(json!({ "status": "ok", "service": "monarr" }))
+async fn healthz(
+    State(st): State<WebAppState>,
+    Extension(read_cache): Extension<Arc<WebReadCache>>,
+) -> Response {
+    match tokio::time::timeout(Duration::from_secs(2), read_cache.get_status_json(&st)).await {
+        Ok(Ok(bytes)) => {
+            let db_unknown = serde_json::from_slice::<Value>(bytes.as_ref())
+                .ok()
+                .and_then(|v| {
+                    v.get("db_journal_mode")
+                        .and_then(Value::as_str)
+                        .map(|m| m.eq_ignore_ascii_case("unknown"))
+                })
+                .unwrap_or(false);
+            if db_unknown {
+                read_cache.invalidate_status().await;
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "status": "unhealthy",
+                        "service": "monarr",
+                        "error": "database unavailable",
+                    })),
+                )
+                    .into_response();
+            }
+            Json(json!({ "status": "ok", "service": "monarr" })).into_response()
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "healthz control plane probe failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "status": "unhealthy",
+                    "service": "monarr",
+                    "error": "control plane unavailable",
+                })),
+            )
+                .into_response()
+        }
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "unhealthy",
+                "service": "monarr",
+                "error": "control plane health probe timed out",
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn favicon_svg() -> Response {
@@ -3583,8 +3887,16 @@ async fn manifest_webmanifest() -> Response {
         .into_response()
 }
 
-async fn index_html(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !st.cfg.enable_ui {
+async fn index_html(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
+    headers: HeaderMap,
+) -> Response {
+    let eff_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if !eff_cfg.enable_ui {
         return (StatusCode::NOT_FOUND, Html("UI disabled".to_string())).into_response();
     }
     assets::serve_precompressed_asset(
@@ -3741,39 +4053,9 @@ fn validate_outbound_service_url(field: &str, val: &Value) -> std::result::Resul
     if trimmed.is_empty() {
         return Ok(());
     }
-    let parsed = url::Url::parse(trimmed)
-        .map_err(|_| format!("{field} must be a valid http:// or https:// URL"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!("{field} must use http:// or https:// scheme"));
-    }
-    match parsed.host() {
-        Some(url::Host::Ipv4(ip)) => {
-            if ip.is_link_local() || ip.is_unspecified() {
-                return Err(format!(
-                    "{field} cannot target link-local or unspecified IP"
-                ));
-            }
-        }
-        Some(url::Host::Ipv6(ip)) => {
-            let is_link_local_v6 = (ip.segments()[0] & 0xffc0) == 0xfe80;
-            let mapped_blocked = ip
-                .to_ipv4_mapped()
-                .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified());
-            if ip.is_unspecified() || is_link_local_v6 || mapped_blocked {
-                return Err(format!(
-                    "{field} cannot target link-local or unspecified IP"
-                ));
-            }
-        }
-        Some(url::Host::Domain(dom)) => {
-            let dl = dom.to_ascii_lowercase();
-            if dl.starts_with("169.254.") || dl == "metadata.google.internal" {
-                return Err(format!("{field} cannot target metadata host"));
-            }
-        }
-        None => return Err(format!("{field} must include a host")),
-    }
-    Ok(())
+    validate_http_url_with_policy(trimmed, IpScopePolicy::AllowPrivateButBlockMetadata)
+        .map(|_| ())
+        .map_err(|e| format!("{field}: {e}"))
 }
 
 fn validate_config_patch_urls(patch: &Value) -> std::result::Result<(), String> {
@@ -3948,10 +4230,17 @@ async fn api_transfers_list(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
+    let instance_needle = p
+        .instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
     let has_filters = q_needle.is_some()
         || cat_needle.is_some()
         || tag_needle.is_some()
-        || state_needle.is_some();
+        || state_needle.is_some()
+        || instance_needle.is_some();
     let has_paging = p.offset.is_some() || p.limit.is_some();
 
     if !has_filters && !has_paging {
@@ -3995,6 +4284,11 @@ async fn api_transfers_list(
             }
             if let Some(ref st_f) = state_needle {
                 if transfer_state_str(t.state) != st_f {
+                    return false;
+                }
+            }
+            if let Some(ref inst_f) = instance_needle {
+                if t.instance_id.to_ascii_lowercase() != *inst_f {
                     return false;
                 }
             }
@@ -4058,34 +4352,163 @@ async fn api_transfer_add(
                 );
             }
         }
+    } else if let Some(b64) = body.nzb_base64 {
+        match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim()) {
+            Ok(bytes) => TransferSource::NzbBytes(bytes),
+            Err(e) => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid 'nzb_base64': {e}"),
+                );
+            }
+        }
     } else if let Some(magnet) = body.magnet {
         TransferSource::Magnet(magnet)
     } else {
         return json_err(
             StatusCode::BAD_REQUEST,
-            "missing 'magnet' or 'torrent_base64'",
+            "missing 'magnet', 'torrent_base64', or 'nzb_base64'",
         );
     };
-    match st
-        .control
-        .add_transfer(AddTransferRequest {
-            source,
-            save_path: None,
-            category: body.category,
-            tags: vec!["web".into()],
-            paused: body.paused.unwrap_or(false),
-            skip_hash_check: false,
-            preferred_backend: body.preferred_backend,
-            tracker_hint: body.tracker_hint,
-            auto_tmm: None,
-            content_layout: None,
-            preferred_backend_name: None,
-            initial_file_priorities: None,
-            ratio_limit: None,
-            seeding_time_limit_mins: None,
-        })
-        .await
-    {
+
+    let parse_opt_path = |raw: Option<String>,
+                          field: &str|
+     -> std::result::Result<Option<std::path::PathBuf>, Response> {
+        let Some(val) = raw else { return Ok(None) };
+        if val.contains('\0') {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!("'{field}' contains forbidden NUL byte"),
+            ));
+        }
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if trimmed.chars().any(|c| c.is_control()) {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!("'{field}' contains forbidden control characters"),
+            ));
+        }
+        if std::path::Path::new(trimmed)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!("'{field}' cannot contain '..' traversal segments"),
+            ));
+        }
+        Ok(Some(std::path::PathBuf::from(trimmed)))
+    };
+
+    let save_path = match parse_opt_path(body.save_path, "save_path") {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let download_path = match parse_opt_path(body.download_path, "download_path") {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let content_layout = match body.content_layout.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => match monarr_core::TransferContentLayout::parse(raw) {
+            Some(cl) => Some(cl),
+            None => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "invalid 'content_layout' '{raw}'; expected Original, Subfolder, or NoSubfolder"
+                    ),
+                );
+            }
+        },
+        _ => None,
+    };
+    let tags = match body.tags {
+        Some(Value::Array(arr)) => arr
+            .into_iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        Some(Value::Null) | None => vec!["web".into()],
+        Some(_) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "'tags' must be an array of strings or comma-separated string",
+            );
+        }
+    };
+    let clean_opt =
+        |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let share_limits_mode = match clean_opt(body.share_limits_mode) {
+        Some(m) if monarr_core::is_valid_share_limits_mode(&m) => Some(m),
+        Some(m) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "invalid 'share_limits_mode' '{m}'; expected Default, MatchAny, or MatchAll"
+                ),
+            );
+        }
+        None => None,
+    };
+    let share_limit_action = match clean_opt(body.share_limit_action) {
+        Some(a) if monarr_core::is_valid_share_limit_action(&a) => Some(a),
+        Some(a) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "invalid 'share_limit_action' '{a}'; expected Default, Stop, Remove, RemoveWithContent, or EnableSuperSeeding"
+                ),
+            );
+        }
+        None => None,
+    };
+    let add_opts = monarr_core::QbitAddOptions {
+        share_limits_mode,
+        forced: body.forced,
+        downloader: clean_opt(body.downloader),
+    };
+    let req = AddTransferRequest {
+        source,
+        save_path,
+        category: clean_opt(body.category),
+        tags,
+        paused: body.paused.unwrap_or(false),
+        skip_hash_check: body.skip_hash_check.unwrap_or(false),
+        preferred_backend: body.preferred_backend,
+        tracker_hint: clean_opt(body.tracker_hint),
+        auto_tmm: body.auto_tmm,
+        content_layout,
+        preferred_backend_name: clean_opt(body.preferred_backend_name),
+        initial_file_priorities: body.initial_file_priorities,
+        ratio_limit: body.ratio_limit,
+        seeding_time_limit_mins: body.seeding_time_limit_mins,
+        download_path,
+        use_download_path: body.use_download_path,
+        stop_condition: clean_opt(body.stop_condition),
+        sequential_download: body.sequential_download,
+        first_last_piece_prio: body.first_last_piece_prio,
+        inactive_seeding_time_limit_mins: body.inactive_seeding_time_limit_mins,
+        share_limit_action,
+        dl_limit_bps: body.dl_limit_bps,
+        up_limit_bps: body.up_limit_bps,
+        rename: clean_opt(body.rename),
+        add_to_top_of_queue: body.add_to_top_of_queue,
+        instance_id: clean_opt(body.instance_id),
+    };
+    let add_res = if add_opts != monarr_core::QbitAddOptions::default() {
+        st.control.add_transfer_with_options(req, add_opts).await
+    } else {
+        st.control.add_transfer(req).await
+    };
+    match add_res {
         Ok(info) => {
             cache.invalidate_transfers().await;
             (StatusCode::CREATED, Json(info)).into_response()
@@ -4133,6 +4556,9 @@ async fn api_transfer_inspect(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    if hash.starts_with("bt-") {
+        return transfer_ops::native_bt_gone_response();
+    }
     match st.control.inspect_transfer(&hash).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => monarr_err_response(&e),
@@ -4141,6 +4567,7 @@ async fn api_transfer_inspect(
 
 async fn api_transfer_tune(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(hash): AxumPath<String>,
     Json(patch): Json<Value>,
@@ -4149,13 +4576,17 @@ async fn api_transfer_tune(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.tune_transfer(&hash, patch).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_transfers().await;
+            Json(v).into_response()
+        }
         Err(e) => monarr_err_response(&e),
     }
 }
 
 async fn api_transfer_location(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(hash): AxumPath<String>,
     Json(body): Json<Value>,
@@ -4171,13 +4602,17 @@ async fn api_transfer_location(
         return json_err(StatusCode::BAD_REQUEST, "missing 'location'");
     };
     match st.control.set_transfer_location(&hash, path).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_transfers().await;
+            Json(v).into_response()
+        }
         Err(e) => monarr_err_response(&e),
     }
 }
 
 async fn api_transfer_file_priority(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(hash): AxumPath<String>,
     Json(body): Json<Value>,
@@ -4201,13 +4636,17 @@ async fn api_transfer_file_priority(
         .set_transfer_file_priority(&hash, file_ids, prio)
         .await
     {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_transfers().await;
+            Json(v).into_response()
+        }
         Err(e) => monarr_err_response(&e),
     }
 }
 
 async fn api_transfer_bindings(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(hash): AxumPath<String>,
     Json(body): Json<Value>,
@@ -4216,7 +4655,10 @@ async fn api_transfer_bindings(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.bind_transfer_files(&hash, body).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_transfers().await;
+            Json(v).into_response()
+        }
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -4251,15 +4693,60 @@ async fn api_library_node_priority(
 
 async fn api_transfer_trackers(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(hash): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let Some(obj) = body.as_object_mut() else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "tracker edit payload must be a JSON object",
+        );
+    };
+    let validate_tier = |val: &Value, field: &str| -> std::result::Result<Option<i32>, Response> {
+        if val.is_null() {
+            return Ok(None);
+        }
+        let Some(raw) = val.as_i64() else {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!("'{field}' must be a non-negative integer"),
+            ));
+        };
+        if raw < 0 || raw > i64::from(i32::MAX) {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!("'{field}' must be between 0 and {}", i32::MAX),
+            ));
+        }
+        Ok(Some(raw as i32))
+    };
+    let top_tier = match obj.get("tier") {
+        Some(v) => match validate_tier(v, "tier") {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
+    if let Some(replace_obj) = obj.get_mut("replace").and_then(Value::as_object_mut) {
+        if let Some(v) = replace_obj.get("tier") {
+            if let Err(resp) = validate_tier(v, "replace.tier") {
+                return resp;
+            }
+        } else if let Some(t) = top_tier {
+            replace_obj.insert("tier".to_string(), json!(t));
+        }
+    }
     match st.control.edit_transfer_trackers(&hash, body).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(mut v) => {
+            cache.invalidate_transfers().await;
+            monarr_core::secret::redact_json_secrets(&mut v);
+            Json(v).into_response()
+        }
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -4282,26 +4769,99 @@ async fn api_transfer_ban_peers(
     }
 }
 
-async fn api_transfer_limits_get(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+fn is_router_no_limits_backend_err(e: &MonarrError) -> bool {
+    matches!(
+        e,
+        MonarrError::Transfer { backend, message }
+            if backend == "router"
+                && message.contains("no transfer backend supports global speed limits")
+    )
+}
+
+async fn api_transfer_limits_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<transfer_ops::InstanceQuery>,
+) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.transfer_global_limits(None).await {
+    let instance_id = q
+        .instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match st
+        .control
+        .transfer_global_limits_for_instance(instance_id, None)
+        .await
+    {
         Ok(v) => Json(v).into_response(),
+        Err(e) if instance_id.is_none() && is_router_no_limits_backend_err(&e) => {
+            // Only degrade cleanly to 200 {supported: false} when no limits-capable
+            // backend (qBittorrent) is registered (e.g. fresh zero-client install or
+            // Usenet-only setup). Preserve 502 when a configured qBit backend is down.
+            let no_limits_backend_configured = st
+                .control
+                .transfer_routing_status()
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("registered_backends")
+                        .and_then(Value::as_array)
+                        .cloned()
+                })
+                .is_some_and(|backends| {
+                    !backends.iter().any(|b| {
+                        b.as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("qbittorrent"))
+                    })
+                });
+            if no_limits_backend_configured {
+                Json(json!({
+                    "supported": false,
+                    "instance_id": "",
+                    "download_limit_bps": 0,
+                    "upload_limit_bps": 0,
+                    "alt_speed_enabled": false,
+                    "current_dl_rate_bps": 0,
+                    "current_ul_rate_bps": 0,
+                }))
+                .into_response()
+            } else {
+                monarr_err_response(&e)
+            }
+        }
         Err(e) => monarr_err_response(&e),
     }
 }
 
 async fn api_transfer_limits_set(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
+    Query(q): Query<transfer_ops::InstanceQuery>,
     Json(body): Json<Value>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.transfer_global_limits(Some(body)).await {
-        Ok(v) => Json(v).into_response(),
+    let instance_id = q
+        .instance_id
+        .as_deref()
+        .or_else(|| body.get("instance_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    match st
+        .control
+        .transfer_global_limits_for_instance(instance_id.as_deref(), Some(body))
+        .await
+    {
+        Ok(v) => {
+            cache.invalidate_transfers().await;
+            Json(v).into_response()
+        }
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -4316,113 +4876,6 @@ async fn api_transfer_routing_get(State(st): State<WebAppState>, headers: Header
     }
 }
 
-/// Short-TTL single-flight cache for `GET /api/v1/transfers/bt-telemetry` and `/api/v1/metrics`.
-pub(crate) struct BtTelemetryCache {
-    slot: SingleFlightCache<Value>,
-}
-
-impl BtTelemetryCache {
-    pub(crate) fn new() -> Self {
-        Self {
-            slot: SingleFlightCache::new(Duration::from_secs(2)),
-        }
-    }
-
-    pub(crate) async fn get_or_fetch(&self, st: &WebAppState) -> Result<Arc<Value>> {
-        self.slot
-            .get_or_fetch(|| async { st.control.bt_native_telemetry().await })
-            .await
-    }
-
-    pub(crate) async fn invalidate(&self) {
-        self.slot.invalidate().await;
-    }
-
-    pub(crate) async fn prune_expired(&self) {
-        let _ = self.slot.prune_if_expired(Duration::from_secs(10)).await;
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct BtTelemetryQuery {
-    include_torrents: Option<bool>,
-    limit: Option<usize>,
-    offset: Option<usize>,
-}
-
-async fn api_bt_telemetry(
-    State(st): State<WebAppState>,
-    Extension(bt_cache): Extension<Arc<BtTelemetryCache>>,
-    Query(q): Query<BtTelemetryQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    let cached = match bt_cache.get_or_fetch(&st).await {
-        Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
-    };
-    if q.include_torrents.is_none() && q.limit.is_none() && q.offset.is_none() {
-        return Json(cached.as_ref().clone()).into_response();
-    }
-    let mut out = cached.as_ref().clone();
-    if let Some(obj) = out.as_object_mut() {
-        let include_torrents = q.include_torrents.unwrap_or(true);
-        if let Some(Value::Array(torrents)) = obj.remove("torrents") {
-            let total = torrents.len();
-            obj.insert("torrents_total".into(), json!(total));
-            obj.insert("torrents_included".into(), json!(include_torrents));
-            if include_torrents {
-                let offset = q.offset.unwrap_or(0);
-                let limit = q.limit.map(|l| l.min(250)).unwrap_or(total);
-                let page: Vec<Value> = torrents.into_iter().skip(offset).take(limit).collect();
-                obj.insert("torrents_returned".into(), json!(page.len()));
-                obj.insert("limit".into(), json!(limit));
-                obj.insert("offset".into(), json!(offset));
-                obj.insert("torrents".into(), Value::Array(page));
-            } else {
-                obj.insert("torrents_returned".into(), json!(0));
-            }
-        }
-    }
-    Json(out).into_response()
-}
-
-async fn api_bt_telemetry_windows(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    match st.control.bt_native_telemetry_windows().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => monarr_err_response(&e),
-    }
-}
-
-async fn api_bt_diagnose(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    match st.control.bt_native_diagnose().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => monarr_err_response(&e),
-    }
-}
-
-async fn api_bt_rl_control(
-    State(st): State<WebAppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    match st.control.bt_native_rl_control(body).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => monarr_err_response(&e),
-    }
-}
-
 async fn api_transfer_diagnose(
     State(st): State<WebAppState>,
     AxumPath(hash): AxumPath<String>,
@@ -4431,7 +4884,7 @@ async fn api_transfer_diagnose(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.bt_native_diagnose_torrent(&hash).await {
+    match st.control.diagnose_transfer(&hash).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => monarr_err_response(&e),
     }
@@ -4440,7 +4893,6 @@ async fn api_transfer_diagnose(
 async fn api_metrics(
     State(st): State<WebAppState>,
     Extension(read_cache): Extension<Arc<WebReadCache>>,
-    Extension(bt_cache): Extension<Arc<BtTelemetryCache>>,
     Extension(web_tel): Extension<Arc<WebTelemetryState>>,
     headers: HeaderMap,
 ) -> Response {
@@ -4448,12 +4900,7 @@ async fn api_metrics(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let transfers = read_cache.get_transfers(&st).await.ok();
-    let bt_telem = bt_cache.get_or_fetch(&st).await.ok();
-    let body = render_openmetrics(
-        transfers.as_deref().map(|v| v.as_slice()),
-        bt_telem.as_deref(),
-        &web_tel,
-    );
+    let body = render_openmetrics(transfers.as_deref().map(|v| v.as_slice()), &web_tel);
     (
         StatusCode::OK,
         [(
@@ -4465,11 +4912,7 @@ async fn api_metrics(
         .into_response()
 }
 
-fn render_openmetrics(
-    transfers: Option<&[TransferInfo]>,
-    bt_telem: Option<&Value>,
-    web_tel: &WebTelemetryState,
-) -> String {
+fn render_openmetrics(transfers: Option<&[TransferInfo]>, web_tel: &WebTelemetryState) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::with_capacity(4096);
@@ -4589,409 +5032,8 @@ fn render_openmetrics(
         "monarr_transfers_upload_rate_bytes_per_sec {ul_rate_sum}"
     );
 
-    if let Some(bt) = bt_telem {
-        let u64_at = |obj: Option<&Value>, key: &str| -> u64 {
-            obj.and_then(|v| v.get(key))
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-        };
-        let bool_at = |obj: Option<&Value>, key: &str| -> u64 {
-            u64::from(
-                obj.and_then(|v| v.get(key))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            )
-        };
-        let root = Some(bt);
-        let counters = bt.get("counters");
-        let disk_cache = bt.get("disk_cache");
-        let compliance = bt.get("compliance_audit");
-        let host_mem = bt.get("host_memory");
-
-        let gauges: [(&str, &str, u64); 17] = [
-            (
-                "monarr_bt_uptime_seconds",
-                "Native BitTorrent engine uptime in seconds.",
-                u64_at(root, "uptime_secs"),
-            ),
-            (
-                "monarr_bt_tuning_epoch",
-                "Current native BitTorrent dial tuning epoch.",
-                u64_at(root, "tuning_epoch"),
-            ),
-            (
-                "monarr_bt_listener_running",
-                "Whether the native BitTorrent TCP/uTP listener is active (1=yes, 0=no).",
-                bool_at(root, "listener_running"),
-            ),
-            (
-                "monarr_bt_strict_private_mode_active",
-                "Whether strict private-tracker kill-switch mode is active (1=yes, 0=no).",
-                bool_at(root, "strict_private_mode_active"),
-            ),
-            (
-                "monarr_bt_dht_socket_running",
-                "Whether the public DHT UDP socket is running (1=yes, 0=no).",
-                bool_at(root, "dht_socket_running"),
-            ),
-            (
-                "monarr_bt_active_torrents",
-                "Total active torrents tracked by native_bt.",
-                u64_at(root, "active_torrents"),
-            ),
-            (
-                "monarr_bt_downloading_torrents",
-                "Active downloading torrents in native_bt.",
-                u64_at(root, "downloading_torrents"),
-            ),
-            (
-                "monarr_bt_seeding_torrents",
-                "Active seeding torrents in native_bt.",
-                u64_at(root, "seeding_torrents"),
-            ),
-            (
-                "monarr_bt_connected_peers",
-                "Total connected peers across all native_bt torrents.",
-                u64_at(root, "connected_peers_total"),
-            ),
-            (
-                "monarr_bt_global_active_peers",
-                "Global active peer slots in native_bt.",
-                u64_at(root, "global_active_peers"),
-            ),
-            (
-                "monarr_bt_banned_ips",
-                "Currently banned peer IPs in native_bt.",
-                u64_at(root, "banned_ips_count"),
-            ),
-            (
-                "monarr_bt_process_rss_bytes",
-                "Resident set size (RSS) of the Monarr process in bytes.",
-                u64_at(root, "process_rss_bytes"),
-            ),
-            (
-                "monarr_bt_disk_cache_used_bytes",
-                "Current native_bt disk cache bytes in use.",
-                u64_at(disk_cache, "used_bytes"),
-            ),
-            (
-                "monarr_bt_disk_cache_max_bytes",
-                "Maximum native_bt disk cache capacity in bytes.",
-                u64_at(disk_cache, "max_bytes"),
-            ),
-            (
-                "monarr_bt_disk_cache_entries",
-                "Cached piece entries in native_bt disk cache.",
-                u64_at(disk_cache, "entry_count"),
-            ),
-            (
-                "monarr_bt_write_queue_pending_bytes",
-                "Pending disk write queue bytes in native_bt.",
-                u64_at(counters, "write_queue_pending_bytes"),
-            ),
-            (
-                "monarr_bt_compliance_overall",
-                "Overall BEP-27/private-tracker compliance audit state (1=compliant, 0=violation).",
-                bool_at(compliance, "overall_compliant"),
-            ),
-        ];
-        for (name, help, val) in gauges {
-            let _ = writeln!(out, "# HELP {name} {help}");
-            let _ = writeln!(out, "# TYPE {name} gauge");
-            let _ = writeln!(out, "{name} {val}");
-        }
-
-        let pressure = host_mem
-            .and_then(|h| h.get("pressure_level"))
-            .and_then(Value::as_str)
-            .unwrap_or("normal")
-            .to_ascii_lowercase();
-        let _ = writeln!(
-            out,
-            "# HELP monarr_bt_memory_pressure_level Active host memory pressure level indicator (1=active)."
-        );
-        let _ = writeln!(out, "# TYPE monarr_bt_memory_pressure_level gauge");
-        for lvl in ["normal", "elevated", "high", "critical"] {
-            let active = u64::from(pressure == lvl);
-            let _ = writeln!(
-                out,
-                "monarr_bt_memory_pressure_level{{level=\"{lvl}\"}} {active}"
-            );
-        }
-
-        let bt_counters: [(&str, &str, u64); 38] = [
-            (
-                "monarr_bt_verified_downloaded_bytes_total",
-                "Total hash-verified bytes downloaded.",
-                u64_at(counters, "total_verified_downloaded_bytes"),
-            ),
-            (
-                "monarr_bt_flushed_uploaded_bytes_total",
-                "Total uploaded bytes flushed to peers.",
-                u64_at(counters, "total_flushed_uploaded_bytes"),
-            ),
-            (
-                "monarr_bt_wire_rx_bytes_total",
-                "Total wire bytes received.",
-                u64_at(counters, "total_wire_rx_bytes"),
-            ),
-            (
-                "monarr_bt_wire_tx_bytes_total",
-                "Total wire bytes transmitted.",
-                u64_at(counters, "total_wire_tx_bytes"),
-            ),
-            (
-                "monarr_bt_duplicate_block_bytes_total",
-                "Duplicate block bytes discarded.",
-                u64_at(counters, "total_duplicate_block_bytes"),
-            ),
-            (
-                "monarr_bt_corrupt_pieces_total",
-                "Pieces failing SHA-1/SHA-256 verification.",
-                u64_at(counters, "total_corrupt_pieces"),
-            ),
-            (
-                "monarr_bt_corrupt_bytes_total",
-                "Bytes discarded due to corrupt pieces.",
-                u64_at(counters, "total_corrupt_bytes"),
-            ),
-            (
-                "monarr_bt_pieces_verified_total",
-                "Total pieces verified successfully.",
-                u64_at(counters, "total_pieces_verified"),
-            ),
-            (
-                "monarr_bt_pieces_served_total",
-                "Total pieces served to peers.",
-                u64_at(counters, "total_pieces_served"),
-            ),
-            (
-                "monarr_bt_disk_cache_hits_total",
-                "Disk cache read hits.",
-                u64_at(disk_cache, "hits"),
-            ),
-            (
-                "monarr_bt_disk_cache_misses_total",
-                "Disk cache read misses.",
-                u64_at(disk_cache, "misses"),
-            ),
-            (
-                "monarr_bt_disk_read_errors_total",
-                "Disk read I/O errors.",
-                u64_at(counters, "total_disk_read_errors"),
-            ),
-            (
-                "monarr_bt_disk_write_errors_total",
-                "Disk write I/O errors.",
-                u64_at(counters, "total_disk_write_errors"),
-            ),
-            (
-                "monarr_bt_disk_fault_stops_total",
-                "Torrents auto-stopped due to disk faults.",
-                u64_at(counters, "disk_fault_stops"),
-            ),
-            (
-                "monarr_bt_disk_fault_recoveries_total",
-                "Torrents recovered from disk faults.",
-                u64_at(counters, "disk_fault_recoveries"),
-            ),
-            (
-                "monarr_bt_inbound_connections_accepted_total",
-                "Inbound peer connections accepted.",
-                u64_at(counters, "inbound_connections_accepted"),
-            ),
-            (
-                "monarr_bt_inbound_connections_rejected_banned_total",
-                "Inbound peer connections rejected due to IP ban.",
-                u64_at(counters, "inbound_connections_rejected_banned"),
-            ),
-            (
-                "monarr_bt_inbound_connections_rejected_cap_total",
-                "Inbound peer connections rejected due to peer cap.",
-                u64_at(counters, "inbound_connections_rejected_cap"),
-            ),
-            (
-                "monarr_bt_outbound_dials_attempted_total",
-                "Outbound peer dial attempts.",
-                u64_at(counters, "outbound_dials_attempted"),
-            ),
-            (
-                "monarr_bt_outbound_dials_succeeded_total",
-                "Outbound peer dial successes.",
-                u64_at(counters, "outbound_dials_succeeded"),
-            ),
-            (
-                "monarr_bt_outbound_dials_failed_total",
-                "Outbound peer dial failures.",
-                u64_at(counters, "outbound_dials_failed"),
-            ),
-            (
-                "monarr_bt_handshake_failures_total",
-                "Peer handshake failures.",
-                u64_at(counters, "handshake_failures"),
-            ),
-            (
-                "monarr_bt_protocol_errors_total",
-                "Peer wire protocol errors.",
-                u64_at(counters, "protocol_errors"),
-            ),
-            (
-                "monarr_bt_corrupt_auto_bans_total",
-                "Peers auto-banned for corrupt data.",
-                u64_at(counters, "corrupt_auto_bans"),
-            ),
-            (
-                "monarr_bt_announces_total",
-                "Total tracker announces executed.",
-                u64_at(counters, "announces_total"),
-            ),
-            (
-                "monarr_bt_announces_ok_total",
-                "Successful tracker announces.",
-                u64_at(counters, "announces_ok"),
-            ),
-            (
-                "monarr_bt_announces_failed_total",
-                "Failed tracker announces.",
-                u64_at(counters, "announces_failed"),
-            ),
-            (
-                "monarr_bt_announces_dormant_total",
-                "Tracker announces entering dormant state.",
-                u64_at(counters, "announces_dormant"),
-            ),
-            (
-                "monarr_bt_announces_suppressed_permanent_total",
-                "Tracker announces permanently suppressed.",
-                u64_at(counters, "announces_suppressed_permanent"),
-            ),
-            (
-                "monarr_bt_bep27_private_guards_enforced_total",
-                "BEP-27 private-torrent isolation guards enforced.",
-                u64_at(counters, "bep27_private_guards_enforced"),
-            ),
-            (
-                "monarr_bt_strict_whitelist_blocks_total",
-                "Strict tracker whitelist blocks enforced.",
-                u64_at(counters, "strict_whitelist_blocks"),
-            ),
-            (
-                "monarr_bt_ssrf_blocks_total",
-                "SSRF guard blocks enforced.",
-                u64_at(counters, "ssrf_blocks"),
-            ),
-            (
-                "monarr_bt_vpn_kill_switch_blocks_total",
-                "VPN kill-switch blocks enforced.",
-                u64_at(counters, "vpn_kill_switch_blocks"),
-            ),
-            (
-                "monarr_bt_mse_handshakes_succeeded_total",
-                "MSE/PE encrypted handshakes succeeded.",
-                u64_at(counters, "mse_handshakes_succeeded"),
-            ),
-            (
-                "monarr_bt_mse_rc4_sessions_total",
-                "MSE RC4 encrypted peer sessions.",
-                u64_at(counters, "mse_rc4_sessions"),
-            ),
-            (
-                "monarr_bt_utp_connections_accepted_total",
-                "Inbound uTP connections accepted.",
-                u64_at(counters, "utp_connections_accepted"),
-            ),
-            (
-                "monarr_bt_utp_dials_succeeded_total",
-                "Outbound uTP dials succeeded.",
-                u64_at(counters, "utp_dials_succeeded"),
-            ),
-            (
-                "monarr_bt_write_budget_wait_total",
-                "Disk write budget backpressure waits.",
-                u64_at(counters, "write_budget_wait_count"),
-            ),
-        ];
-        for (name, help, val) in bt_counters {
-            let _ = writeln!(out, "# HELP {name} {help}");
-            let _ = writeln!(out, "# TYPE {name} counter");
-            let _ = writeln!(out, "{name} {val}");
-        }
-    }
-
     let _ = writeln!(out, "# EOF");
     out
-}
-
-async fn api_bt_dials_get(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    match st.control.bt_native_dials_get().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => monarr_err_response(&e),
-    }
-}
-
-async fn api_bt_dials_patch(
-    State(st): State<WebAppState>,
-    Extension(bt_cache): Extension<Arc<BtTelemetryCache>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    match st.control.bt_native_dials_patch(body).await {
-        Ok(v) => {
-            bt_cache.invalidate().await;
-            Json(v).into_response()
-        }
-        Err(e) => monarr_err_response(&e),
-    }
-}
-
-async fn api_bt_dials_commit(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    match st.control.bt_native_dials_commit().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => monarr_err_response(&e),
-    }
-}
-
-async fn api_bt_dials_rollback(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    match st.control.bt_native_dials_rollback().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => monarr_err_response(&e),
-    }
-}
-
-async fn api_bt_strict_mode_set(
-    State(st): State<WebAppState>,
-    Extension(bt_cache): Extension<Arc<BtTelemetryCache>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            "request body must contain boolean 'enabled'",
-        );
-    };
-    match st.control.bt_native_set_strict_mode(enabled).await {
-        Ok(v) => {
-            bt_cache.invalidate().await;
-            Json(v).into_response()
-        }
-        Err(e) => monarr_err_response(&e),
-    }
 }
 
 async fn api_transfer_routing_set(
@@ -5010,6 +5052,7 @@ async fn api_transfer_routing_set(
 
 async fn api_transfer_migrate(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
@@ -5017,7 +5060,10 @@ async fn api_transfer_migrate(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.migrate_transfers(body).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_transfers().await;
+            Json(v).into_response()
+        }
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -7194,24 +7240,33 @@ async fn api_policy_sync(
     }
 }
 
-async fn api_requests_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+async fn api_requests_list(
+    State(st): State<WebAppState>,
+    maybe_principal: Option<Extension<Option<auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+) -> Response {
+    let principal = maybe_principal.and_then(|Extension(p)| p);
+    if let Err(r) = auth::require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
     }
     match st.control.list_requests().await {
-        Ok(v) => Json(v).into_response(),
+        Ok(mut v) => {
+            auth::redact_requests_feed_for_principal(&mut v, principal.as_ref());
+            Json(v).into_response()
+        }
         Err(e) => monarr_err_response(&e),
     }
 }
 
 async fn api_requests_submit(
     State(st): State<WebAppState>,
-    Extension(principal): Extension<Option<auth::AuthPrincipal>>,
+    maybe_principal: Option<Extension<Option<auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    let principal = maybe_principal.and_then(|Extension(p)| p);
+    if let Err(r) = auth::require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
     }
     auth::submit_request_normalized(&st, principal.as_ref(), body).await
 }
@@ -7248,12 +7303,13 @@ async fn api_request_decline(
 
 async fn api_request_delete(
     State(st): State<WebAppState>,
-    Extension(principal): Extension<Option<auth::AuthPrincipal>>,
+    maybe_principal: Option<Extension<Option<auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    let principal = maybe_principal.and_then(|Extension(p)| p);
+    if let Err(r) = auth::require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
     }
     auth::delete_request_normalized(&st, principal.as_ref(), &id).await
 }
@@ -7425,11 +7481,28 @@ async fn api_invites_create(
 
 async fn api_invites_redeem(
     State(st): State<WebAppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ip_limiter: Option<Extension<Arc<auth::AuthIpLimiter>>>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let peer_ip = auth::extract_client_ip(&headers);
-    auth::redeem_invite_with_cookie(&st, peer_ip, &headers, body).await
+    let eff_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    let raw_sa = connect_info.map(|Extension(ConnectInfo(sa))| sa);
+    let peer_ip = auth::resolve_request_client_ip(raw_sa, &headers, eff_cfg.trusted_proxy_hops);
+    auth::redeem_invite_with_cookie(
+        &st,
+        eff_cfg,
+        ip_limiter.as_ref().map(|Extension(l)| l.as_ref()),
+        peer_ip,
+        raw_sa.map(|sa| sa.ip()),
+        &headers,
+        body,
+    )
+    .await
 }
 
 async fn api_livetv_import_m3u(
@@ -8447,27 +8520,68 @@ async fn api_youtube_queue_run(
 
 async fn mcp_http_handler(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<auth::AuthPrincipal>>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if !st.cfg.enable_mcp_http {
+    let eff_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if !eff_cfg.enable_mcp_http {
         return json_err(StatusCode::NOT_FOUND, "MCP over HTTP is disabled");
     }
-    if let Some(mcp_tok) = st.mcp.as_ref().and_then(|m| m.auth_token()) {
-        let bearer = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "));
-        let api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
-        let authorized = bearer
-            .or(api_key)
-            .is_some_and(|tok| SecretString::new(tok.to_string()) == *mcp_tok);
-        if !authorized {
-            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    let principal = maybe_principal.and_then(|Extension(p)| p);
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let api_key = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let supplied_tok = bearer.or(api_key);
+    let has_dedicated_mcp_tok = st.mcp.as_ref().and_then(|m| m.auth_token()).is_some();
+    let static_matched = if let Some(mcp_tok) = st.mcp.as_ref().and_then(|m| m.auth_token()) {
+        supplied_tok.is_some_and(|tok| SecretString::new(tok.to_string()) == *mcp_tok)
+    } else if supplied_tok.is_some_and(|tok| tok.starts_with("cap1.")) {
+        false
+    } else if let Some(ref p) = principal {
+        if !p.is_admin {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                "forbidden: admin role required for MCP",
+            );
         }
-    } else if !check_auth(&st.cfg, &headers) {
+        true
+    } else {
+        eff_cfg.auth_token.as_ref().is_some_and(|t| !t.is_empty()) && check_auth(eff_cfg, &headers)
+    };
+    let auth_ctx: Option<McpHttpAuthContext> = if static_matched {
+        None
+    } else if let (Some(ref mcp), Some(tok)) = (&st.mcp, supplied_tok) {
+        match mcp.authorize_http_token(tok).await {
+            Ok(Some(ctx)) => Some(ctx),
+            Ok(None) => return json_err(StatusCode::UNAUTHORIZED, "unauthorized"),
+            Err(McpHttpAuthError::ScopeDenied(msg)) => {
+                return json_err(StatusCode::FORBIDDEN, msg);
+            }
+            Err(McpHttpAuthError::Unauthorized(msg)) => {
+                return json_err(StatusCode::UNAUTHORIZED, msg);
+            }
+        }
+    } else if !has_dedicated_mcp_tok && principal.is_some() {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "forbidden: admin role required for MCP",
+        );
+    } else {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
+    };
     if let Err(e) = st.control.require_module_enabled(ModuleId::Mcp).await {
         return mcp_unavailable_response(&e, &body);
     }
@@ -8493,7 +8607,7 @@ async fn mcp_http_handler(
             format!("MCP JSON-RPC payload exceeds {max_bytes} byte limit"),
         );
     }
-    match mcp.handle_jsonrpc_bytes(&body).await {
+    match mcp.handle_jsonrpc_bytes_with_auth(&body, auth_ctx).await {
         Some(resp) => Json(resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -8523,15 +8637,7 @@ async fn api_events_recent(
     Json(json!({ "events": st.events.recent(limit) })).into_response()
 }
 
-fn assistant_http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(3))
-            .build()
-            .expect("assistant proxy http client")
-    })
-}
+const MAX_SIDECAR_JSON_BYTES: usize = 8 * 1024 * 1024;
 
 fn resolved_assistant_url(cfg: &WebConfig) -> String {
     cfg.assistant_url
@@ -8553,16 +8659,49 @@ fn resolved_tv_gateway_url(cfg: &WebConfig) -> String {
         .to_string()
 }
 
+fn assistant_auth_token() -> Option<String> {
+    std::env::var("ASSISTANT_AUTH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 async fn proxy_json_get(url: String, timeout_secs: u64) -> Value {
-    match assistant_http_client()
-        .get(&url)
-        .timeout(Duration::from_secs(timeout_secs))
-        .send()
-        .await
-    {
+    proxy_json_get_with_auth(url, timeout_secs, None).await
+}
+
+async fn assistant_json_get(url: String, timeout_secs: u64) -> Value {
+    let tok = assistant_auth_token();
+    proxy_json_get_with_auth(url, timeout_secs, tok.as_deref()).await
+}
+
+async fn proxy_json_get_with_auth(
+    url: String,
+    timeout_secs: u64,
+    bearer_token: Option<&str>,
+) -> Value {
+    let parsed =
+        match validate_http_url_with_policy(&url, IpScopePolicy::AllowPrivateButBlockMetadata) {
+            Ok(u) => u,
+            Err(e) => return json!({ "ok": false, "error": format!("blocked outbound url: {e}") }),
+        };
+    let mut req = HttpClientPool::shared()
+        .no_redirect_lan_safe()
+        .get(parsed)
+        .timeout(Duration::from_secs(timeout_secs));
+    if let Some(tok) = bearer_token {
+        req = req.bearer_auth(tok);
+    }
+    match req.send().await {
         Ok(resp) => {
             let status = resp.status();
-            match resp.json::<Value>().await {
+            if status.is_redirection() {
+                return json!({
+                    "ok": false,
+                    "error": format!("upstream redirect blocked (HTTP {})", status.as_u16()),
+                });
+            }
+            match read_bounded_json::<Value>(resp, MAX_SIDECAR_JSON_BYTES).await {
                 Ok(mut v) => {
                     if !status.is_success() {
                         if let Some(obj) = v.as_object_mut() {
@@ -8592,17 +8731,57 @@ async fn proxy_json_get(url: String, timeout_secs: u64) -> Value {
 }
 
 async fn proxy_json_post(url: String, payload: Value, timeout_secs: u64) -> (StatusCode, Value) {
-    match assistant_http_client()
-        .post(&url)
+    proxy_json_post_with_auth(url, payload, timeout_secs, None).await
+}
+
+async fn assistant_json_post(
+    url: String,
+    payload: Value,
+    timeout_secs: u64,
+) -> (StatusCode, Value) {
+    let tok = assistant_auth_token();
+    proxy_json_post_with_auth(url, payload, timeout_secs, tok.as_deref()).await
+}
+
+async fn proxy_json_post_with_auth(
+    url: String,
+    payload: Value,
+    timeout_secs: u64,
+    bearer_token: Option<&str>,
+) -> (StatusCode, Value) {
+    let parsed =
+        match validate_http_url_with_policy(&url, IpScopePolicy::AllowPrivateButBlockMetadata) {
+            Ok(u) => u,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    json!({ "ok": false, "error": format!("blocked outbound url: {e}") }),
+                );
+            }
+        };
+    let mut req = HttpClientPool::shared()
+        .no_redirect_lan_safe()
+        .post(parsed)
         .timeout(Duration::from_secs(timeout_secs))
-        .json(&payload)
-        .send()
-        .await
-    {
+        .json(&payload);
+    if let Some(tok) = bearer_token {
+        req = req.bearer_auth(tok);
+    }
+    match req.send().await {
         Ok(resp) => {
+            let raw_status = resp.status();
+            if raw_status.is_redirection() {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    json!({
+                        "ok": false,
+                        "error": format!("upstream redirect blocked (HTTP {})", raw_status.as_u16()),
+                    }),
+                );
+            }
             let status =
-                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            let body = match resp.json::<Value>().await {
+                StatusCode::from_u16(raw_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let body = match read_bounded_json::<Value>(resp, MAX_SIDECAR_JSON_BYTES).await {
                 Ok(v) => v,
                 Err(e) => {
                     json!({ "ok": false, "error": format!("invalid JSON from upstream: {e}") })
@@ -8634,7 +8813,8 @@ async fn api_assistant_status(State(st): State<WebAppState>, headers: HeaderMap)
     }
     let a_url = format!("{}/health", resolved_assistant_url(&st.cfg));
     let tv_url = format!("{}/v1/alerts/active", resolved_tv_gateway_url(&st.cfg));
-    let (assistant, tv_alerts) = tokio::join!(proxy_json_get(a_url, 5), proxy_json_get(tv_url, 5));
+    let (assistant, tv_alerts) =
+        tokio::join!(assistant_json_get(a_url, 5), proxy_json_get(tv_url, 5));
     let assistant_ok = sidecar_payload_ok(&assistant);
     let tv_alerts_ok = sidecar_payload_ok(&tv_alerts);
     let degraded = !assistant_ok || !tv_alerts_ok;
@@ -8663,7 +8843,7 @@ async fn api_assistant_diagnose(
     }
     monarr_core::secret::redact_json_secrets(&mut body);
     let url = format!("{}/v1/diagnose", resolved_assistant_url(&st.cfg));
-    let (status, payload) = proxy_json_post(url, body, 110).await;
+    let (status, payload) = assistant_json_post(url, body, 110).await;
     (status, Json(payload)).into_response()
 }
 
@@ -8680,7 +8860,7 @@ async fn api_assistant_repair(
     }
     monarr_core::secret::redact_json_secrets(&mut body);
     let url = format!("{}/v1/repair", resolved_assistant_url(&st.cfg));
-    let (status, payload) = proxy_json_post(url, body, 330).await;
+    let (status, payload) = assistant_json_post(url, body, 330).await;
     (status, Json(payload)).into_response()
 }
 
@@ -8694,7 +8874,7 @@ async fn assistant_proxy_get(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let url = format!("{}{}", resolved_assistant_url(&st.cfg), path);
-    Json(proxy_json_get(url, timeout_secs).await).into_response()
+    Json(assistant_json_get(url, timeout_secs).await).into_response()
 }
 
 async fn assistant_proxy_post(
@@ -8708,7 +8888,7 @@ async fn assistant_proxy_post(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let url = format!("{}{}", resolved_assistant_url(&st.cfg), path);
-    let (status, payload) = proxy_json_post(url, body, timeout_secs).await;
+    let (status, payload) = assistant_json_post(url, body, timeout_secs).await;
     (status, Json(payload)).into_response()
 }
 
@@ -8800,7 +8980,7 @@ async fn api_assistant_incidents(
         "/v1/incidents"
     };
     let url = format!("{}{}", resolved_assistant_url(&st.cfg), path);
-    let mut payload = proxy_json_get(url, 8).await;
+    let mut payload = assistant_json_get(url, 8).await;
     if let Some(obj) = payload.as_object_mut() {
         obj.insert(
             "allow_ui_merge".to_string(),
@@ -8826,7 +9006,7 @@ async fn api_assistant_auto_remediate(
     }
     monarr_core::secret::redact_json_secrets(&mut body);
     let url = format!("{}/v1/auto-remediate", resolved_assistant_url(&st.cfg));
-    let (status, payload) = proxy_json_post(url, body, 15).await;
+    let (status, payload) = assistant_json_post(url, body, 15).await;
     (status, Json(payload)).into_response()
 }
 
@@ -8949,16 +9129,32 @@ async fn ws_events(
     >,
     State(st): State<WebAppState>,
     Extension(tel): Extension<Arc<WebTelemetryState>>,
+    Extension(ws_tickets): Extension<Arc<auth::WsTicketStore>>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     headers: HeaderMap,
     Query(params): Query<WsAuthParams>,
 ) -> Response {
-    let mut authorized =
-        check_auth(&st.cfg, &headers) || check_ws_query_token(&st.cfg, params.token.as_deref());
+    let eff_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    let mut authorized = check_auth(eff_cfg, &headers)
+        || check_ws_query_token(eff_cfg, params.token.as_deref())
+        || params
+            .ticket
+            .as_deref()
+            .is_some_and(|t| ws_tickets.consume(t, auth::WsTicketScope::Events));
     if !authorized {
         let cookie_tok = auth::extract_session_cookie(&headers);
         if let Some(tok) = cookie_tok.as_deref().or(params.token.as_deref()) {
             if let Ok(val) = st.control.seerr_validate_session(tok).await {
-                if val.get("valid").and_then(Value::as_bool).unwrap_or(false) {
+                if val.get("valid").and_then(Value::as_bool).unwrap_or(false)
+                    && val
+                        .get("user")
+                        .and_then(|u| u.get("role"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| r.eq_ignore_ascii_case("admin"))
+                {
                     authorized = true;
                 }
             }
@@ -8985,15 +9181,46 @@ async fn ws_events(
 }
 
 async fn handle_ws(
-    mut socket: WebSocket,
+    socket: WebSocket,
     events: EventBus,
     tel: Arc<WebTelemetryState>,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
+    handle_ws_with_keepalive(
+        socket,
+        events,
+        tel,
+        permit,
+        WS_PING_INTERVAL,
+        WS_IDLE_TIMEOUT,
+    )
+    .await;
+}
+
+async fn handle_ws_with_keepalive(
+    mut socket: WebSocket,
+    events: EventBus,
+    tel: Arc<WebTelemetryState>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    ping_every: Duration,
+    idle_timeout: Duration,
+) {
     let _ws_guard = WsActiveGuard::new(Arc::clone(&tel), WsKind::Events, permit);
     let mut rx = events.subscribe();
+    let mut last_activity = tokio::time::Instant::now();
+    let mut ping_interval =
+        tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _ = ping_interval.tick() => {
+                if last_activity.elapsed() >= idle_timeout {
+                    break;
+                }
+                if !send_ws_with_timeout(&mut socket, Message::Ping(Bytes::new())).await {
+                    break;
+                }
+            }
             ev_res = rx.recv() => match ev_res {
                 Ok(ev) => {
                     if let Some(txt) = serialize_ws_event(&ev) {
@@ -9025,11 +9252,14 @@ async fn handle_ws(
                 }
                 None | Some(Err(_)) => break,
                 Some(Ok(Message::Ping(payload))) => {
+                    last_activity = tokio::time::Instant::now();
                     if !send_ws_with_timeout(&mut socket, Message::Pong(payload)).await {
                         break;
                     }
                 }
-                Some(Ok(_)) => {}
+                Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {
+                    last_activity = tokio::time::Instant::now();
+                }
             }
         }
     }
@@ -9454,9 +9684,9 @@ mod tests {
         }
         async fn transfer_routing_status(&self) -> Result<Value> {
             Ok(json!({
-                "default_backend": "native_bt",
+                "default_backend": "qbittorrent",
                 "tracker_routes": { "passthepopcorn.me": "qbittorrent" },
-                "registered_backends": ["qbittorrent", "native_bt"]
+                "registered_backends": ["qbittorrent", "transmission"]
             }))
         }
         async fn migrate_transfers(&self, req: Value) -> Result<Value> {
@@ -10332,6 +10562,280 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ws_ticket_mints_scoped_single_use_tickets_and_fails_closed() {
+        // 1. Unit-level expiry check on WsTicketStore
+        let store = auth::WsTicketStore::new();
+        let (expired_ticket, _) =
+            store.issue_with_ttl(auth::WsTicketScope::Events, Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!store.consume(&expired_ticket, auth::WsTicketScope::Events));
+
+        // 2. Bearer token mode: mint, scope isolation, single-use replay rejection, fail-closed
+        let control: Arc<dyn ControlPlane> =
+            Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        let state = WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("secret-token")),
+                auth_max_failures: 100,
+                ..Default::default()
+            },
+            control,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = build_router(state, None);
+
+        // Unauthenticated POST /api/v1/auth/ws-ticket fails closed (401)
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/ws-ticket")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"scope":"events"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Invalid scope returns 400
+        let r_bad_scope = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/ws-ticket")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"scope":"admin"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_scope.status(), StatusCode::BAD_REQUEST);
+
+        // Mint an events-scoped ticket
+        let r_ev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/ws-ticket")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"scope":"events"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ev.status(), StatusCode::OK);
+        assert_eq!(
+            r_ev.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let ev_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_ev.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let ev_ticket = ev_body["ticket"].as_str().unwrap().to_string();
+        assert!(ev_ticket.len() >= 32);
+        assert_eq!(ev_body["scope"], "events");
+        assert_eq!(ev_body["expires_in_secs"], auth::WS_TICKET_TTL_SECS);
+
+        // Mint a globe-scoped ticket
+        let r_gl = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/ws-ticket")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"scope":"globe"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_gl.status(), StatusCode::OK);
+        let gl_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_gl.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let gl_ticket = gl_body["ticket"].as_str().unwrap().to_string();
+        assert_eq!(gl_body["scope"], "globe");
+
+        // Real TCP listener to exercise full WS upgrades with tickets
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Cross-scope tickets are rejected (401)
+        assert_eq!(
+            send_ws_upgrade_status(addr, &format!("/ws/globe?ticket={ev_ticket}"), None).await,
+            401
+        );
+        assert_eq!(
+            send_ws_upgrade_status(addr, &format!("/ws/events?ticket={gl_ticket}"), None).await,
+            401
+        );
+
+        // Matching scope succeeds (101) once, and replay fails closed (401)
+        assert_eq!(
+            send_ws_upgrade_status(addr, &format!("/ws/events?ticket={ev_ticket}"), None).await,
+            101
+        );
+        assert_eq!(
+            send_ws_upgrade_status(addr, &format!("/ws/events?ticket={ev_ticket}"), None).await,
+            401
+        );
+        assert_eq!(
+            send_ws_upgrade_status(addr, &format!("/ws/globe?ticket={gl_ticket}"), None).await,
+            101
+        );
+        assert_eq!(
+            send_ws_upgrade_status(addr, &format!("/ws/globe?ticket={gl_ticket}"), None).await,
+            401
+        );
+
+        srv.abort();
+
+        // 3. Multi-user session-only mode (auth_token = None, has_users = true):
+        //    unauth -> 401, requester -> 403, admin -> 200 + ticket works without cookie
+        struct SessionTicketControl;
+        #[async_trait]
+        impl ControlPlane for SessionTicketControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+                Vec::new()
+            }
+            async fn toggle_module(
+                &self,
+                id: ModuleId,
+                _enabled: bool,
+            ) -> Result<monarr_core::ModuleDescriptor> {
+                Err(MonarrError::NotFound(id.as_str().into()))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn seerr_auth_check(&self) -> Result<Value> {
+                Ok(json!({ "users_total": 2, "setup_required": false }))
+            }
+            async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+                match token {
+                    "admin-sess" => Ok(json!({
+                        "valid": true,
+                        "user": { "id": "u-admin", "username": "boss", "role": "admin" }
+                    })),
+                    "req-sess" => Ok(json!({
+                        "valid": true,
+                        "user": { "id": "u-req", "username": "viewer", "role": "requester" }
+                    })),
+                    _ => Ok(json!({ "valid": false })),
+                }
+            }
+        }
+        let sess_app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: None,
+                    auth_max_failures: 100,
+                    ..Default::default()
+                },
+                control: Arc::new(SessionTicketControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // Unauthenticated fails closed (401)
+        let r_s_unauth = sess_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/ws-ticket")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"scope":"events"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_s_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Non-admin requester session is forbidden (403)
+        let r_s_req = sess_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/ws-ticket")
+                    .header(header::COOKIE, "monarr_session=req-sess")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"scope":"events"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_s_req.status(), StatusCode::FORBIDDEN);
+
+        // Admin session mints ticket (200)
+        let r_s_adm = sess_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/ws-ticket")
+                    .header(header::COOKIE, "monarr_session=admin-sess")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"scope":"events"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_s_adm.status(), StatusCode::OK);
+        let adm_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_s_adm.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sess_ticket = adm_body["ticket"].as_str().unwrap().to_string();
+
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, sess_app).await;
+        });
+        assert_eq!(send_ws_upgrade_status(addr2, "/ws/events", None).await, 401);
+        assert_eq!(
+            send_ws_upgrade_status(addr2, &format!("/ws/events?ticket={sess_ticket}"), None).await,
+            101
+        );
+        assert_eq!(
+            send_ws_upgrade_status(addr2, &format!("/ws/events?ticket={sess_ticket}"), None).await,
+            401
+        );
+        srv2.abort();
+    }
+
+    #[tokio::test]
     async fn api_events_recent_enforces_auth_and_returns_newest_first() {
         let control: Arc<dyn ControlPlane> =
             Arc::new(TestControl::with_cfg(MonarrConfig::default()));
@@ -10668,147 +11172,6 @@ mod tests {
         assert_eq!(v_comb["limit"], 1);
         assert_eq!(v_comb["transfers"].as_array().unwrap().len(), 1);
         assert_eq!(v_comb["transfers"][0]["info_hash"], "hash2");
-    }
-
-    #[tokio::test]
-    async fn qbit_compat_is_404_when_disabled_and_works_when_enabled() {
-        let tc = Arc::new(TestControl::with_cfg(MonarrConfig::default()));
-        *tc.transfers.write().await = vec![make_transfer(
-            "0123456789abcdef0123456789abcdef01234567",
-            "Compat.Film.2024",
-            Some("radarr"),
-            &["4k"],
-            "seeding",
-            Some("ptp.me"),
-        )];
-
-        // Disabled by default -> 404.
-        let app_disabled = build_router(
-            WebAppState {
-                cfg: WebConfig {
-                    enable_qbit_compat: false,
-                    ..Default::default()
-                },
-                control: tc.clone(),
-                mcp: None,
-                events: EventBus::default(),
-            },
-            None,
-        );
-        let r_404 = app_disabled
-            .oneshot(
-                Request::builder()
-                    .uri("/qbit/api/v2/app/version")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(r_404.status(), StatusCode::NOT_FOUND);
-
-        // Enabled with auth_token -> login cookie + torrents/info + multipart upload + 403 on lock.
-        let app_enabled = build_router(
-            WebAppState {
-                cfg: WebConfig {
-                    auth_token: Some(SecretString::new("qbit-secret")),
-                    enable_qbit_compat: true,
-                    ..Default::default()
-                },
-                control: tc.clone(),
-                mcp: None,
-                events: EventBus::default(),
-            },
-            None,
-        );
-
-        let r_login = app_enabled
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/qbit/api/v2/auth/login")
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("username=admin&password=qbit-secret"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(r_login.status(), StatusCode::OK);
-        let cookie = r_login
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_string();
-
-        let r_info = app_enabled
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/qbit/api/v2/torrents/info?category=radarr")
-                    .header(header::COOKIE, &cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(r_info.status(), StatusCode::OK);
-        let info_arr: Value = serde_json::from_slice(
-            &axum::body::to_bytes(r_info.into_body(), 65536)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(info_arr.as_array().unwrap().len(), 1);
-        assert_eq!(
-            info_arr[0]["hash"],
-            "0123456789abcdef0123456789abcdef01234567"
-        );
-
-        let boundary = "----monarrBoundary";
-        let multipart_body = format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"category\"\r\n\r\nmovies\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"test.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\nd4:info0:e\r\n--{boundary}--\r\n"
-        );
-        let r_add = app_enabled
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/qbit/api/v2/torrents/add")
-                    .header(header::COOKIE, &cookie)
-                    .header(
-                        header::CONTENT_TYPE,
-                        format!("multipart/form-data; boundary={boundary}"),
-                    )
-                    .body(Body::from(multipart_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(r_add.status(), StatusCode::OK);
-        assert_eq!(tc.transfers.read().await.len(), 2);
-
-        // Lock mutations -> fail-closed 403 via compat shim.
-        tc.cfg.write().await.general.lock_runtime_mutations = true;
-        let r_locked = app_enabled
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/qbit/api/v2/torrents/pause")
-                    .header(header::COOKIE, &cookie)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(
-                        "hashes=0123456789abcdef0123456789abcdef01234567",
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(r_locked.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -12708,7 +13071,7 @@ mod tests {
                     .body(Body::from(
                         json!({
                             "source_backend": "qbittorrent",
-                            "target_backend": "native_bt"
+                            "target_backend": "transmission"
                         })
                         .to_string(),
                     ))
@@ -13335,11 +13698,10 @@ mod tests {
             .unwrap()
             .contains("ak_secret"));
 
-        // 3. Dedicated McpConfig::auth_token + SameSite=Strict + CSRF + /media non-loopback auth.
+        // 3. Dedicated McpConfig::auth_token + CSRF + /media non-loopback auth.
         let mut monarr_cfg = MonarrConfig::default();
         monarr_cfg.web.auth_token = Some(SecretString::new("web-secret"));
         monarr_cfg.web.enable_mcp_http = true;
-        monarr_cfg.web.enable_qbit_compat = true;
         monarr_cfg.mcp.auth_token = Some(SecretString::new("dedicated-mcp-secret"));
         let control = Arc::new(TestControl::with_cfg(monarr_cfg.clone()));
         let mcp = McpServer::with_config(
@@ -13354,27 +13716,6 @@ mod tests {
         };
         let media_router = Router::new().route("/test.mkv", get(|| async { "ok" }));
         let app = build_router(state, Some(media_router));
-
-        // qBit login sets SameSite=Strict on SID cookie.
-        let qbit_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/qbit/api/v2/auth/login")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from("username=admin&password=web-secret"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let set_cookie = qbit_resp
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert!(set_cookie.contains("SameSite=Strict"));
 
         // /mcp refuses web-secret when McpConfig::auth_token is configured, accepts dedicated token.
         let mcp_bad = app
@@ -14807,6 +15148,7 @@ mod tests {
                     "movie_automation": { "enabled": false, "dry_run": true, "canary_count": 0 },
                     "qbittorrent": {
                         "configured": true,
+                        "instance_count": 1,
                         "read_only": true,
                         "allowed_write_categories": ["tv-canary"]
                     },
@@ -14818,14 +15160,13 @@ mod tests {
                         "media_plex_configured": true,
                         "path_mappings_count": 0
                     },
-                    "bt_native": { "approved_private_trackers": [], "strict_mode": "strict" },
                     "rss_mib": 64.5,
                     "checks": [
                         { "id": "shadow_lock", "label": "Mutation Policy", "status": "ok", "detail": "canary_shadow" },
                         { "id": "qbittorrent", "label": "qBittorrent Write Scope", "status": "ok", "detail": "scoped" },
                         { "id": "plex_paths", "label": "Plex Integration & Path Mappings", "status": "ok", "detail": "media plex configured" },
                         { "id": "guardian", "label": "HnR Guardian Dry-Run Guard", "status": "ok", "detail": "dry_run=true" },
-                        { "id": "bt_whitelist", "label": "Native BT Whitelist Interlock", "status": "ok", "detail": "blocked" },
+                        { "id": "bt_whitelist", "label": "qBittorrent External Client Whitelist", "status": "ok", "detail": "qBittorrent fleet instances configured: 1" },
                         { "id": "memory_headroom", "label": "Container RSS Headroom", "status": "ok", "detail": "64.5 MiB RSS" }
                     ]
                 }))
@@ -15607,8 +15948,9 @@ mod tests {
             None,
         );
 
-        // /api/v1/health returns 200 OK open.
-        let health = err_app
+        // /api/v1/health is open (no 401) and truthfully reflects ControlPlane health:
+        // 503 when ControlPlane::status_json() fails, 200 when healthy.
+        let health_err = err_app
             .clone()
             .oneshot(
                 Request::builder()
@@ -15618,7 +15960,30 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(health.status(), StatusCode::OK);
+        assert_eq!(health_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let healthy_app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("f010-tok")),
+                    ..Default::default()
+                },
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let health_ok = healthy_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_ok.status(), StatusCode::OK);
 
         // Unauth checks run BEFORE query extraction on scoring/explain, manual-import, metadata/lookup.
         for uri in [
@@ -15795,7 +16160,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn f011_arr_compat_and_qbit_compat_hardening() {
+    async fn f011_arr_compat_hardening() {
         struct ArrHealthControl {
             created_tag_calls: AtomicU64,
         }
@@ -15896,7 +16261,6 @@ mod tests {
                     sonarr_compat_api_key: Some(SecretString::new("dedicated-sonarr-key")),
                     enable_radarr_compat: true,
                     radarr_compat_api_key: Some(SecretString::new("dedicated-radarr-key")),
-                    enable_qbit_compat: true,
                     ..Default::default()
                 },
                 control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
@@ -16044,69 +16408,6 @@ mod tests {
         .unwrap();
         assert_eq!(sys_v["urlBase"], "/proxy/sonarr");
         assert_eq!(sys_v["authentication"], "forms");
-
-        // qBit login validates username & password and issues opaque SID != main-tok.
-        let bad_user = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/qbit/api/v2/auth/login")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from("username=attacker&password=main-tok"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(bad_user.headers().get(header::SET_COOKIE).is_none());
-
-        let good_login = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/qbit/api/v2/auth/login")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from("username=admin&password=main-tok"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let cookie_hdr = good_login
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        assert!(!cookie_hdr.contains("main-tok"));
-        let sid_cookie = cookie_hdr.split(';').next().unwrap();
-
-        // Raw auth_token as SID is rejected; minted opaque SID is accepted.
-        let raw_sid_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/qbit/api/v2/app/version")
-                    .header(header::COOKIE, "SID=main-tok")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(raw_sid_res.status(), StatusCode::FORBIDDEN);
-
-        let opaque_sid_res = app
-            .oneshot(
-                Request::builder()
-                    .uri("/qbit/api/v2/app/version")
-                    .header(header::COOKIE, sid_cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(opaque_sid_res.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -17286,7 +17587,6 @@ mod tests {
                     sonarr_compat_api_key: Some(SecretString::new("sonarr-only-key")),
                     enable_radarr_compat: true,
                     radarr_compat_api_key: Some(SecretString::new("")),
-                    enable_qbit_compat: true,
                     ..Default::default()
                 },
                 control: Arc::clone(&probe) as Arc<dyn ControlPlane>,
@@ -17341,7 +17641,7 @@ mod tests {
                 .clone()
                 .oneshot(
                     Request::builder()
-                        .uri("/qbit/api/v2/torrents/info")
+                        .uri("/api/v1/transfers")
                         .header(header::AUTHORIZATION, "Bearer main-tok")
                         .body(Body::empty())
                         .unwrap(),
@@ -18017,7 +18317,7 @@ mod tests {
                 Ok(json!({
                     "runtime_mutations_locked": self.locked.load(Ordering::SeqCst),
                     "clients": [
-                        { "kind": "native_bt", "name": "Monarr Native BT", "reachable": true },
+                        { "kind": "qbittorrent", "name": "seedbox-qb", "reachable": true },
                         { "kind": "usenet", "name": "Monarr Usenet", "reachable": true }
                     ]
                 }))
@@ -18038,7 +18338,6 @@ mod tests {
             }
             async fn get_redacted_config(&self) -> Result<Value> {
                 let mut cfg = MonarrConfig::default();
-                cfg.modules.bt_native = true;
                 cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
                     id: Some("seedbox-qb".into()),
                     url: "https://qb.example.com:8443".into(),
@@ -18048,6 +18347,7 @@ mod tests {
                     read_only: false,
                     allowed_write_categories: vec![],
                     audit_concurrency: 4,
+                    ..Default::default()
                 });
                 cfg.arr.notifications.channels =
                     vec![monarr_core::config::NotificationChannelConfig {
@@ -18275,7 +18575,7 @@ mod tests {
         .unwrap();
         assert!(!dc_txt.contains("super-secret-qb-pass"));
         assert!(dc_txt.contains("seedbox-qb"));
-        assert!(dc_txt.contains("Monarr Native BT"));
+        assert!(!dc_txt.contains("MonarrNativeBt"));
 
         let notif_resp = app
             .clone()
@@ -18866,96 +19166,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn f077_qbit_v2_parity_routes_and_savepath_containment() {
-        let mut cfg = MonarrConfig::default();
-        let base = std::env::temp_dir().join(format!("monarr-qbit-route-{}", uuid::Uuid::new_v4()));
-        let dl_root = base.join("downloads");
-        std::fs::create_dir_all(&dl_root).unwrap();
-        cfg.storage.download_roots = vec![dl_root.clone()];
-        cfg.bt_native.download_dir = dl_root.join("bt");
-        let tc = Arc::new(TestControl::with_cfg(cfg));
-        let mut t = make_transfer(
-            "deadbeef0123456789abcdef0123456789abcdef",
-            "Ubuntu.ISO",
-            Some("linux"),
-            &["iso"],
-            "seeding",
-            Some("tracker.example"),
-        );
-        t.save_path = dl_root.clone();
-        t.files = vec![monarr_core::TransferFile {
-            path: dl_root.join("ubuntu.iso"),
-            size_bytes: 1024,
-            progress: 1.0,
-            priority: Default::default(),
-            ..Default::default()
-        }];
-        *tc.transfers.write().await = vec![t];
-
-        let app = build_router(
-            WebAppState {
-                cfg: WebConfig {
-                    auth_token: Some(SecretString::new("qb-tok")),
-                    enable_qbit_compat: true,
-                    ..Default::default()
-                },
-                control: tc.clone(),
-                mcp: None,
-                events: EventBus::default(),
-            },
-            None,
-        );
-
-        for uri in [
-            "/qbit/api/v2/torrents/files?hash=deadbeef0123456789abcdef0123456789abcdef",
-            "/qbit/api/v2/torrents/trackers?hash=deadbeef0123456789abcdef0123456789abcdef",
-            "/qbit/api/v2/torrents/properties?hash=deadbeef0123456789abcdef0123456789abcdef",
-            "/qbit/api/v2/sync/maindata?rid=0",
-            "/qbit/api/v2/app/preferences",
-        ] {
-            let r = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(uri)
-                        .header(header::AUTHORIZATION, "Bearer qb-tok")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(r.status(), StatusCode::OK, "{uri}");
-        }
-
-        // savepath outside download_roots or with '..' must be rejected with 400.
-        for bad_save in ["../escape", "/etc/evil"] {
-            let body = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair(
-                    "urls",
-                    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
-                )
-                .append_pair("savepath", bad_save)
-                .finish();
-            let r = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/qbit/api/v2/torrents/add")
-                        .header(header::AUTHORIZATION, "Bearer qb-tok")
-                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad_save}");
-        }
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[tokio::test]
     async fn precompressed_assets_and_security_headers_work() {
         let control: Arc<dyn ControlPlane> =
             Arc::new(TestControl::with_cfg(MonarrConfig::default()));
@@ -19227,7 +19437,6 @@ mod tests {
                 Ok(json!({
                     "instance_name": "monarr-compat-test",
                     "compat_shims": {
-                        "enable_qbit_compat": w.enable_qbit_compat,
                         "enable_sonarr_compat": w.enable_sonarr_compat,
                         "enable_radarr_compat": w.enable_radarr_compat,
                         "enable_torznab_proxy": w.enable_torznab_proxy,
@@ -19269,7 +19478,6 @@ mod tests {
 
         let boot_cfg = WebConfig {
             auth_token: Some(SecretString::new("main-admin-token")),
-            enable_qbit_compat: false,
             enable_sonarr_compat: false,
             enable_radarr_compat: false,
             enable_torznab_proxy: false,
@@ -19312,7 +19520,6 @@ mod tests {
         // 2. Cutover enables all shims + dedicated compat API keys WITHOUT rebuilding router
         {
             let mut w = live_web_cfg.write().await;
-            w.enable_qbit_compat = true;
             w.enable_sonarr_compat = true;
             w.enable_radarr_compat = true;
             w.enable_torznab_proxy = true;
@@ -19385,46 +19592,9 @@ mod tests {
             .unwrap();
         assert_eq!(ok_tz.status(), StatusCode::OK);
 
-        let qbit_login = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/qbit/api/v2/auth/login")
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("username=admin&password=main-admin-token"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(qbit_login.status(), StatusCode::OK);
-        let sid_cookie = qbit_login
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_string();
-        let ok_qbit = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/qbit/api/v2/app/version")
-                    .header(header::COOKIE, &sid_cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(ok_qbit.status(), StatusCode::OK);
-
         // 3. Rollback disables all shims immediately WITHOUT router rebuild -> all return 404
         {
             let mut w = live_web_cfg.write().await;
-            w.enable_qbit_compat = false;
             w.enable_sonarr_compat = false;
             w.enable_radarr_compat = false;
             w.enable_torznab_proxy = false;
@@ -19445,7 +19615,6 @@ mod tests {
                 "X-Api-Key",
                 "live-torznab-key",
             ),
-            ("/qbit/api/v2/app/version", "Cookie", sid_cookie.as_str()),
         ] {
             let r = app
                 .clone()
@@ -20908,24 +21077,18 @@ mod tests {
         assert_eq!(control.episode_calls.load(Ordering::Relaxed), 5);
     }
 
-    struct BtObsTestControl {
-        telem_calls: AtomicU64,
-        rl_calls: AtomicU64,
+    struct TransferObsTestControl {
         torrent_count: usize,
     }
 
-    impl BtObsTestControl {
+    impl TransferObsTestControl {
         fn new(torrent_count: usize) -> Self {
-            Self {
-                telem_calls: AtomicU64::new(0),
-                rl_calls: AtomicU64::new(0),
-                torrent_count,
-            }
+            Self { torrent_count }
         }
     }
 
     #[async_trait]
-    impl ControlPlane for BtObsTestControl {
+    impl ControlPlane for TransferObsTestControl {
         async fn status_json(&self) -> Result<Value> {
             Ok(json!({ "status": "ok" }))
         }
@@ -20967,63 +21130,7 @@ mod tests {
             }
             Ok(out)
         }
-        async fn bt_native_telemetry(&self) -> Result<Value> {
-            self.telem_calls.fetch_add(1, Ordering::SeqCst);
-            let torrents: Vec<Value> = (0..self.torrent_count)
-                .map(|i| {
-                    json!({
-                        "info_hash": format!("{i:040x}"),
-                        "name": format!("Torrent.{i:04}"),
-                        "state": if i % 3 == 0 { "downloading" } else { "seeding" },
-                        "connected_peers": 4
-                    })
-                })
-                .collect();
-            Ok(json!({
-                "uptime_secs": 420,
-                "tuning_epoch": 7,
-                "listener_running": true,
-                "strict_private_mode_active": true,
-                "dht_socket_running": false,
-                "active_torrents": self.torrent_count,
-                "downloading_torrents": self.torrent_count / 3,
-                "seeding_torrents": self.torrent_count - (self.torrent_count / 3),
-                "connected_peers_total": self.torrent_count * 4,
-                "global_active_peers": 64,
-                "banned_ips_count": 2,
-                "process_rss_bytes": 96 * 1024 * 1024,
-                "host_memory": { "pressure_level": "normal" },
-                "disk_cache": { "max_bytes": 33554432, "used_bytes": 1048576, "entry_count": 12, "hits": 500, "misses": 25 },
-                "compliance_audit": { "overall_compliant": true },
-                "counters": {
-                    "total_verified_downloaded_bytes": 10_000_000,
-                    "total_flushed_uploaded_bytes": 20_000_000,
-                    "write_queue_pending_bytes": 65536,
-                    "announces_total": 100,
-                    "announces_ok": 99,
-                    "announces_failed": 1,
-                    "vpn_kill_switch_blocks": 0,
-                    "strict_whitelist_blocks": 2
-                },
-                "torrents": torrents
-            }))
-        }
-        async fn bt_native_diagnose(&self) -> Result<Value> {
-            Ok(json!({
-                "summary": "healthy",
-                "compliance_ok": true,
-                "bottlenecks": []
-            }))
-        }
-        async fn bt_native_rl_control(&self, req: Value) -> Result<Value> {
-            self.rl_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({
-                "ok": true,
-                "action": req.get("action").cloned().unwrap_or(json!("status")),
-                "enabled": true
-            }))
-        }
-        async fn bt_native_diagnose_torrent(&self, info_hash: &str) -> Result<Value> {
+        async fn diagnose_transfer(&self, info_hash: &str) -> Result<Value> {
             Ok(json!({
                 "info_hash": info_hash,
                 "cause": "zero_peers",
@@ -21095,8 +21202,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_wave2_bt_diagnose_rl_cached_telemetry_and_bounded_openmetrics() {
-        let ctrl_small = Arc::new(BtObsTestControl::new(5));
+    async fn api_transfer_diagnose_legacy_bt_gone_and_bounded_openmetrics() {
+        let ctrl_small = Arc::new(TransferObsTestControl::new(5));
         let cfg = WebConfig {
             auth_token: Some(SecretString::new("metrics-secret")),
             ..Default::default()
@@ -21104,52 +21211,58 @@ mod tests {
         let app_small = build_router(
             WebAppState {
                 cfg: cfg.clone(),
-                control: ctrl_small.clone(),
+                control: ctrl_small,
                 mcp: None,
                 events: EventBus::new(16),
             },
             None,
         );
 
-        // 1. GET /api/v1/transfers/bt-diagnose
-        let diag_resp = app_small
+        // 1. Legacy /api/v1/transfers/bt-* routes return 410 Gone with structured message (and 401 unauth).
+        let unauth_gone = app_small
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/transfers/bt-diagnose")
-                    .header(header::AUTHORIZATION, "Bearer metrics-secret")
+                    .uri("/api/v1/transfers/bt-telemetry")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(diag_resp.status(), StatusCode::OK);
-        let diag_body: Value = serde_json::from_slice(
-            &axum::body::to_bytes(diag_resp.into_body(), 1024 * 1024)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(diag_body["summary"], "healthy");
+        assert_eq!(unauth_gone.status(), StatusCode::UNAUTHORIZED);
 
-        // 2. POST /api/v1/transfers/bt-rl
-        let rl_resp = app_small
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/transfers/bt-rl")
-                    .header(header::AUTHORIZATION, "Bearer metrics-secret")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"action":"status"}"#))
+        for (method, uri) in [
+            ("GET", "/api/v1/transfers/bt-telemetry"),
+            ("GET", "/api/v1/transfers/bt-telemetry/windows"),
+            ("GET", "/api/v1/transfers/bt-diagnose"),
+            ("POST", "/api/v1/transfers/bt-rl"),
+            ("GET", "/api/v1/transfers/bt-dials"),
+            ("POST", "/api/v1/transfers/bt-strict-mode"),
+            ("GET", "/api/v1/transfers/bt-unknown-legacy"),
+        ] {
+            let resp = app_small
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer metrics-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::GONE, "{method} {uri} must 410");
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
                     .unwrap(),
             )
-            .await
             .unwrap();
-        assert_eq!(rl_resp.status(), StatusCode::OK);
-        assert_eq!(ctrl_small.rl_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(body["error"], transfer_ops::NATIVE_BT_GONE_MESSAGE);
+        }
 
-        // 3. GET /api/v1/transfers/{hash}/diagnose
+        // 2. GET /api/v1/transfers/{hash}/diagnose still works via ControlPlane::diagnose_transfer
         let tdiag_resp = app_small
             .clone()
             .oneshot(
@@ -21170,56 +21283,7 @@ mod tests {
         .unwrap();
         assert_eq!(tdiag_body["cause"], "zero_peers");
 
-        // 4. GET /api/v1/transfers/bt-telemetry uses 2s single-flight cache & additive query params
-        let t1 = app_small
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/transfers/bt-telemetry?include_torrents=false")
-                    .header(header::AUTHORIZATION, "Bearer metrics-secret")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(t1.status(), StatusCode::OK);
-        let t1_body: Value = serde_json::from_slice(
-            &axum::body::to_bytes(t1.into_body(), 1024 * 1024)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(t1_body["torrents_included"], false);
-        assert_eq!(t1_body["torrents_total"], 5);
-        assert!(t1_body.get("torrents").is_none());
-
-        let t2 = app_small
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/transfers/bt-telemetry?include_torrents=true&limit=2&offset=1")
-                    .header(header::AUTHORIZATION, "Bearer metrics-secret")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(t2.status(), StatusCode::OK);
-        let t2_body: Value = serde_json::from_slice(
-            &axum::body::to_bytes(t2.into_body(), 1024 * 1024)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(t2_body["torrents_returned"], 2);
-        assert_eq!(t2_body["torrents"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            ctrl_small.telem_calls.load(Ordering::SeqCst),
-            1,
-            "second bt-telemetry request within TTL must hit single-flight cache"
-        );
-
-        // 5. GET /api/v1/metrics requires auth
+        // 3. GET /api/v1/metrics requires auth
         let unauth = app_small
             .clone()
             .oneshot(
@@ -21232,7 +21296,7 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // 6. GET /api/v1/metrics returns valid OpenMetrics & bounded series (<= 120) regardless of torrent count
+        // 4. GET /api/v1/metrics returns valid OpenMetrics & bounded series (zero monarr_bt_*)
         let m_small = app_small
             .oneshot(
                 Request::builder()
@@ -21258,14 +21322,12 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
+        assert!(!small_text.contains("monarr_bt_"));
         let small_series = parse_and_validate_openmetrics(&small_text);
-        assert!(
-            small_series > 30 && small_series <= 120,
-            "series={small_series}"
-        );
+        assert!((10..=64).contains(&small_series), "series={small_series}");
 
-        // Now repeat with 1,000 torrents and verify exact same bounded series count (<= 120)!
-        let ctrl_big = Arc::new(BtObsTestControl::new(1000));
+        // Repeat with 1,000 torrents and verify exact same bounded series count!
+        let ctrl_big = Arc::new(TransferObsTestControl::new(1000));
         let app_big = build_router(
             WebAppState {
                 cfg,
@@ -21298,8 +21360,7 @@ mod tests {
             small_series, big_series,
             "OpenMetrics cardinality must remain invariant across 5 vs 1,000 torrents"
         );
-        assert!(big_series <= 120);
-        assert!(big_text.contains("monarr_bt_active_torrents 1000"));
+        assert!(big_text.contains("monarr_transfers_count{state=\"downloading\"} 334"));
     }
 
     #[tokio::test]
@@ -21588,6 +21649,2438 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_patch.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn w3c_crossseed_requester_rbac_returns_403_and_no_auth_with_users_fails_closed_401() {
+        struct CrossSeedRbacControl {
+            has_webhook_secret: bool,
+        }
+        #[async_trait]
+        impl ControlPlane for CrossSeedRbacControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: id.as_str().into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                if self.has_webhook_secret {
+                    Ok(json!({ "crossseed": { "webhook_secret": "[REDACTED]" } }))
+                } else {
+                    Ok(json!({ "crossseed": { "webhook_secret": null } }))
+                }
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn seerr_auth_check(&self) -> Result<Value> {
+                Ok(json!({ "users_total": 2, "setup_required": false }))
+            }
+            async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+                match token {
+                    "req-sess" => Ok(json!({
+                        "valid": true,
+                        "user": { "id": "u-req", "username": "alice", "role": "requester", "is_admin": false }
+                    })),
+                    "adm-sess" => Ok(json!({
+                        "valid": true,
+                        "user": { "id": "u-adm", "username": "admin", "role": "admin", "is_admin": true }
+                    })),
+                    _ => Ok(json!({ "valid": false })),
+                }
+            }
+            async fn list_requests(&self) -> Result<Value> {
+                Ok(json!([]))
+            }
+            async fn crossseed_webhook(&self, payload: Value) -> Result<Value> {
+                if payload.get("_auth_token").and_then(Value::as_str) == Some("wrong-secret") {
+                    return Err(MonarrError::Policy("unauthorized webhook secret".into()));
+                }
+                Ok(json!({ "webhook_ok": true, "payload": payload }))
+            }
+            async fn crossseed_announce(&self, payload: Value) -> Result<Value> {
+                if payload.get("_auth_token").and_then(Value::as_str) == Some("wrong-secret") {
+                    return Err(MonarrError::Policy("unauthorized webhook secret".into()));
+                }
+                Ok(json!({ "announce_ok": true, "payload": payload }))
+            }
+        }
+
+        // 1. Configured auth_token, no webhook_secret: requester session must get 403 (never 200).
+        let app_tok = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("adm-tok")),
+                    ..Default::default()
+                },
+                control: Arc::new(CrossSeedRbacControl {
+                    has_webhook_secret: false,
+                }),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        for uri in ["/api/v1/crossseed/webhook", "/api/v1/crossseed/announce"] {
+            let req_resp = app_tok
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::COOKIE, "monarr_session=req-sess")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"name":"Release.Test"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                req_resp.status(),
+                StatusCode::FORBIDDEN,
+                "requester session must be 403 on {uri}"
+            );
+
+            let adm_resp = app_tok
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::COOKIE, "monarr_session=adm-sess")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"name":"Release.Test"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                adm_resp.status(),
+                StatusCode::OK,
+                "admin session should be 200 on {uri}"
+            );
+        }
+
+        // Requester session still works on portal routes (/api/v1/requests).
+        let portal_ok = app_tok
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/requests")
+                    .header(header::COOKIE, "monarr_session=req-sess")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(portal_ok.status(), StatusCode::OK);
+
+        // 2. No auth_token, no webhook_secret, DB users exist: unauthenticated -> 401, requester -> 403, admin -> 200.
+        let app_users_no_tok = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: None,
+                    ..Default::default()
+                },
+                control: Arc::new(CrossSeedRbacControl {
+                    has_webhook_secret: false,
+                }),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        for uri in ["/api/v1/crossseed/webhook", "/api/v1/crossseed/announce"] {
+            let unauth = app_users_no_tok
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"name":"Release.Test"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                unauth.status(),
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated must fail closed 401 when DB users exist on {uri}"
+            );
+
+            let req_resp = app_users_no_tok
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::COOKIE, "monarr_session=req-sess")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"name":"Release.Test"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(req_resp.status(), StatusCode::FORBIDDEN);
+
+            let adm_resp = app_users_no_tok
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::COOKIE, "monarr_session=adm-sess")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"name":"Release.Test"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(adm_resp.status(), StatusCode::OK);
+        }
+
+        // 3. Webhook secret configured: requester without secret -> 403, requester with valid secret -> 200.
+        let app_wh = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("adm-tok")),
+                    ..Default::default()
+                },
+                control: Arc::new(CrossSeedRbacControl {
+                    has_webhook_secret: true,
+                }),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let req_no_sec = app_wh
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/crossseed/webhook")
+                    .header(header::COOKIE, "monarr_session=req-sess")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"Release.Test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(req_no_sec.status(), StatusCode::FORBIDDEN);
+
+        let req_with_sec = app_wh
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/crossseed/webhook?apikey=wh-secret-ok")
+                    .header(header::COOKIE, "monarr_session=req-sess")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"Release.Test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(req_with_sec.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn w3c_auth_ip_rate_limit_blocks_plex_pin_without_xff_and_handles_trusted_hops() {
+        struct PinControl;
+        #[async_trait]
+        impl ControlPlane for PinControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: id.as_str().into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn plex_auth_pin_create(&self) -> Result<Value> {
+                Ok(json!({ "id": 42, "code": "ABCD" }))
+            }
+        }
+
+        // 1. /auth/plex/pin x25 with NO XFF and NO ConnectInfo -> sentinel 0.0.0.0 locks at 429.
+        let app_no_ci = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: Arc::new(PinControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let mut saw_429 = false;
+        for _ in 0..25 {
+            let resp = app_no_ci
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/auth/plex/pin")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                saw_429 = true;
+                break;
+            }
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        assert!(
+            saw_429,
+            "/api/v1/auth/plex/pin x25 without XFF must trigger 429"
+        );
+
+        // 2. trusted_proxy_hops=0 ignores rotating spoofed X-Forwarded-For headers.
+        let app_hops0 = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    trusted_proxy_hops: 0,
+                    ..Default::default()
+                },
+                control: Arc::new(PinControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let peer_addr: SocketAddr = "203.0.113.55:4444".parse().unwrap();
+        let mut spoof_429 = false;
+        for idx in 0..15 {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/plex/pin")
+                .header("x-forwarded-for", format!("198.51.100.{}", idx + 1))
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer_addr));
+            let resp = app_hops0.clone().oneshot(req).await.unwrap();
+            if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                spoof_429 = true;
+                break;
+            }
+        }
+        assert!(
+            spoof_429,
+            "spoofed XFF rotation with trusted_proxy_hops=0 must still trigger 429"
+        );
+
+        // 3. trusted_proxy_hops=1 on loopback parses right-to-left XFF (ignoring client-prepended left hops).
+        let app_hops1 = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    trusted_proxy_hops: 1,
+                    auth_token: Some(SecretString::new("tok")),
+                    auth_max_failures: 3,
+                    auth_ban_secs: 60,
+                    ..Default::default()
+                },
+                control: Arc::new(PinControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let loopback: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        for idx in 0..10 {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/plex/pin")
+                .header(
+                    "x-forwarded-for",
+                    format!("10.0.0.{}, 198.51.100.10", idx + 1),
+                )
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback));
+            let resp = app_hops1.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        let mut locked_xff = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/plex/pin")
+            .header("x-forwarded-for", "9.9.9.9, 198.51.100.10")
+            .body(Body::empty())
+            .unwrap();
+        locked_xff.extensions_mut().insert(ConnectInfo(loopback));
+        let locked_resp = app_hops1.clone().oneshot(locked_xff).await.unwrap();
+        assert_eq!(locked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Distinct rightmost client IP behind trusted loopback proxy is not locked out.
+        let mut other_xff = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/plex/pin")
+            .header("x-forwarded-for", "198.51.100.11")
+            .body(Body::empty())
+            .unwrap();
+        other_xff.extensions_mut().insert(ConnectInfo(loopback));
+        assert_eq!(
+            app_hops1.clone().oneshot(other_xff).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Non-loopback peer ignores XFF even when trusted_proxy_hops=1.
+        let non_loopback: SocketAddr = "203.0.113.88:5555".parse().unwrap();
+        let mut non_lb_429 = false;
+        for idx in 0..15 {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/plex/pin")
+                .header("x-forwarded-for", format!("198.51.100.{}", idx + 50))
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(non_loopback));
+            if app_hops1.clone().oneshot(req).await.unwrap().status()
+                == StatusCode::TOO_MANY_REQUESTS
+            {
+                non_lb_429 = true;
+                break;
+            }
+        }
+        assert!(non_lb_429, "non-loopback ConnectInfo must never trust XFF");
+
+        // AuthRateLimiter in local_lan_auth_middleware also respects right-to-left XFF on trusted loopback.
+        for idx in 0..3 {
+            let mut bad_auth = Request::builder()
+                .uri("/api/v1/status")
+                .header(
+                    "x-forwarded-for",
+                    format!("1.2.3.{}, 198.51.100.77", idx + 1),
+                )
+                .header(header::AUTHORIZATION, "Bearer wrong")
+                .body(Body::empty())
+                .unwrap();
+            bad_auth.extensions_mut().insert(ConnectInfo(loopback));
+            assert_eq!(
+                app_hops1.clone().oneshot(bad_auth).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let mut banned_client = Request::builder()
+            .uri("/api/v1/status")
+            .header("x-forwarded-for", "8.8.8.8, 198.51.100.77")
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        banned_client.extensions_mut().insert(ConnectInfo(loopback));
+        assert_eq!(
+            app_hops1
+                .clone()
+                .oneshot(banned_client)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let mut clean_client = Request::builder()
+            .uri("/api/v1/status")
+            .header("x-forwarded-for", "198.51.100.78")
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        clean_client.extensions_mut().insert(ConnectInfo(loopback));
+        assert_eq!(
+            app_hops1.oneshot(clean_client).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn w3c_torznab_fails_closed_without_keys_unless_explicit_opt_out_or_direct_loopback_zero_users(
+    ) {
+        struct TorznabControl {
+            users_total: u64,
+        }
+        #[async_trait]
+        impl ControlPlane for TorznabControl {
+            async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+                Ok(())
+            }
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: id.as_str().into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn seerr_auth_check(&self) -> Result<Value> {
+                Ok(json!({
+                    "users_total": self.users_total,
+                    "setup_required": self.users_total == 0
+                }))
+            }
+            async fn torznab_proxy_request(
+                &self,
+                _indexer_id: Option<&str>,
+                _params: std::collections::BTreeMap<String, String>,
+            ) -> Result<Value> {
+                Ok(json!({
+                    "status_code": 200,
+                    "content_type": "application/xml; charset=utf-8",
+                    "body": "<rss/>"
+                }))
+            }
+        }
+
+        let app_zero_users = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    enable_torznab_proxy: true,
+                    torznab_api_key: None,
+                    auth_token: None,
+                    ..Default::default()
+                },
+                control: Arc::new(TorznabControl { users_total: 0 }),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // Missing ConnectInfo -> fail closed 401.
+        let no_ci = app_zero_users
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/torznab/all/api?t=caps")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_ci.status(), StatusCode::UNAUTHORIZED);
+
+        // Non-loopback ConnectInfo -> fail closed 401.
+        let mut remote_req = Request::builder()
+            .uri("/torznab/all/api?t=caps")
+            .body(Body::empty())
+            .unwrap();
+        remote_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 10], 5555))));
+        assert_eq!(
+            app_zero_users
+                .clone()
+                .oneshot(remote_req)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Proxied loopback ConnectInfo -> fail closed 401.
+        let mut proxied_lb = Request::builder()
+            .uri("/torznab/all/api?t=caps")
+            .header("x-forwarded-for", "198.51.100.2")
+            .body(Body::empty())
+            .unwrap();
+        proxied_lb
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555))));
+        assert_eq!(
+            app_zero_users
+                .clone()
+                .oneshot(proxied_lb)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Direct non-proxied loopback with zero DB users -> 200 OK.
+        let mut direct_lb = Request::builder()
+            .uri("/torznab/all/api?t=caps")
+            .body(Body::empty())
+            .unwrap();
+        direct_lb
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555))));
+        assert_eq!(
+            app_zero_users.oneshot(direct_lb).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Direct non-proxied loopback with DB users present -> fail closed 401.
+        let app_with_users = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    enable_torznab_proxy: true,
+                    torznab_api_key: None,
+                    auth_token: None,
+                    ..Default::default()
+                },
+                control: Arc::new(TorznabControl { users_total: 1 }),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let mut direct_lb_users = Request::builder()
+            .uri("/torznab/all/api?t=caps")
+            .body(Body::empty())
+            .unwrap();
+        direct_lb_users
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555))));
+        assert_eq!(
+            app_with_users
+                .oneshot(direct_lb_users)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Explicit allow_unauthenticated_non_loopback=true permits unauthenticated access.
+        let app_opt_out = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    enable_torznab_proxy: true,
+                    torznab_api_key: None,
+                    auth_token: None,
+                    allow_unauthenticated_non_loopback: true,
+                    ..Default::default()
+                },
+                control: Arc::new(TorznabControl { users_total: 1 }),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        assert_eq!(
+            app_opt_out
+                .oneshot(
+                    Request::builder()
+                        .uri("/torznab/all/api?t=caps")
+                        .body(Body::empty())
+                        .unwrap()
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn w3c_sidecar_proxy_blocks_302_redirect_and_rejects_metadata_urls() {
+        use axum::routing::{any, get};
+
+        let trap_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let trap_hits_srv = Arc::clone(&trap_hits);
+        let trap_app = Router::new().route(
+            "/{*rest}",
+            any(move || {
+                let hits = Arc::clone(&trap_hits_srv);
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (StatusCode::OK, Json(json!({ "secret": "imds-leaked" })))
+                }
+            }),
+        );
+        let trap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_addr = trap_listener.local_addr().unwrap();
+        let trap_handle = tokio::spawn(async move {
+            let _ = axum::serve(trap_listener, trap_app).await;
+        });
+
+        let redirect_app = Router::new().route(
+            "/{*rest}",
+            any(move || async move {
+                (
+                    StatusCode::FOUND,
+                    [(
+                        header::LOCATION,
+                        format!("http://{trap_addr}/latest/meta-data"),
+                    )],
+                    "",
+                )
+            }),
+        );
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let redir_handle = tokio::spawn(async move {
+            let _ = axum::serve(redir_listener, redirect_app).await;
+        });
+
+        let imds_redir_app = Router::new().route(
+            "/health",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(
+                        header::LOCATION,
+                        "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+                    )],
+                    "",
+                )
+            }),
+        );
+        let imds_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imds_addr = imds_listener.local_addr().unwrap();
+        let imds_handle = tokio::spawn(async move {
+            let _ = axum::serve(imds_listener, imds_redir_app).await;
+        });
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("sidecar-tok")),
+                    assistant_url: Some(format!("http://{imds_addr}")),
+                    tv_gateway_url: Some(format!("http://{redir_addr}")),
+                    ..Default::default()
+                },
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/assistant/status")
+                    .header(header::AUTHORIZATION, "Bearer sidecar-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_bytes = axum::body::to_bytes(status_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let status_json: Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status_json["assistant_ok"], false);
+        assert_eq!(status_json["tv_alerts_ok"], false);
+        assert_eq!(
+            trap_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "sidecar proxy must NEVER follow 302 redirect"
+        );
+
+        let alert_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tv-alerts")
+                    .header(header::AUTHORIZATION, "Bearer sidecar-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"title":"Test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alert_resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            trap_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "POST sidecar proxy must NEVER follow 302 redirect"
+        );
+
+        // Extended metadata / link-local / port-0 targets blocked by validate_outbound_service_url.
+        for bad_url in [
+            "http://100.100.100.200/latest/meta-data",
+            "http://[fe80::1]:8788/",
+            "http://[fd00:ec2::254]/",
+            "http://127.0.0.1:0/",
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri("/api/v1/config")
+                        .header(header::AUTHORIZATION, "Bearer sidecar-tok")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({ "web": { "assistant_url": bad_url } }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad_url}");
+        }
+
+        trap_handle.abort();
+        redir_handle.abort();
+        imds_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn w3c_mcp_body_limit_24mib_and_cap1_capability_token_auth() {
+        struct CapMockBridge {
+            static_tok: Option<SecretString>,
+        }
+        #[async_trait]
+        impl monarr_kernel::McpHttpBridge for CapMockBridge {
+            fn auth_token(&self) -> Option<&SecretString> {
+                self.static_tok.as_ref()
+            }
+            async fn handle_jsonrpc_bytes(&self, body: &[u8]) -> Option<Value> {
+                let req: Value = serde_json::from_slice(body).ok()?;
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req.get("id").cloned().unwrap_or(Value::Null),
+                    "result": { "cap_auth": false, "bytes": body.len() }
+                }))
+            }
+            async fn authorize_http_token(
+                &self,
+                token: &str,
+            ) -> std::result::Result<
+                Option<monarr_kernel::McpHttpAuthContext>,
+                monarr_kernel::McpHttpAuthError,
+            > {
+                match token {
+                    "cap1.denied" => Err(monarr_kernel::McpHttpAuthError::ScopeDenied(
+                        "missing mcp:write scope".into(),
+                    )),
+                    "cap1.invalid" => Err(monarr_kernel::McpHttpAuthError::Unauthorized(
+                        "expired capability token".into(),
+                    )),
+                    "cap1.valid" => Ok(Some(monarr_kernel::McpHttpAuthContext::new(
+                        "cap1-policy-ctx",
+                    ))),
+                    _ => Ok(None),
+                }
+            }
+            async fn handle_jsonrpc_bytes_with_auth(
+                &self,
+                body: &[u8],
+                auth: Option<monarr_kernel::McpHttpAuthContext>,
+            ) -> Option<Value> {
+                let req: Value = serde_json::from_slice(body).ok()?;
+                let cap_ok = auth.as_ref().and_then(|c| c.downcast_ref::<&'static str>())
+                    == Some(&"cap1-policy-ctx");
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req.get("id").cloned().unwrap_or(Value::Null),
+                    "result": { "cap_auth": cap_ok, "bytes": body.len() }
+                }))
+            }
+        }
+
+        let control: Arc<dyn ControlPlane> =
+            Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        let bridge: Arc<dyn monarr_kernel::McpHttpBridge> = Arc::new(CapMockBridge {
+            static_tok: Some(SecretString::new("mcp-static")),
+        });
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("web-static")),
+                    enable_mcp_http: true,
+                    ..Default::default()
+                },
+                control: Arc::clone(&control),
+                mcp: Some(bridge),
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // 1. 3 MiB JSON payload passes Axum DefaultBodyLimit (> 2 MiB default, <= 24 MiB).
+        let pad_3mib = "a".repeat(3 * 1024 * 1024);
+        let body_3mib = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{{"pad":"{pad_3mib}"}}}}"#
+        );
+        let ok_3mib = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, "Bearer mcp-static")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_3mib))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_3mib.status(), StatusCode::OK);
+
+        // 2. 25 MiB payload returns 413 Payload Too Large.
+        let body_25mib = vec![b' '; 25 * 1024 * 1024];
+        let err_25mib = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, "Bearer mcp-static")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_25mib))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_25mib.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 3. cap1.* capability token hooks: ScopeDenied -> 403, Unauthorized -> 401, Ok(ctx) -> 200.
+        let cap_denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, "Bearer cap1.denied")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cap_denied.status(), StatusCode::FORBIDDEN);
+
+        let cap_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, "Bearer cap1.invalid")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cap_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let cap_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, "Bearer cap1.valid")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cap_ok.status(), StatusCode::OK);
+        let cap_bytes = axum::body::to_bytes(cap_ok.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let cap_json: Value = serde_json::from_slice(&cap_bytes).unwrap();
+        assert_eq!(cap_json["result"]["cap_auth"], true);
+
+        // Even when static web/mcp auth_tokens are None, Bearer cap1.* still routes through authorize_http_token.
+        let app_no_static = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: None,
+                    enable_mcp_http: true,
+                    ..Default::default()
+                },
+                control,
+                mcp: Some(Arc::new(CapMockBridge { static_tok: None })),
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let cap_no_static_denied = app_no_static
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, "Bearer cap1.denied")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cap_no_static_denied.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn w3c_security_headers_enforce_coop_corp_and_validated_host_connect_src() {
+        let control: Arc<dyn ControlPlane> =
+            Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("hdr-tok")),
+                    allowed_hosts: vec!["monarr.home.arpa".to_string()],
+                    ..Default::default()
+                },
+                control,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // 1. Valid domain Host -> COOP, CORP, connect-src scoped to ws/wss://{host}, style-src preserved.
+        let ok_dom = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header(header::HOST, "monarr.home.arpa:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_dom.status(), StatusCode::OK);
+        assert_eq!(
+            ok_dom
+                .headers()
+                .get("cross-origin-opener-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("same-origin")
+        );
+        assert_eq!(
+            ok_dom
+                .headers()
+                .get("cross-origin-resource-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("same-origin")
+        );
+        let csp_dom = ok_dom
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(csp_dom.contains("style-src 'self' 'unsafe-inline'"));
+        assert!(csp_dom.contains(
+            "connect-src 'self' ws://monarr.home.arpa:8787 wss://monarr.home.arpa:8787;"
+        ));
+        assert!(!csp_dom.contains("ws: wss:"));
+
+        // 2. Valid IPv6 Host -> scoped ws/wss://[::1]:8787.
+        let ok_v6 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header(header::HOST, "[::1]:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_v6.status(), StatusCode::OK);
+        let csp_v6 = ok_v6
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(csp_v6.contains("connect-src 'self' ws://[::1]:8787 wss://[::1]:8787;"));
+
+        // 3. Missing Host -> falls back to connect-src 'self'.
+        let no_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_host.status(), StatusCode::OK);
+        let csp_none = no_host
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(csp_none.contains("connect-src 'self';"));
+
+        // 4. Disallowed / hostile Host returning 403 -> falls back to connect-src 'self' (no reflection).
+        for bad_host in ["evil.attacker.com:8787", "evil.com;script-src"] {
+            let bad = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/healthz")
+                        .header(header::HOST, bad_host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+            let csp_bad = bad
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .unwrap();
+            assert!(
+                csp_bad.contains("connect-src 'self';"),
+                "403 Host '{bad_host}' must fall back to connect-src 'self'; got: {csp_bad}"
+            );
+            assert!(!csp_bad.contains("evil."));
+        }
+    }
+
+    #[tokio::test]
+    async fn w2b_portal_assets_manager_rbac_and_shared_request_pii_redaction() {
+        struct PortalRbacControl;
+        #[async_trait]
+        impl ControlPlane for PortalRbacControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: id.as_str().into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn seerr_auth_check(&self) -> Result<Value> {
+                Ok(json!({ "users_total": 3, "setup_required": false }))
+            }
+            async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+                match token {
+                    "req-sess" => Ok(json!({
+                        "valid": true,
+                        "user": { "id": "u-alice", "username": "alice", "role": "requester" }
+                    })),
+                    "mgr-sess" => Ok(json!({
+                        "valid": true,
+                        "user": { "id": "u-mgr", "username": "morgan", "role": "manager" }
+                    })),
+                    "adm-sess" => Ok(json!({
+                        "valid": true,
+                        "user": { "id": "u-adm", "username": "admin", "role": "admin" }
+                    })),
+                    _ => Ok(json!({ "valid": false })),
+                }
+            }
+            async fn list_requests(&self) -> Result<Value> {
+                Ok(json!({
+                    "requests": [
+                        {
+                            "id": "r-own",
+                            "title": "Dune",
+                            "status": "pending",
+                            "user_id": "u-alice",
+                            "email": "alice@example.com",
+                            "requested_by": "alice"
+                        },
+                        {
+                            "id": "r-other",
+                            "title": "Arrival",
+                            "status": "approved",
+                            "user_id": "u-bob",
+                            "requested_by_user_id": "u-bob",
+                            "email": "bob@example.com",
+                            "user_email": "bob@example.com",
+                            "requested_by_email": "bob@example.com",
+                            "requested_by": "bob@example.com",
+                            "user": { "id": "u-bob", "email": "bob@example.com", "username": "bob" }
+                        }
+                    ]
+                }))
+            }
+            async fn approve_request(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "id": id, "status": "approved" }))
+            }
+            async fn decline_request(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "id": id, "status": "declined" }))
+            }
+            async fn seerr_list_users(&self) -> Result<Value> {
+                Ok(json!({ "users": [] }))
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: Arc::new(PortalRbacControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // 1. Authenticated requester gets 200 (not 403) on /assets/*, /favicon.ico, /manifest.webmanifest.
+        for path in [
+            "/assets/monarr-ui.css",
+            "/assets/monarr-ui.js",
+            "/favicon.ico",
+            "/manifest.webmanifest",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header(header::COOKIE, "monarr_session=req-sess")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "requester cookie must be allowed on {path}"
+            );
+        }
+
+        // 2. Manager session passes session_rbac_middleware for approve/decline but stays blocked from admin-only /api/v1/users.
+        let mgr_approve = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/request/r-other/approve")
+                    .header(header::COOKIE, "monarr_session=mgr-sess")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mgr_approve.status(), StatusCode::OK);
+
+        let mgr_decline = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/requests/r-other/decline")
+                    .header(header::COOKIE, "monarr_session=mgr-sess")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mgr_decline.status(), StatusCode::OK);
+
+        let mgr_users = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/users")
+                    .header(header::COOKIE, "monarr_session=mgr-sess")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mgr_users.status(), StatusCode::FORBIDDEN);
+
+        let req_approve = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/request/r-other/approve")
+                    .header(header::COOKIE, "monarr_session=req-sess")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(req_approve.status(), StatusCode::FORBIDDEN);
+
+        // 3. Q10: Shared feed keeps titles/status for requester while redacting other users' emails & internal IDs.
+        for list_path in ["/api/v1/request", "/api/v1/requests"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(list_path)
+                        .header(header::COOKIE, "monarr_session=req-sess")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let reqs = body["requests"].as_array().unwrap();
+            assert_eq!(reqs.len(), 2);
+            // Own entry preserved
+            assert_eq!(reqs[0]["title"], "Dune");
+            assert_eq!(reqs[0]["user_id"], "u-alice");
+            assert_eq!(reqs[0]["email"], "alice@example.com");
+            // Other user's entry keeps title/status, strips email & internal IDs
+            assert_eq!(reqs[1]["title"], "Arrival");
+            assert_eq!(reqs[1]["status"], "approved");
+            assert!(reqs[1].get("user_id").is_none());
+            assert!(reqs[1].get("requested_by_user_id").is_none());
+            assert!(reqs[1].get("email").is_none());
+            assert!(reqs[1].get("user_email").is_none());
+            assert!(reqs[1].get("requested_by_email").is_none());
+            assert_eq!(reqs[1]["requested_by"], "member");
+            assert!(reqs[1]["user"].get("id").is_none());
+            assert!(reqs[1]["user"].get("email").is_none());
+            assert!(!reqs[1].to_string().contains("bob@example.com"));
+            assert!(!reqs[1].to_string().contains("u-bob"));
+        }
+
+        // Manager & Admin still see full unredacted fields.
+        for sess in ["mgr-sess", "adm-sess"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/request")
+                        .header(header::COOKIE, format!("monarr_session={sess}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["requests"][1]["user_id"], "u-bob");
+            assert_eq!(body["requests"][1]["email"], "bob@example.com");
+        }
+    }
+
+    #[tokio::test]
+    async fn w2b_fail_closed_db_auth_and_delete_request() {
+        struct DbErrorControl {
+            auth_check_fails: AtomicBool,
+            list_requests_fails: AtomicBool,
+            delete_calls: AtomicU64,
+        }
+        #[async_trait]
+        impl ControlPlane for DbErrorControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: id.as_str().into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn seerr_auth_check(&self) -> Result<Value> {
+                if self.auth_check_fails.load(Ordering::SeqCst) {
+                    Err(MonarrError::Database("sqlite locked".into()))
+                } else {
+                    Ok(json!({ "users_total": 1, "setup_required": false }))
+                }
+            }
+            async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+                if token == "req-sess" {
+                    Ok(json!({
+                        "valid": true,
+                        "user": { "id": "u-alice", "username": "alice", "role": "requester" }
+                    }))
+                } else {
+                    Ok(json!({ "valid": false }))
+                }
+            }
+            async fn list_requests(&self) -> Result<Value> {
+                if self.list_requests_fails.load(Ordering::SeqCst) {
+                    Err(MonarrError::Database("requests query failed".into()))
+                } else {
+                    Ok(json!({ "requests": [] }))
+                }
+            }
+            async fn delete_request(&self, id: &str) -> Result<Value> {
+                self.delete_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "deleted": id }))
+            }
+        }
+
+        let ctrl = Arc::new(DbErrorControl {
+            auth_check_fails: AtomicBool::new(true),
+            list_requests_fails: AtomicBool::new(true),
+            delete_calls: AtomicU64::new(0),
+        });
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // 1. Transient DB error in seerr_auth_check fails closed with 503 (never grants admin_token!).
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 2. Transient DB error in list_requests fails closed and never falls through to delete_request.
+        ctrl.auth_check_fails.store(false, Ordering::SeqCst);
+        let del_err = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/request/r-victim")
+                    .header(header::COOKIE, "monarr_session=req-sess")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(ctrl.delete_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Unknown request id for non-admin fails closed with 404 (never invokes delete_request).
+        ctrl.list_requests_fails.store(false, Ordering::SeqCst);
+        let del_missing = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/request/r-missing")
+                    .header(header::COOKIE, "monarr_session=req-sess")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(ctrl.delete_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn w2b_auth_rate_limiter_no_public_reset_safe_eviction_and_plex_pin_guards() {
+        struct PinGuardControl {
+            apply_called: AtomicBool,
+        }
+        #[async_trait]
+        impl ControlPlane for PinGuardControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: id.as_str().into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn plex_auth_pin_check(
+                &self,
+                pin_id: u64,
+                apply: bool,
+                _server_url: Option<String>,
+            ) -> Result<Value> {
+                if apply {
+                    self.apply_called.store(true, Ordering::SeqCst);
+                }
+                Ok(json!({ "id": pin_id, "authenticated": false, "applied": apply }))
+            }
+        }
+
+        // 1. AuthRateLimiter safe eviction never wipes active bans at 4,096+ IPs.
+        let lim = AuthRateLimiter::new(2, 600);
+        let banned_ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1));
+        lim.record_failure(banned_ip);
+        lim.record_failure(banned_ip);
+        assert!(lim.check_banned(banned_ip).is_some());
+        for i in 0..4200u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                10,
+                ((i >> 16) & 0xff) as u8,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ));
+            lim.record_failure(ip);
+        }
+        assert!(
+            lim.check_banned(banned_ip).is_some(),
+            "active ban must never be evicted by table pressure"
+        );
+
+        // 2. Public 2xx routes (/healthz, /api/v1/auth/me) must NEVER reset AuthRateLimiter failures.
+        let ctrl = Arc::new(PinGuardControl {
+            apply_called: AtomicBool::new(false),
+        });
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("good-tok")),
+                    auth_max_failures: 3,
+                    auth_ban_secs: 120,
+                    ..Default::default()
+                },
+                control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let attacker = SocketAddr::from(([198, 51, 100, 99], 5555));
+        for _ in 0..2 {
+            let mut req = Request::builder()
+                .uri("/api/v1/status")
+                .header(header::AUTHORIZATION, "Bearer wrong")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(attacker));
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        for pub_path in ["/healthz", "/api/v1/auth/me"] {
+            let mut pub_req = Request::builder()
+                .uri(pub_path)
+                .header(header::AUTHORIZATION, "Bearer wrong")
+                .body(Body::empty())
+                .unwrap();
+            pub_req.extensions_mut().insert(ConnectInfo(attacker));
+            assert_eq!(
+                app.clone().oneshot(pub_req).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        // 3rd failure locks out immediately -> 4th request gets 429!
+        let mut third_bad = Request::builder()
+            .uri("/api/v1/status")
+            .header(header::AUTHORIZATION, "Bearer wrong")
+            .body(Body::empty())
+            .unwrap();
+        third_bad.extensions_mut().insert(ConnectInfo(attacker));
+        assert_eq!(
+            app.clone().oneshot(third_bad).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let mut locked = Request::builder()
+            .uri("/api/v1/status")
+            .header(header::AUTHORIZATION, "Bearer good-tok")
+            .body(Body::empty())
+            .unwrap();
+        locked.extensions_mut().insert(ConnectInfo(attacker));
+        assert_eq!(
+            app.clone().oneshot(locked).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // 3. GET /api/v1/auth/plex/pin/{id}?apply=true rejects unauthenticated caller without mutating config.
+        let pin_peer = SocketAddr::from(([203, 0, 113, 12], 3333));
+        let mut unauth_apply = Request::builder()
+            .uri("/api/v1/auth/plex/pin/42?apply=true")
+            .body(Body::empty())
+            .unwrap();
+        unauth_apply.extensions_mut().insert(ConnectInfo(pin_peer));
+        assert_eq!(
+            app.clone().oneshot(unauth_apply).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(!ctrl.apply_called.load(Ordering::SeqCst));
+
+        // Admin ?apply=true succeeds.
+        let mut admin_apply = Request::builder()
+            .uri("/api/v1/auth/plex/pin/42?apply=true")
+            .header(header::AUTHORIZATION, "Bearer good-tok")
+            .body(Body::empty())
+            .unwrap();
+        admin_apply.extensions_mut().insert(ConnectInfo(pin_peer));
+        assert_eq!(
+            app.clone().oneshot(admin_apply).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(ctrl.apply_called.load(Ordering::SeqCst));
+
+        // GET /api/v1/auth/plex/pin/{id} is rate-limited by AuthIpLimiter (429 after 10 attempts).
+        let spam_peer = SocketAddr::from(([203, 0, 113, 13], 4444));
+        let mut got_429 = false;
+        for _ in 0..15 {
+            let mut req = Request::builder()
+                .uri("/api/v1/auth/plex/pin/99")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(spam_peer));
+            if app.clone().oneshot(req).await.unwrap().status() == StatusCode::TOO_MANY_REQUESTS {
+                got_429 = true;
+                break;
+            }
+        }
+        assert!(
+            got_429,
+            "GET /api/v1/auth/plex/pin/{{id}} must enforce AuthIpLimiter"
+        );
+    }
+
+    #[tokio::test]
+    async fn w2b_mcp_self_auth_with_users_no_web_token() {
+        struct UsersControl;
+        #[async_trait]
+        impl ControlPlane for UsersControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![ModuleDescriptor {
+                    id: ModuleId::Mcp,
+                    display_name: "MCP".into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled: true,
+                    state: ModuleState::Running,
+                    last_error: None,
+                }]
+            }
+            async fn require_module_enabled(&self, id: ModuleId) -> Result<()> {
+                if id == ModuleId::Mcp {
+                    Ok(())
+                } else {
+                    Err(MonarrError::ModuleNotCompiled(id))
+                }
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: id.as_str().into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn seerr_auth_check(&self) -> Result<Value> {
+                Ok(json!({ "users_total": 2, "setup_required": false }))
+            }
+            async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+                if token == "req-sess" {
+                    Ok(json!({
+                        "valid": true,
+                        "user": { "id": "u-1", "username": "alice", "role": "requester" }
+                    }))
+                } else {
+                    Ok(json!({ "valid": false }))
+                }
+            }
+        }
+
+        struct CapBridge {
+            static_tok: Option<SecretString>,
+        }
+        #[async_trait]
+        impl McpHttpBridge for CapBridge {
+            fn auth_token(&self) -> Option<&SecretString> {
+                self.static_tok.as_ref()
+            }
+            async fn handle_jsonrpc_bytes(&self, _body: &[u8]) -> Option<Value> {
+                Some(json!({ "jsonrpc": "2.0", "id": 1, "result": {} }))
+            }
+            async fn authorize_http_token(
+                &self,
+                token: &str,
+            ) -> std::result::Result<Option<McpHttpAuthContext>, McpHttpAuthError> {
+                if token == "cap1.allowed" {
+                    Ok(Some(McpHttpAuthContext::new("cap-ok".to_string())))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+        // A. web.auth_token = None, local users exist, dedicated mcp.auth_token set.
+        let app_mcp_tok = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: None,
+                    enable_mcp_http: true,
+                    ..Default::default()
+                },
+                control: Arc::new(UsersControl),
+                mcp: Some(Arc::new(CapBridge {
+                    static_tok: Some(SecretString::new("mcp-only-tok")),
+                })),
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let ok_static = app_mcp_tok
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, "Bearer mcp-only-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ping_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_static.status(), StatusCode::OK);
+
+        let unauth_static = app_mcp_tok
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ping_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_static.status(), StatusCode::UNAUTHORIZED);
+
+        // B. web.auth_token = None, mcp.auth_token = None, local users exist: cap1.* allowed, unauth=401, requester=403.
+        let app_cap = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: None,
+                    enable_mcp_http: true,
+                    ..Default::default()
+                },
+                control: Arc::new(UsersControl),
+                mcp: Some(Arc::new(CapBridge { static_tok: None })),
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let ok_cap = app_cap
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, "Bearer cap1.allowed")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ping_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_cap.status(), StatusCode::OK);
+
+        let unauth_cap = app_cap
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ping_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_cap.status(), StatusCode::UNAUTHORIZED);
+
+        let req_cookie_cap = app_cap
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::COOKIE, "monarr_session=req-sess")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ping_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(req_cookie_cap.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn w2b_strict_origin_csrf_media_cookie_live_cfg_and_assistant_bearer() {
+        struct SessionMediaControl;
+        #[async_trait]
+        impl ControlPlane for SessionMediaControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![ModuleDescriptor {
+                    id: ModuleId::MediaServer,
+                    display_name: "MediaServer".into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled: true,
+                    state: ModuleState::Running,
+                    last_error: None,
+                }]
+            }
+            async fn require_module_enabled(&self, id: ModuleId) -> Result<()> {
+                if id == ModuleId::MediaServer {
+                    Ok(())
+                } else {
+                    Err(MonarrError::ModuleNotCompiled(id))
+                }
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: id.as_str().into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+                match token {
+                    "adm-cookie" => Ok(json!({
+                        "valid": true,
+                        "user": { "id": "u-adm", "username": "admin", "role": "admin" }
+                    })),
+                    "req-cookie" => Ok(json!({
+                        "valid": true,
+                        "user": { "id": "u-req", "username": "guest", "role": "requester" }
+                    })),
+                    _ => Ok(json!({ "valid": false })),
+                }
+            }
+        }
+
+        // 1. Strict full-origin (scheme + host + port) CSRF checks.
+        assert!(is_same_origin_header(
+            "http://127.0.0.1:7878",
+            "127.0.0.1:7878",
+            "http"
+        ));
+        assert!(is_same_origin_header(
+            "http://[::1]:7878",
+            "[::1]:7878",
+            "http"
+        ));
+        assert!(is_same_origin_header(
+            "https://monarr.home.arpa",
+            "monarr.home.arpa:443",
+            "https"
+        ));
+        assert!(!is_same_origin_header(
+            "http://127.0.0.1:9999",
+            "127.0.0.1:7878",
+            "http"
+        ));
+        assert!(!is_same_origin_header(
+            "https://127.0.0.1:7878",
+            "127.0.0.1:7878",
+            "http"
+        ));
+
+        // 2. is_request_secure_for_cfg trusts X-Forwarded-Proto ONLY when trusted_proxy_hops > 0 on loopback.
+        let mut xfp_hdrs = HeaderMap::new();
+        xfp_hdrs.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        let cfg_hops0 = WebConfig {
+            trusted_proxy_hops: 0,
+            cookie_secure: false,
+            ..Default::default()
+        };
+        let lb_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let ext_ip: IpAddr = "203.0.113.5".parse().unwrap();
+        assert!(!auth::is_request_secure_for_cfg(
+            &xfp_hdrs,
+            &cfg_hops0,
+            Some(lb_ip)
+        ));
+        let cfg_hops1 = WebConfig {
+            trusted_proxy_hops: 1,
+            cookie_secure: false,
+            ..Default::default()
+        };
+        assert!(auth::is_request_secure_for_cfg(
+            &xfp_hdrs,
+            &cfg_hops1,
+            Some(lb_ip)
+        ));
+        assert!(!auth::is_request_secure_for_cfg(
+            &xfp_hdrs,
+            &cfg_hops1,
+            Some(ext_ip)
+        ));
+
+        // 3. resolve_request_client_ip fails closed to 0.0.0.0 (never 127.0.0.1) on missing/malformed XFF with trusted_proxy_hops > 0.
+        let lb_sa = SocketAddr::from(([127, 0, 0, 1], 51234));
+        assert_eq!(
+            auth::resolve_request_client_ip(Some(lb_sa), &HeaderMap::new(), 1),
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        );
+        let mut bad_xff = HeaderMap::new();
+        bad_xff.insert("x-forwarded-for", HeaderValue::from_static("not-an-ip"));
+        assert_eq!(
+            auth::resolve_request_client_ip(Some(lb_sa), &bad_xff, 1),
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        );
+
+        // 4. Media cookie auth + trusted internal header forwarding + live_web_cfg token rotation.
+        let (sess_hdr_name, sess_hdr_nonce) = internal_session_auth_header();
+        let (lan_hdr_name, lan_hdr_nonce) = internal_lan_bypass_header();
+        assert!(!sess_hdr_nonce.is_empty());
+        assert!(!lan_hdr_nonce.is_empty());
+        assert_eq!(sess_hdr_name, "x-monarr-internal-session-ok");
+        assert_eq!(lan_hdr_name, "x-monarr-internal-lan-bypass");
+
+        let media_router = Router::new().route(
+            "/test.mkv",
+            get(move |headers: HeaderMap| async move {
+                let trusted = headers.get(sess_hdr_name).and_then(|v| v.to_str().ok())
+                    == Some(sess_hdr_nonce);
+                if trusted {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            }),
+        );
+        let boot_cfg = WebConfig {
+            auth_token: Some(SecretString::new("old-tok")),
+            allowed_hosts: vec!["monarr.home.arpa".to_string()],
+            trusted_proxy_hops: 1,
+            ..Default::default()
+        };
+        let live_cfg = Arc::new(RwLock::new(boot_cfg.clone()));
+        let app = build_router_with_live_config(
+            WebAppState {
+                cfg: boot_cfg,
+                control: Arc::new(SessionMediaControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            Some(media_router),
+            Arc::clone(&live_cfg),
+        );
+
+        // Cross-port POST blocked with 403.
+        let xport = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/guardian/prune")
+                    .header(header::HOST, "127.0.0.1:7878")
+                    .header(header::ORIGIN, "http://127.0.0.1:9999")
+                    .header(header::AUTHORIZATION, "Bearer old-tok")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(xport.status(), StatusCode::FORBIDDEN);
+
+        // Admin monarr_session cookie authorizes non-loopback /media/test.mkv and injects trusted internal header.
+        let mut media_adm = Request::builder()
+            .uri("/media/test.mkv")
+            .header(header::COOKIE, "monarr_session=adm-cookie")
+            .body(Body::empty())
+            .unwrap();
+        media_adm
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 6000))));
+        assert_eq!(
+            app.clone().oneshot(media_adm).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Non-admin monarr_session cookie is rejected on /media/test.mkv with 403.
+        let mut media_req = Request::builder()
+            .uri("/media/test.mkv")
+            .header(header::COOKIE, "monarr_session=req-cookie")
+            .body(Body::empty())
+            .unwrap();
+        media_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 6001))));
+        assert_eq!(
+            app.clone().oneshot(media_req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Rotating auth_token in live_web_cfg rejects old-tok and accepts new-tok immediately.
+        {
+            let mut w = live_cfg.write().await;
+            w.auth_token = Some(SecretString::new("new-tok"));
+        }
+        let old_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .header(header::AUTHORIZATION, "Bearer old-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let new_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .header(header::AUTHORIZATION, "Bearer new-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_resp.status(), StatusCode::OK);
+
+        // 5. proxy_json_post_with_auth attaches Authorization: Bearer when token is provided.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let authed = raw
+                    .lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: bearer assist-sec-99"));
+                let body = if authed {
+                    r#"{"ok":true}"#
+                } else {
+                    r#"{"ok":false,"error":"unauthorized"}"#
+                };
+                let status_line = if authed {
+                    "HTTP/1.1 200 OK"
+                } else {
+                    "HTTP/1.1 401 Unauthorized"
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let (st_code, payload) = proxy_json_post_with_auth(
+            format!("http://{addr}/v1/config"),
+            json!({ "auto_triage_enabled": true }),
+            5,
+            Some("assist-sec-99"),
+        )
+        .await;
+        assert_eq!(st_code, StatusCode::OK);
+        assert_eq!(payload["ok"], true);
+        let _ = mock_srv.await;
+    }
+
+    #[tokio::test]
+    async fn w2b_healthz_probes_control_plane_and_ws_idle_ping_reaps() {
+        struct HealthControl {
+            mode: std::sync::atomic::AtomicU8, // 0 = ok (wal), 1 = db error, 2 = journal unknown
+        }
+        #[async_trait]
+        impl ControlPlane for HealthControl {
+            async fn status_json(&self) -> Result<Value> {
+                match self.mode.load(Ordering::SeqCst) {
+                    0 => Ok(json!({ "db_journal_mode": "wal" })),
+                    1 => Err(MonarrError::Database("sqlite closed".into())),
+                    _ => Ok(json!({ "db_journal_mode": "unknown" })),
+                }
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: id.as_str().into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+        }
+
+        // 1. /healthz and /api/v1/health reflect live ControlPlane/DB health (200 ok vs 503 degraded).
+        let ctrl = Arc::new(HealthControl {
+            mode: std::sync::atomic::AtomicU8::new(0),
+        });
+        let app_ok = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        for ep in ["/healthz", "/api/v1/health"] {
+            let r = app_ok
+                .clone()
+                .oneshot(Request::builder().uri(ep).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+
+        ctrl.mode.store(1, Ordering::SeqCst);
+        let app_err = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let r_err = app_err
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        ctrl.mode.store(2, Ordering::SeqCst);
+        let app_unk = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let r_unk = app_unk
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unk.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 2. handle_ws_with_keepalive emits server Ping (0x89) and reaps silent peer after idle_timeout.
+        let events = EventBus::default();
+        let tel = Arc::new(WebTelemetryState::with_runtime(
+            events.clone(),
+            "http://127.0.0.1:8788".into(),
+        ));
+        let tel_route = Arc::clone(&tel);
+        let events_route = events.clone();
+        let ws_app = Router::new().route(
+            "/ws/test",
+            get(move |ws: WebSocketUpgrade| {
+                let tel_c = Arc::clone(&tel_route);
+                let ev_c = events_route.clone();
+                async move {
+                    let permit = tel_c.try_acquire_ws_permit().unwrap();
+                    ws.on_upgrade(move |socket| {
+                        handle_ws_with_keepalive(
+                            socket,
+                            ev_c,
+                            tel_c,
+                            permit,
+                            Duration::from_millis(25),
+                            Duration::from_millis(80),
+                        )
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, ws_app).await;
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws/test HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 1024];
+        let mut saw_ping = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    if buf[..n].windows(2).any(|w| w == [0x89, 0x00]) {
+                        saw_ping = true;
+                    }
+                    if tel.ws_events_active.load(Ordering::Relaxed) == 0 && saw_ping {
+                        break;
+                    }
+                }
+                _ => {
+                    if tel.ws_events_active.load(Ordering::Relaxed) == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_ping, "server must emit RFC 6455 Ping keepalive frame");
+        assert_eq!(
+            tel.ws_events_active.load(Ordering::Relaxed),
+            0,
+            "silent idle WS peer must be reaped and release WsActiveGuard slot"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn w2b_transfer_limits_get_returns_unsupported_200_only_when_no_limits_backend_configured(
+    ) {
+        struct LimitsProbeControl {
+            registered_backends: RwLock<Vec<String>>,
+        }
+        #[async_trait]
+        impl ControlPlane for LimitsProbeControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: id.as_str().into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn transfer_global_limits_for_instance(
+                &self,
+                instance_id: Option<&str>,
+                _update: Option<Value>,
+            ) -> Result<Value> {
+                if let Some(id) = instance_id {
+                    Err(MonarrError::Transfer {
+                        backend: id.into(),
+                        message: "connection refused".into(),
+                    })
+                } else {
+                    Err(MonarrError::Transfer {
+                        backend: "router".into(),
+                        message: "no transfer backend supports global speed limits".into(),
+                    })
+                }
+            }
+            async fn transfer_routing_status(&self) -> Result<Value> {
+                let backends = self.registered_backends.read().await.clone();
+                Ok(json!({ "registered_backends": backends }))
+            }
+        }
+
+        let ctrl = Arc::new(LimitsProbeControl {
+            registered_backends: RwLock::new(Vec::new()),
+        });
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // 1. Fresh zero-client install -> 200 OK { supported: false, zeroed limit fields }
+        let r0 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transfers/limits")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r0.status(), StatusCode::OK);
+        let j0: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r0.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(j0["supported"], false);
+        assert_eq!(j0["download_limit_bps"], 0);
+        assert_eq!(j0["upload_limit_bps"], 0);
+        assert_eq!(j0["alt_speed_enabled"], false);
+        assert_eq!(j0["current_dl_rate_bps"], 0);
+        assert_eq!(j0["current_ul_rate_bps"], 0);
+        assert_eq!(j0["instance_id"], "");
+
+        // 2. Usenet-only install (no qBit configured) -> 200 OK { supported: false }
+        *ctrl.registered_backends.write().await = vec!["usenet".into()];
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transfers/limits")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        // 3. Configured qBit backend experiencing outage -> STILL 502 Bad Gateway!
+        *ctrl.registered_backends.write().await = vec!["qbittorrent".into()];
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transfers/limits")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::BAD_GATEWAY);
+
+        // 4. Explicit ?instance_id= error -> STILL 502 Bad Gateway even when 0 backends registered!
+        ctrl.registered_backends.write().await.clear();
+        let r3 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transfers/limits?instance_id=qbit-main")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::BAD_GATEWAY);
     }
 }
 

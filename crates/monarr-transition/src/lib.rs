@@ -932,7 +932,7 @@ mod tests {
             CutoverDomain::CrossSeed
         );
 
-        // 2. NAS profile without bt-native chooses Qbittorrent & skips uncompiled modules
+        // 2. NAS profile chooses Qbittorrent & skips uncompiled modules
         let report = DiscoveryReport {
             discovered_at: Utc::now(),
             docker_available: false,
@@ -1087,6 +1087,12 @@ mod tests {
                     cookie_slot: None,
                     extra_params: BTreeMap::new(),
                 }],
+                remote_path_mappings: vec![HarvestedRemotePathMapping {
+                    source_app_id: "sonarr".into(),
+                    host: "127.0.0.1".into(),
+                    remote_path: PathBuf::from("/downloads"),
+                    local_path: PathBuf::from("/data/downloads"),
+                }],
                 ..Default::default()
             },
             secrets_sealed_count: 3,
@@ -1096,7 +1102,6 @@ mod tests {
 
         let topo = analyze_topology(&report);
         let plan_opts = TransitionPlanOptions {
-            bt_native_compiled: false,
             compiled_modules: Some(vec![
                 ModuleId::Web,
                 ModuleId::Mcp,
@@ -1132,6 +1137,14 @@ mod tests {
             parsed_cfg.clients.default_backend,
             TransferBackendKind::Qbittorrent
         );
+        let qbit_cfg = parsed_cfg
+            .clients
+            .qbittorrent
+            .as_ref()
+            .expect("primary qBit config emitted");
+        assert_eq!(qbit_cfg.path_mappings.len(), 1);
+        assert_eq!(qbit_cfg.path_mappings[0].remote_prefix, "/downloads");
+        assert_eq!(qbit_cfg.path_mappings[0].local_prefix, "/data/downloads");
         assert_eq!(
             parsed_cfg.clients.tracker_routes.get("broadcasthe.net"),
             Some(&TransferBackendKind::Qbittorrent)
@@ -1150,11 +1163,10 @@ mod tests {
                     CutoverDomain::Tv,
                 ],
                 enable_compat_shims: false,
-                migrate_non_whitelist_transfers: true,
+                migrate_non_whitelist_transfers: false,
                 dry_run: true,
             },
             &CutoverOptions {
-                bt_native_compiled: false,
                 compiled_modules: plan_opts.compiled_modules.clone(),
             },
         );

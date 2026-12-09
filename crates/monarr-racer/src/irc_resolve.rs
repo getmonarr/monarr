@@ -1,17 +1,22 @@
 use crate::definitions::{shared_definitions, DefinitionRegistry};
 use async_trait::async_trait;
 use monarr_core::irc_locator::{
-    AnnounceDownloadResolver, IrcAnnounceLocator, ResolvedDownloadSpec, ResolvedTorrentBytes,
+    AnnounceDownloadResolver, BtnTorrentIdResolver, IrcAnnounceLocator, ResolvedDownloadSpec,
+    ResolvedTorrentBytes,
 };
+use monarr_core::policy::assert_safe_btn_download_url;
 use monarr_core::{
-    redact_embedded_urls, redact_url_secrets, MonarrError, Result, SecretString, SecretVault,
-    DEFAULT_MAX_TORRENT_BYTES,
+    redact_embedded_urls, redact_url_secrets, IndexerSearchIntent, MonarrError, Result,
+    SecretString, SecretVault, DEFAULT_MAX_TORRENT_BYTES,
 };
-use monarr_db::Database;
-use monarr_kernel::http::{validate_http_url, HttpClientPool};
+use monarr_db::{Database, PersistentHourlyQuotaBudget};
+use monarr_kernel::http::{
+    read_bounded_json, validate_http_url_with_policy, HttpClientPool, IpScopePolicy,
+};
 use monarr_kernel::memory::LruCache;
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -170,6 +175,8 @@ impl TrackerSecretProvider for VaultSecretProvider {
     }
 }
 
+pub type BtnTorrentIdResolverSlot = Arc<tokio::sync::RwLock<Option<Arc<dyn BtnTorrentIdResolver>>>>;
+
 /// Standalone `AnnounceDownloadResolver` for `monarr-racer`, resolving:
 /// - `irc://staged/<announce_id>` from `AnnounceSecretCache`
 /// - `irc://<tracker_key>/torrent/<id>[?slug=...]` from Vault/definitions/BTN JSON-RPC
@@ -186,6 +193,9 @@ pub struct RacerAnnounceResolver {
     definitions: Arc<DefinitionRegistry>,
     allow_private_urls: bool,
     btn_rpc_endpoint: String,
+    btn_rpc_slot: Option<BtnTorrentIdResolverSlot>,
+    btn_budget: Option<Arc<PersistentHourlyQuotaBudget>>,
+    next_rpc_id: Arc<AtomicU64>,
 }
 
 impl RacerAnnounceResolver {
@@ -198,6 +208,9 @@ impl RacerAnnounceResolver {
             definitions: Arc::new(shared_definitions().clone()),
             allow_private_urls: false,
             btn_rpc_endpoint: "https://api.broadcasthe.net/".to_string(),
+            btn_rpc_slot: None,
+            btn_budget: None,
+            next_rpc_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -232,8 +245,26 @@ impl RacerAnnounceResolver {
         self
     }
 
+    pub fn with_btn_rpc_slot(mut self, slot: BtnTorrentIdResolverSlot) -> Self {
+        self.btn_rpc_slot = Some(slot);
+        self
+    }
+
+    pub fn with_btn_budget(mut self, budget: Arc<PersistentHourlyQuotaBudget>) -> Self {
+        self.btn_budget = Some(budget);
+        self
+    }
+
     pub fn secret_cache(&self) -> &Arc<AnnounceSecretCache> {
         &self.secret_cache
+    }
+
+    fn ip_scope_policy(&self) -> IpScopePolicy {
+        if self.allow_private_urls {
+            IpScopePolicy::AllowPrivateButBlockMetadata
+        } else {
+            IpScopePolicy::PublicOnly
+        }
     }
 
     async fn read_secret(&self, key: &str) -> Result<Option<SecretString>> {
@@ -275,16 +306,42 @@ impl RacerAnnounceResolver {
         let api_key = self
             .require_secret(&["btn.api_key"], "BTN JSON-RPC API key")
             .await?;
-        let url = validate_http_url(&self.btn_rpc_endpoint, self.allow_private_urls)?;
+        let url = validate_http_url_with_policy(&self.btn_rpc_endpoint, self.ip_scope_policy())?;
+        let budget = if let Some(ref b) = self.btn_budget {
+            Arc::clone(b)
+        } else if let Some(ref db) = self.db {
+            Arc::new(
+                PersistentHourlyQuotaBudget::load_from_db((**db).clone(), "btn", 150, 30).await?,
+            )
+        } else {
+            return Err(MonarrError::Policy(
+                "BTN JSON-RPC standalone fallback requires a configured Database or PersistentHourlyQuotaBudget (fail-closed quota guard)".into(),
+            ));
+        };
+        budget
+            .try_acquire(IndexerSearchIntent::RacerAnnounce)
+            .await
+            .map_err(|msg| MonarrError::Indexer {
+                indexer: "btn".to_string(),
+                message: msg,
+            })?;
+
+        let req_id = format!(
+            "monarr-racer-btn-{}",
+            self.next_rpc_id.fetch_add(1, Ordering::Relaxed)
+        );
+        // BTN API strictly uses JSON-RPC 1.0 (`method`, `params` array, string `id`, NO `"jsonrpc"` key).
         let payload = serde_json::json!({
-            "jsonrpc": "2.0",
             "method": "getTorrents",
             "params": [api_key.expose_secret().trim(), { "id": torrent_id }, 1],
-            "id": 1
+            "id": req_id
         });
-        let resp = self
-            .http
-            .no_proxy()
+        let client = if self.allow_private_urls {
+            self.http.no_redirect_lan_safe()
+        } else {
+            self.http.no_redirect_ssrf()
+        };
+        let resp = client
             .post(url)
             .timeout(Duration::from_secs(15))
             .json(&payload)
@@ -297,10 +354,7 @@ impl RacerAnnounceResolver {
                 resp.status()
             )));
         }
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("BTN JSON-RPC parse error: {e}")))?;
+        let body: serde_json::Value = read_bounded_json(resp, 2 * 1024 * 1024).await?;
         if let Some(err) = body.get("error").filter(|v| !v.is_null()) {
             return Err(MonarrError::Indexer {
                 indexer: "btn".to_string(),
@@ -343,7 +397,9 @@ impl RacerAnnounceResolver {
         let norm = normalize_tracker_key(tracker);
         match norm.as_str() {
             "btn" => {
+                // (a) Check repeat-snatch ledger first.
                 self.check_btn_not_already_snatched(torrent_id).await?;
+                // (b) Direct authkey+passkey download URL without spending JSON-RPC quota.
                 if let (Some(ak), Some(pk)) = (
                     self.read_secret("btn.authkey").await?,
                     self.read_secret("btn.passkey").await?,
@@ -365,6 +421,20 @@ impl RacerAnnounceResolver {
                         });
                     }
                 }
+                // (c) Injected shared BtnTorrentIdResolver (BtnJsonRpcClient).
+                let injected = if let Some(ref slot) = self.btn_rpc_slot {
+                    slot.read().await.clone()
+                } else {
+                    None
+                };
+                if let Some(resolver) = injected {
+                    let mut spec = resolver.resolve_btn_torrent_id(torrent_id).await?;
+                    assert_safe_btn_download_url(spec.download_url.expose_secret())?;
+                    spec.tracker_key = "btn".to_string();
+                    spec.no_proxy = true;
+                    return Ok(spec);
+                }
+                // (d) Standalone JSON-RPC 1.0 fallback (ONLY when no BtnTorrentIdResolver is wired).
                 self.resolve_btn_via_json_rpc(torrent_id).await
             }
             "ptp" => {
@@ -698,13 +768,8 @@ impl AnnounceDownloadResolver for RacerAnnounceResolver {
             };
         }
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            let parsed = validate_http_url(trimmed, self.allow_private_urls)?;
-            if parsed
-                .host_str()
-                .is_some_and(|h| h.contains("broadcasthe.net"))
-            {
-                assert_safe_btn_download_url(trimmed)?;
-            }
+            let parsed = validate_http_url_with_policy(trimmed, self.ip_scope_policy())?;
+            assert_safe_btn_download_url(trimmed)?;
             return Ok(ResolvedDownloadSpec {
                 indexer_id: None,
                 tracker_key: parsed.host_str().unwrap_or("generic").to_ascii_lowercase(),
@@ -726,17 +791,15 @@ impl AnnounceDownloadResolver for RacerAnnounceResolver {
     ) -> Result<ResolvedTorrentBytes> {
         const MAX_REDIRECT_HOPS: usize = 3;
         let spec = self.resolve_announced_download_url(announce_url).await?;
-        let initial_url =
-            validate_http_url(spec.download_url.expose_secret(), self.allow_private_urls)?;
-        if spec.tracker_key == "btn"
-            || initial_url
-                .host_str()
-                .is_some_and(|h| h.contains("broadcasthe.net") || h.contains("landof.tv"))
-        {
-            assert_safe_btn_download_url(initial_url.as_str())?;
-        }
+        let policy = self.ip_scope_policy();
+        let initial_url = validate_http_url_with_policy(spec.download_url.expose_secret(), policy)?;
+        assert_safe_btn_download_url(initial_url.as_str())?;
         let cap = max_bytes.clamp(1, DEFAULT_MAX_TORRENT_BYTES);
-        let client = self.http.no_redirect();
+        let client = if self.allow_private_urls {
+            self.http.no_redirect_lan_safe()
+        } else {
+            self.http.no_redirect_ssrf()
+        };
         let initial_origin = (
             initial_url.scheme().to_ascii_lowercase(),
             initial_url
@@ -789,14 +852,8 @@ impl AnnounceDownloadResolver for RacerAnnounceResolver {
                 let joined = current_url.join(loc.trim()).map_err(|e| {
                     MonarrError::Policy(format!("invalid tracker redirect location: {e}"))
                 })?;
-                let validated_next = validate_http_url(joined.as_str(), self.allow_private_urls)?;
-                if spec.tracker_key == "btn"
-                    || validated_next
-                        .host_str()
-                        .is_some_and(|h| h.contains("broadcasthe.net") || h.contains("landof.tv"))
-                {
-                    assert_safe_btn_download_url(validated_next.as_str())?;
-                }
+                let validated_next = validate_http_url_with_policy(joined.as_str(), policy)?;
+                assert_safe_btn_download_url(validated_next.as_str())?;
                 current_url = validated_next;
                 continue;
             }
@@ -879,16 +936,6 @@ pub fn normalize_tracker_key(raw: &str) -> String {
     }
 }
 
-fn assert_safe_btn_download_url(raw_url: &str) -> Result<()> {
-    let lower = raw_url.to_ascii_lowercase();
-    if lower.contains("torrents.php") && !lower.contains("action=download") {
-        return Err(MonarrError::Policy(
-            "BTN anti-scraping guard: refusing non-download BTN HTML URL".into(),
-        ));
-    }
-    Ok(())
-}
-
 fn validate_torrent_payload(tracker_key: &str, bytes: &[u8]) -> Result<()> {
     if bytes.is_empty() {
         return Err(MonarrError::Parse(format!(
@@ -933,4 +980,235 @@ fn parse_content_disposition_filename(header: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct MockBtnResolver {
+        calls: Arc<AtomicUsize>,
+        budget: Arc<PersistentHourlyQuotaBudget>,
+    }
+
+    #[async_trait]
+    impl BtnTorrentIdResolver for MockBtnResolver {
+        async fn resolve_btn_torrent_id(&self, torrent_id: &str) -> Result<ResolvedDownloadSpec> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.budget
+                .try_acquire(IndexerSearchIntent::RacerAnnounce)
+                .await
+                .map_err(|msg| MonarrError::Indexer {
+                    indexer: "btn-mock".into(),
+                    message: msg,
+                })?;
+            Ok(ResolvedDownloadSpec {
+                indexer_id: Some("btn-mock".into()),
+                tracker_key: "btn".into(),
+                download_url: SecretString::new(format!(
+                    "https://broadcasthe.net/torrents.php?action=download&id={torrent_id}"
+                )),
+                extra_headers: Vec::new(),
+                no_proxy: true,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn racer_btn_resolver_uses_jsonrpc10_shared_resolver_and_fails_closed_without_quota() {
+        let http_calls = Arc::new(AtomicUsize::new(0));
+        let http_calls_c = Arc::clone(&http_calls);
+        let seen_bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_bodies_c = Arc::clone(&seen_bodies);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&http_calls_c);
+                let bodies = Arc::clone(&seen_bodies_c);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    if let Some((_, body_str)) = raw.split_once("\r\n\r\n") {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(body_str) {
+                            bodies.lock().unwrap().push(val);
+                        }
+                    }
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let resp_body = serde_json::json!({
+                        "id": "r1",
+                        "result": {
+                            "torrents": {
+                                "4242": {
+                                    "DownloadURL": "https://broadcasthe.net/torrents.php?action=download&id=4242"
+                                }
+                            }
+                        },
+                        "error": null
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let secrets = Arc::new(InMemorySecretProvider::new());
+        secrets.set("btn.api_key", "btn_api_key_test");
+
+        // 1. Standalone fallback MUST fail closed when neither db nor btn_budget is configured.
+        let unbudgeted = RacerAnnounceResolver::new(
+            Arc::new(AnnounceSecretCache::new()),
+            HttpClientPool::new().unwrap(),
+        )
+        .with_secret_provider(secrets.clone())
+        .with_allow_private_urls(true)
+        .with_btn_rpc_endpoint(format!("http://127.0.0.1:{}/", addr.port()));
+        let fail_closed_err = unbudgeted
+            .resolve_announced_download_url("irc://btn/torrent/4242")
+            .await
+            .unwrap_err();
+        assert!(matches!(fail_closed_err, MonarrError::Policy(_)));
+        assert_eq!(http_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Standalone fallback with budget sends JSON-RPC 1.0 (no "jsonrpc" field, string id) and stops at cap.
+        let standalone_budget = Arc::new(PersistentHourlyQuotaBudget::in_memory("btn", 1, 0));
+        let budgeted = RacerAnnounceResolver::new(
+            Arc::new(AnnounceSecretCache::new()),
+            HttpClientPool::new().unwrap(),
+        )
+        .with_secret_provider(secrets.clone())
+        .with_btn_budget(Arc::clone(&standalone_budget))
+        .with_allow_private_urls(true)
+        .with_btn_rpc_endpoint(format!("http://127.0.0.1:{}/", addr.port()));
+        let spec = budgeted
+            .resolve_announced_download_url("irc://btn/torrent/4242")
+            .await
+            .unwrap();
+        assert_eq!(
+            spec.download_url.expose_secret(),
+            "https://broadcasthe.net/torrents.php?action=download&id=4242"
+        );
+        assert_eq!(http_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(standalone_budget.remaining(), 0);
+        {
+            let recorded = seen_bodies.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert!(recorded[0].get("jsonrpc").is_none());
+            assert!(recorded[0]
+                .get("id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty()));
+            assert_eq!(
+                recorded[0].get("method").and_then(|v| v.as_str()),
+                Some("getTorrents")
+            );
+        }
+
+        // Second call fails closed on exhausted quota with 0 extra HTTP requests.
+        let exhausted_err = budgeted
+            .resolve_announced_download_url("irc://btn/torrent/4242")
+            .await
+            .unwrap_err();
+        assert!(exhausted_err.to_string().contains("exhausted"));
+        assert_eq!(http_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Injected BtnTorrentIdResolver takes precedence over standalone fallback and NEVER falls back on error.
+        let shared_budget = Arc::new(PersistentHourlyQuotaBudget::in_memory("btn", 1, 0));
+        let mock_calls = Arc::new(AtomicUsize::new(0));
+        let mock_resolver: Arc<dyn BtnTorrentIdResolver> = Arc::new(MockBtnResolver {
+            calls: Arc::clone(&mock_calls),
+            budget: Arc::clone(&shared_budget),
+        });
+        let slot: BtnTorrentIdResolverSlot =
+            Arc::new(tokio::sync::RwLock::new(Some(mock_resolver)));
+        let wired = RacerAnnounceResolver::new(
+            Arc::new(AnnounceSecretCache::new()),
+            HttpClientPool::new().unwrap(),
+        )
+        .with_secret_provider(secrets.clone())
+        .with_btn_rpc_slot(slot)
+        .with_btn_budget(Arc::new(PersistentHourlyQuotaBudget::in_memory(
+            "btn", 10, 0,
+        )))
+        .with_allow_private_urls(true)
+        .with_btn_rpc_endpoint(format!("http://127.0.0.1:{}/", addr.port()));
+
+        let s1 = wired
+            .resolve_announced_download_url("irc://btn/torrent/5001")
+            .await
+            .unwrap();
+        assert_eq!(
+            s1.download_url.expose_secret(),
+            "https://broadcasthe.net/torrents.php?action=download&id=5001"
+        );
+        assert_eq!(mock_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(http_calls.load(Ordering::SeqCst), 1);
+
+        // When injected resolver fails due to quota exhaustion, standalone fallback must NOT fire.
+        let wired_err = wired
+            .resolve_announced_download_url("irc://btn/torrent/5002")
+            .await
+            .unwrap_err();
+        assert!(wired_err.to_string().contains("exhausted"));
+        assert_eq!(mock_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(http_calls.load(Ordering::SeqCst), 1);
+
+        // 4. authkey + passkey direct URL succeeds without calling BtnTorrentIdResolver or spending quota.
+        secrets.set("btn.authkey", "ak_direct");
+        secrets.set("btn.passkey", "pk_direct");
+        let direct = wired
+            .resolve_announced_download_url("irc://btn/torrent/5003")
+            .await
+            .unwrap();
+        assert_eq!(
+            direct.download_url.expose_secret(),
+            "https://broadcasthe.net/torrents.php?action=download&id=5003&authkey=ak_direct&torrent_pass=pk_direct"
+        );
+        assert_eq!(mock_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(http_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn resolver_uses_canonical_btn_download_url_guard_against_html_and_hpp() {
+        let resolver = RacerAnnounceResolver::new(
+            Arc::new(AnnounceSecretCache::new()),
+            HttpClientPool::new().unwrap(),
+        );
+
+        assert!(resolver
+            .resolve_announced_download_url(
+                "https://broadcasthe.net/torrents.php?action=download&id=12345&authkey=ak&torrent_pass=tp"
+            )
+            .await
+            .is_ok());
+
+        for unsafe_btn in [
+            "https://broadcasthe.net/series.php?id=1&action=download",
+            "https://broadcasthe.net/torrents.php?id=12345#action=download",
+            "https://broadcasthe.net/torrents.php?action=download&action=browse&id=12345",
+            "https://landof.tv/torrents.php?id=99",
+            "https://broadcasthe.net/index.php",
+        ] {
+            let Err(err) = resolver.resolve_announced_download_url(unsafe_btn).await else {
+                panic!("expected BTN guard to reject '{unsafe_btn}'");
+            };
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy error for '{unsafe_btn}', got {err:?}"
+            );
+        }
+    }
 }

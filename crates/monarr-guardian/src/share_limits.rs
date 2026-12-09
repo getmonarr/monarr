@@ -75,21 +75,28 @@ pub fn compute_safety_verdict(nlink: u64, hnr_locked: bool) -> SafetyVerdict {
 }
 
 pub(crate) fn builtin_tracker_defaults(domain: &str) -> Option<(f64, f64, bool)> {
-    let d = domain.trim().to_ascii_lowercase();
-    if d.contains("broadcasthe.net") || d.contains("landof.tv") {
+    if monarr_core::host_matches_domain(domain, "broadcasthe.net")
+        || monarr_core::host_matches_domain(domain, "landof.tv")
+    {
         Some((24.0, 1.0, true))
-    } else if d.contains("passthepopcorn.me") {
+    } else if monarr_core::host_matches_domain(domain, "passthepopcorn.me") {
         Some((48.0, 1.0, true))
-    } else if d.contains("beyond-hd.me")
-        || d.contains("hdbits.org")
-        || d.contains("morethantv.me")
-        || d.contains("blutopia.cc")
-        || d.contains("aither.cc")
+    } else if [
+        "beyond-hd.me",
+        "hdbits.org",
+        "morethantv.me",
+        "blutopia.cc",
+        "aither.cc",
+    ]
+    .iter()
+    .any(|d| monarr_core::host_matches_domain(domain, d))
     {
         Some((72.0, 1.0, true))
-    } else if d.contains("redacted.sh") || d.contains("flacsfor.me") {
+    } else if monarr_core::host_matches_domain(domain, "redacted.sh")
+        || monarr_core::host_matches_domain(domain, "flacsfor.me")
+    {
         Some((0.0, 0.6, false))
-    } else if d.contains("orpheus.network") {
+    } else if monarr_core::host_matches_domain(domain, "orpheus.network") {
         Some((72.0, 1.0, false))
     } else {
         None
@@ -128,7 +135,7 @@ pub(crate) fn resolve_tracker_policy(
         }
 
         if let Some(cfg_rule) = cfg.tracker_rules.iter().find(|r| {
-            if !d.contains(&r.tracker_domain.to_ascii_lowercase()) {
+            if !monarr_core::host_matches_domain(d, &r.tracker_domain) {
                 return false;
             }
             if r.categories.is_empty() {
@@ -199,7 +206,7 @@ fn find_db_tracker_rule<'a>(
     rules
         .iter()
         .filter(|r| r.enabled)
-        .filter(|r| domain_lower.contains(&r.tracker_domain.trim().to_ascii_lowercase()))
+        .filter(|r| monarr_core::host_matches_domain(domain_lower, &r.tracker_domain))
         .min_by_key(|r| r.priority)
 }
 
@@ -311,10 +318,20 @@ pub fn evaluate_transfer_safety_with_rules(
     rules: &GuardianRuleSet,
     now: DateTime<Utc>,
 ) -> TransferSafetyAssessment {
-    let classified = classify_transfer_with_rules(t, cfg, rules, None, now);
+    evaluate_transfer_safety_with_missing(t, cfg, rules, now).0
+}
+
+fn evaluate_transfer_safety_with_missing(
+    t: &TransferInfo,
+    cfg: &GuardianConfig,
+    rules: &GuardianRuleSet,
+    now: DateTime<Utc>,
+) -> (TransferSafetyAssessment, usize) {
+    let links = inspect_transfer_links(t);
+    let (shared_hardlinks, max_nlink, missing_files) = links;
+    let classified = classify_transfer_with_links(t, cfg, rules, None, now, links);
     let policy = resolve_tracker_policy(t, cfg, rules);
     let (hnr_satisfied, remaining_seed_secs) = evaluate_hnr_obligation(t, &policy, now);
-    let (shared_hardlinks, max_nlink, _) = inspect_transfer_links(t);
 
     let hnr_locked = !hnr_satisfied;
     let effective_nlink = if shared_hardlinks > 0 {
@@ -323,6 +340,13 @@ pub fn evaluate_transfer_safety_with_rules(
         max_nlink
     };
     let mut safety = compute_safety_verdict(effective_nlink, hnr_locked);
+    if missing_files > 0 {
+        safety.safe_to_delete_file = false;
+        safety.safe_to_transcode_in_place = false;
+        safety.reasons.push(format!(
+            "{missing_files} transfer file(s) missing or failed stat inspection; failing closed"
+        ));
+    }
     if classified.entry.classification == GuardianClassification::ProtectedTag {
         safety.safe_to_delete_file = false;
         safety.reasons.push(classified.entry.reason.clone());
@@ -332,17 +356,20 @@ pub fn evaluate_transfer_safety_with_rules(
         safety.reasons.push(classified.entry.reason.clone());
     }
 
-    TransferSafetyAssessment {
-        classification: classified.entry.classification,
-        safety,
-        hnr_satisfied,
-        remaining_seed_secs,
-        shared_hardlinks,
-        matched_rule: classified.matched_rule.or(policy.rule_name),
-    }
+    (
+        TransferSafetyAssessment {
+            classification: classified.entry.classification,
+            safety,
+            hnr_satisfied,
+            remaining_seed_secs,
+            shared_hardlinks,
+            matched_rule: classified.matched_rule.or(policy.rule_name),
+        },
+        missing_files,
+    )
 }
 
-/// Returns `true` when `status` reflects a `monarr-bt` dormant/retrying tracker status
+/// Returns `true` when `status` reflects a dormant/retrying tracker status
 /// (for example `"dormant (tracker outage suspected, retrying): ..."`), which must not be
 /// treated as permanently unregistered.
 pub fn is_dormant_tracker_status(status: &str) -> bool {
@@ -369,8 +396,20 @@ pub fn classify_transfer_with_rules(
     first_seen_unregistered: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> ClassifiedTransfer {
+    let links = inspect_transfer_links(t);
+    classify_transfer_with_links(t, cfg, rules, first_seen_unregistered, now, links)
+}
+
+fn classify_transfer_with_links(
+    t: &TransferInfo,
+    cfg: &GuardianConfig,
+    rules: &GuardianRuleSet,
+    first_seen_unregistered: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    links: (u32, u64, usize),
+) -> ClassifiedTransfer {
     let seed_hours = t.seed_time_secs as f64 / 3600.0;
-    let (shared_hardlinks_u32, _, missing_files) = inspect_transfer_links(t);
+    let (shared_hardlinks_u32, _, missing_files) = links;
     let shared_hardlinks = shared_hardlinks_u32 as usize;
 
     let resolved = resolve_tracker_policy(t, cfg, rules);
@@ -657,10 +696,9 @@ fn share_limit_rule_matches(
 
     if !rule.tracker_domains.is_empty() {
         let dom_ok = t.tracker_domain.as_deref().is_some_and(|td| {
-            let td_low = td.to_ascii_lowercase();
             rule.tracker_domains
                 .iter()
-                .any(|d| td_low.contains(&d.to_ascii_lowercase()))
+                .any(|d| monarr_core::host_matches_domain(td, d))
         });
         if !dom_ok {
             return false;
@@ -735,7 +773,8 @@ pub fn evaluate_share_limit_for_transfer(
     let (cleanup_disposition, cleanup_reason) = if rule.cleanup && limit_reached {
         let mut t_with_eff_tags = t.clone();
         t_with_eff_tags.tags = effective_tags.to_vec();
-        let assessment = evaluate_transfer_safety_with_rules(&t_with_eff_tags, cfg, rules, now);
+        let (assessment, missing_files) =
+            evaluate_transfer_safety_with_missing(&t_with_eff_tags, cfg, rules, now);
 
         if has_protected_tag_or_category(&t_with_eff_tags, cfg).is_some() {
             (
@@ -748,6 +787,13 @@ pub fn evaluate_share_limit_for_transfer(
                 Some(format!(
                     "HnR obligation active ({}s remaining)",
                     assessment.remaining_seed_secs
+                )),
+            )
+        } else if missing_files > 0 {
+            (
+                CleanupDisposition::None,
+                Some(format!(
+                    "{missing_files} transfer file(s) missing or failed stat inspection; refusing cleanup fail-closed"
                 )),
             )
         } else {
@@ -827,6 +873,21 @@ fn build_share_limit_diff_patch(
         }
     }
 
+    // On qBittorrent 5.x (WebAPI >= 2.11), always set share_limit_action = "Stop" when share
+    // limits are configured so qBit stops seeding at the limit without blindly deleting files
+    // before Monarr Guardian's hardlink/cross-seed safety gate runs.
+    let has_share_limit = rule.max_ratio.is_some()
+        || rule.max_seeding_time_mins.is_some()
+        || rule.max_inactive_time_mins.is_some();
+    if has_share_limit
+        && t.share_limit_action
+            .as_deref()
+            .is_none_or(|a| !a.eq_ignore_ascii_case("stop"))
+    {
+        patch.share_limit_action = Some("Stop".to_string());
+        changed = true;
+    }
+
     if changed {
         Some(patch)
     } else {
@@ -862,7 +923,7 @@ mod tests {
             id: "hash-dormant".into(),
             info_hash: "hash-dormant".into(),
             name: "Show.S01E01".into(),
-            backend: TransferBackendKind::NativeBt,
+            backend: TransferBackendKind::Qbittorrent,
             state: TransferState::Seeding,
             is_private: true,
             tracker_domain: Some("tracker.example".into()),
@@ -886,6 +947,7 @@ mod tests {
             seeding_time_limit_mins: None,
             inactive_seeding_time_limit_mins: None,
             client_state: None,
+            ..TransferInfo::default()
         }
     }
 
@@ -947,5 +1009,172 @@ mod tests {
         );
         assert_eq!(classified.entry.recommended_action, "remove_unregistered");
         assert!(classified.is_unregistered);
+    }
+
+    #[test]
+    fn missing_or_unstatable_files_fail_closed_for_delete_and_transcode() {
+        let now = Utc::now();
+        let cfg = GuardianConfig {
+            dry_run: false,
+            lock_dry_run: false,
+            ..Default::default()
+        };
+        let mut rules = GuardianRuleSet::default();
+        rules.share_limit_rules.push(ShareLimitRuleRecord {
+            id: "sl-cleanup".into(),
+            name: "cleanup-old".into(),
+            priority: 1,
+            enabled: true,
+            include_categories: vec!["tv-sonarr".into()],
+            exclude_categories: vec![],
+            include_all_tags: vec![],
+            include_any_tags: vec![],
+            exclude_tags: vec![],
+            tracker_domains: vec!["tracker.example".into()],
+            max_ratio: Some(1.0),
+            max_seeding_time_mins: Some(60),
+            max_inactive_time_mins: None,
+            min_seeding_time_mins: 0,
+            limit_upload_speed_kib: None,
+            cleanup: true,
+            delete_hardlinked: false,
+            resume_torrent_after_change: false,
+            add_group_to_tag: false,
+            updated_at: now,
+        });
+
+        let mut t = sample_transfer_with_status(None, 10, now);
+        t.files = vec![monarr_core::TransferFile {
+            index: 0,
+            path: PathBuf::from("/nonexistent-monarr-test-mount/missing-ep.mkv"),
+            size_bytes: 1024,
+            verified_bytes: 1024,
+            progress: 1.0,
+            priority: monarr_core::TransferFilePriority::Normal,
+        }];
+
+        let assessment = evaluate_transfer_safety_with_rules(&t, &cfg, &rules, now);
+        assert!(
+            !assessment.safety.safe_to_delete_file,
+            "missing/unstatable files must fail closed for deletion"
+        );
+        assert!(
+            !assessment.safety.safe_to_transcode_in_place,
+            "missing/unstatable files must fail closed for in-place transcoding"
+        );
+        assert!(assessment
+            .safety
+            .reasons
+            .iter()
+            .any(|r| r.contains("missing") || r.contains("stat")));
+
+        let mut_policy = MutationPolicy {
+            lock_runtime_mutations: false,
+            allow_tv_in_shadow: true,
+            allow_movies_in_shadow: true,
+        };
+        let eval =
+            evaluate_share_limit_for_transfer(&t, &[], &cfg, &rules, &mut_policy, false, now);
+        assert_eq!(eval.cleanup_disposition, CleanupDisposition::None);
+    }
+
+    #[test]
+    fn tracker_domain_matching_enforces_exact_boundary_and_rejects_empty_rules() {
+        let now = Utc::now();
+
+        // Builtin defaults must not match spoofed prefix/suffix domains or empty strings.
+        assert!(builtin_tracker_defaults("broadcasthe.net").is_some());
+        assert!(builtin_tracker_defaults("tracker.broadcasthe.net").is_some());
+        assert!(builtin_tracker_defaults("evil-broadcasthe.net").is_none());
+        assert!(builtin_tracker_defaults("broadcasthe.net.evil.com").is_none());
+        assert!(builtin_tracker_defaults("").is_none());
+
+        // Empty tracker_domain in DB and config rules must NEVER match arbitrary trackers.
+        let mut cfg = GuardianConfig::default();
+        cfg.tracker_rules
+            .push(monarr_core::config::TrackerGuardianRule {
+                tracker_domain: String::new(),
+                min_seed_hours: 999.0,
+                min_ratio: 99.0,
+                max_seed_days: None,
+                bonus_point_keep: true,
+                delete_policy: None,
+                categories: vec![],
+            });
+        let mut rules = GuardianRuleSet::default();
+        rules.tracker_rules.push(TrackerRuleRecord {
+            id: "empty-db".into(),
+            tracker_domain: "   ".into(),
+            display_name: "EmptyBadRule".into(),
+            tracker_tag: None,
+            min_seed_hours: 888.0,
+            min_ratio: 88.0,
+            max_seed_days: None,
+            max_ratio: None,
+            max_inactive_days: None,
+            enforce_hnr: true,
+            protect_bonus_points: true,
+            delete_policy: DeletePolicy::SafeHardlink,
+            priority: 1,
+            enabled: true,
+            updated_at: now,
+        });
+        rules.tracker_rules.push(TrackerRuleRecord {
+            id: "btn-db".into(),
+            tracker_domain: "broadcasthe.net".into(),
+            display_name: "BTN".into(),
+            tracker_tag: Some("btn".into()),
+            min_seed_hours: 24.0,
+            min_ratio: 1.0,
+            max_seed_days: None,
+            max_ratio: None,
+            max_inactive_days: None,
+            enforce_hnr: true,
+            protect_bonus_points: true,
+            delete_policy: DeletePolicy::SafeHardlink,
+            priority: 10,
+            enabled: true,
+            updated_at: now,
+        });
+
+        let mut spoofed = sample_transfer_with_status(None, 5, now);
+        spoofed.tracker_domain = Some("evil-broadcasthe.net".into());
+        let spoof_policy = resolve_tracker_policy(&spoofed, &cfg, &rules);
+        assert!(
+            spoof_policy.rule_name.is_none(),
+            "evil-broadcasthe.net and empty rules must not match, got {:?}",
+            spoof_policy.rule_name
+        );
+
+        let mut real_btn = sample_transfer_with_status(None, 5, now);
+        real_btn.tracker_domain = Some("tracker.broadcasthe.net".into());
+        let btn_policy = resolve_tracker_policy(&real_btn, &cfg, &rules);
+        assert_eq!(btn_policy.rule_name.as_deref(), Some("BTN"));
+
+        // ShareLimitRuleRecord tracker_domains must also enforce exact domain boundaries.
+        let sl_rules = vec![ShareLimitRuleRecord {
+            id: "sl-btn".into(),
+            name: "btn-only".into(),
+            priority: 1,
+            enabled: true,
+            include_categories: vec![],
+            exclude_categories: vec![],
+            include_all_tags: vec![],
+            include_any_tags: vec![],
+            exclude_tags: vec![],
+            tracker_domains: vec!["broadcasthe.net".into(), String::new()],
+            max_ratio: Some(2.0),
+            max_seeding_time_mins: None,
+            max_inactive_time_mins: None,
+            min_seeding_time_mins: 0,
+            limit_upload_speed_kib: None,
+            cleanup: false,
+            delete_hardlinked: false,
+            resume_torrent_after_change: false,
+            add_group_to_tag: false,
+            updated_at: now,
+        }];
+        assert!(match_share_limit_rule(&spoofed, &[], &sl_rules).is_none());
+        assert!(match_share_limit_rule(&real_btn, &[], &sl_rules).is_some());
     }
 }

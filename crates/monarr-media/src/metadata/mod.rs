@@ -499,7 +499,7 @@ impl MediaManager {
             return None;
         }
         Some(TmdbClient::new(
-            self.http.clone(),
+            self.tmdb_http_client_for(cfg.tmdb_base_url.as_deref()),
             cfg.tmdb_base_url.as_deref(),
             key,
             Arc::clone(&self.tmdb_limiter),
@@ -2268,30 +2268,62 @@ impl MediaManager {
         cache_key: &str,
         raw_url: &str,
     ) -> Result<(Vec<u8>, String)> {
-        let parsed = validate_allowed_upstream_artwork_url(raw_url, None)?;
-        let http = self.http.clone();
+        self.fetch_remote_artwork_cached_with_origin(store, cache_key, raw_url, None)
+            .await
+    }
+
+    /// Fetch, cache, and magic-byte validate remote artwork (optionally permitting a test origin).
+    async fn fetch_remote_artwork_cached_with_origin(
+        &self,
+        store: &Arc<ArtworkStore>,
+        cache_key: &str,
+        raw_url: &str,
+        extra_allowed_origin: Option<&str>,
+    ) -> Result<(Vec<u8>, String)> {
+        let parsed = validate_allowed_upstream_artwork_url(raw_url, extra_allowed_origin)?;
+        let use_public_ssrf_redirects = extra_allowed_origin.is_none();
         store
             .get_or_fetch(cache_key, || async move {
-                let resp = http
-                    .get(parsed)
-                    .timeout(std::time::Duration::from_secs(15))
-                    .send()
-                    .await
-                    .map_err(|e| MonarrError::Network(format!("artwork fetch failed: {e}")))?;
+                let resp = if use_public_ssrf_redirects {
+                    monarr_kernel::send_with_ssrf_redirects_with_policy(
+                        monarr_kernel::HttpClientPool::shared(),
+                        reqwest::Method::GET,
+                        parsed.as_str(),
+                        monarr_core::IpScopePolicy::PublicOnly,
+                        false,
+                        monarr_kernel::MAX_SSRF_REDIRECT_HOPS,
+                        |req, _| req.timeout(std::time::Duration::from_secs(15)),
+                    )
+                    .await?
+                } else {
+                    monarr_kernel::HttpClientPool::shared()
+                        .no_redirect_lan_safe()
+                        .get(parsed)
+                        .timeout(std::time::Duration::from_secs(15))
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            MonarrError::Network(format!(
+                                "artwork fetch failed: {}",
+                                monarr_kernel::redact_error(&e)
+                            ))
+                        })?
+                };
                 if !resp.status().is_success() {
                     return Err(MonarrError::Network(format!(
                         "artwork host returned HTTP {}",
                         resp.status()
                     )));
                 }
-                let ct = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("image/jpeg")
-                    .to_string();
                 let bytes = read_bounded_remote_artwork(resp).await?;
-                Ok((bytes, ct))
+                let verified_ct = monarr_storage::artwork::validate_image_magic(&bytes)
+                    .ok_or_else(|| {
+                        MonarrError::Parse(
+                            "remote artwork rejected: payload failed JPEG/PNG/WebP magic-byte verification (SVG/HTML blocked)"
+                                .into(),
+                        )
+                    })?;
+                Ok((bytes, verified_ct.to_string()))
             })
             .await
     }
@@ -3197,5 +3229,115 @@ mod tests {
             explicit_404_row.next_retry_at.unwrap()
                 >= now + ChronoDuration::seconds(EXPLICIT_NOT_FOUND_MIN_BACKOFF_SECS - 5)
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_remote_artwork_cached_rejects_svg_spoofed_as_jpeg() {
+        use axum::http::header;
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(Default::default());
+        let mgr = MediaManager::new(
+            MediaConfig::default(),
+            ImportMode::Hardlink,
+            db,
+            storage,
+            indexers,
+            router,
+            events,
+        );
+        let store =
+            Arc::new(ArtworkStore::new(dir.path().join("art_cache"), 8, b"test-hmac").unwrap());
+
+        let app = Router::new()
+            .route(
+                "/evil.jpg",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "image/jpeg")],
+                        b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"
+                            .to_vec(),
+                    )
+                }),
+            )
+            .route(
+                "/evil-html.jpg",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "image/png")],
+                        b"<html><body>xss</body></html>".to_vec(),
+                    )
+                }),
+            )
+            .route(
+                "/real-png.jpg",
+                get(|| async {
+                    let png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+                    ([(header::CONTENT_TYPE, "image/jpeg")], png)
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let origin = format!("http://{addr}");
+        assert!(
+            mgr.fetch_remote_artwork_cached(
+                &store,
+                "k-unlisted",
+                &format!("{origin}/real-png.jpg")
+            )
+            .await
+            .is_err(),
+            "non-allowlisted origin must be rejected when extra_allowed_origin is None"
+        );
+
+        let err_svg = mgr
+            .fetch_remote_artwork_cached_with_origin(
+                &store,
+                "k-svg",
+                &format!("{origin}/evil.jpg"),
+                Some(&origin),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_svg, MonarrError::Parse(_)),
+            "SVG spoofed as image/jpeg must be rejected, got {err_svg}"
+        );
+        assert!(store.read_cached("k-svg").is_none());
+
+        let err_html = mgr
+            .fetch_remote_artwork_cached_with_origin(
+                &store,
+                "k-html",
+                &format!("{origin}/evil-html.jpg"),
+                Some(&origin),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_html, MonarrError::Parse(_)),
+            "HTML spoofed as image/png must be rejected, got {err_html}"
+        );
+        assert!(store.read_cached("k-html").is_none());
+
+        let (bytes, ct) = mgr
+            .fetch_remote_artwork_cached_with_origin(
+                &store,
+                "k-png",
+                &format!("{origin}/real-png.jpg"),
+                Some(&origin),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ct, "image/png");
+        assert!(bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]));
     }
 }

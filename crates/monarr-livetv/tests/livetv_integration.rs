@@ -464,6 +464,8 @@ async fn proxy_fanout_semaphore_slow_client_eviction_and_stall_failover() {
         protocol: "hdhr".into(),
         max_concurrent_streams: 2,
         is_admin: false,
+        requested_session_id: None,
+        owner_key: None,
     };
     let SubscribeOutcome::Stream(mut fast_client) = engine
         .hub()
@@ -951,9 +953,10 @@ async fn hdhr_xc_m3u_security_cidr_adult_filter_and_logos() {
         .unwrap();
     assert_eq!(resp_bad_sig.status(), StatusCode::FORBIDDEN);
 
-    // 11. Jellyfin Live TV router
+    // 11. Jellyfin Live TV router fails closed (401 + x-monarr-auth-failed: 1) unauthenticated
+    // and succeeds once X-Emby-Token is presented
     let jf = engine.jellyfin_livetv_router();
-    let resp_jf = jf
+    let resp_jf_unauthed = jf
         .clone()
         .oneshot(
             Request::builder()
@@ -963,6 +966,24 @@ async fn hdhr_xc_m3u_security_cidr_adult_filter_and_logos() {
         )
         .await
         .unwrap();
+    assert_eq!(resp_jf_unauthed.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        resp_jf_unauthed
+            .headers()
+            .get(X_MONARR_AUTH_FAILED_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+
+    let mut req_jf_authed = Request::builder()
+        .uri("/LiveTv/Channels")
+        .header("x-emby-token", raw_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    req_jf_authed
+        .extensions_mut()
+        .insert(ConnectInfo(allowed_ip));
+    let resp_jf = jf.clone().oneshot(req_jf_authed).await.unwrap();
     assert_eq!(resp_jf.status(), StatusCode::OK);
     let jf_json: Value = serde_json::from_slice(
         &axum::body::to_bytes(resp_jf.into_body(), 1024 * 64)
@@ -1574,4 +1595,1308 @@ async fn cross_branch_ui_web_additive_json_contracts_hold() {
     assert!(sess["sessions"].is_array());
     assert!(sess["channels"].is_array());
     assert!(sess["clients"].is_array());
+}
+
+#[tokio::test]
+async fn jellyfin_livetv_auth_tokens_scope_tokenized_stream_and_owner_close() {
+    let dir = tempdir().unwrap();
+    let engine = build_test_engine(LiveTvModuleConfig::default(), dir.path())
+        .with_jellyfin_auth_token("jf-server-secret-token");
+
+    // Seed continuous MPEG-TS mock upstream.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let upstream_srv = tokio::spawn(async move {
+        let mut pat = make_pat_packet(0x0100);
+        let pmt = make_ts_packet(0x0100, 0x22);
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\n\r\n")
+                    .await;
+                let mut pkt = [0xFFu8; TS_PACKET_SIZE];
+                pkt[0] = TS_SYNC_BYTE;
+                pkt[1] = 0x01;
+                pkt[2] = 0x01;
+                loop {
+                    pat[0] = TS_SYNC_BYTE;
+                    if s.write_all(&pat).await.is_err()
+                        || s.write_all(&pmt).await.is_err()
+                        || s.write_all(&pkt).await.is_err()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            });
+        }
+    });
+
+    let now = Utc::now().to_rfc3339();
+    engine
+        .db()
+        .upsert_livetv_source(&LiveTvSourceRow {
+            id: "jf-src".into(),
+            name: "JF Src".into(),
+            kind: "m3u".into(),
+            enabled: true,
+            priority: 1,
+            host_hint: Some("127.0.0.1".into()),
+            vault_secret_key: None,
+            user_agent: None,
+            max_connections: 2,
+            allow_private_ip: true,
+            refresh_interval_secs: 3600,
+            filter_groups_json: "[]".into(),
+            max_streams_cap: 100,
+            account_status: None,
+            account_expires_at: None,
+            upstream_max_conns: None,
+            last_sync_at: None,
+            last_sync_streams: 0,
+            last_error: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .await
+        .unwrap();
+    engine
+        .db()
+        .upsert_livetv_stream_profile(&LiveTvStreamProfileRow {
+            id: "direct".into(),
+            name: "Direct".into(),
+            kind: "direct_ts".into(),
+            output_format: "mpegts".into(),
+            audio_codec: "copy".into(),
+            hw_accel_override: None,
+            ffmpeg_args_json: "[]".into(),
+            user_agent_override: None,
+            startup_timeout_secs: 5,
+            read_timeout_secs: 5,
+            allow_redirect_expose: false,
+            is_default: false,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .await
+        .unwrap();
+
+    // Two groups: clean + adult. Two channels: ch-clean (in profile), ch-adult (in adult group).
+    let grp_clean = engine
+        .livetv_upsert_group(json!({ "id": "grp-clean", "name": "Sports" }))
+        .await
+        .unwrap();
+    let _ = grp_clean;
+    let _grp_adult = engine
+        .livetv_upsert_group(json!({ "id": "grp-adult", "name": "Adult XXX", "is_adult": true }))
+        .await
+        .unwrap();
+
+    for (cid, name, gid, num) in [
+        ("ch-clean", "Clean Sport", "grp-clean", 10.0),
+        ("ch-adult", "Adult Late", "grp-adult", 99.0),
+    ] {
+        engine
+            .db()
+            .upsert_livetv_channel(&LiveTvChannelRow {
+                id: cid.into(),
+                xc_stream_id: Some(num as i64),
+                channel_number: Some(num),
+                name: name.into(),
+                slug: cid.into(),
+                group_id: Some(gid.into()),
+                logo_url_hint: None,
+                logo_cache_key: None,
+                epg_channel_id: None,
+                epg_match_mode: "auto".into(),
+                dummy_epg_block_mins: 60,
+                timeshift_mins: 0,
+                stream_profile_id: Some("direct".into()),
+                is_hd: true,
+                is_favorite: false,
+                catchup_mode: None,
+                catchup_days: 0,
+                catchup_source_template: None,
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .await
+            .unwrap();
+        let st_id = format!("st-{cid}");
+        let row = LiveTvStreamRow {
+            id: st_id.clone(),
+            source_id: "jf-src".into(),
+            external_id: cid.into(),
+            stream_kind: "live".into(),
+            name: name.into(),
+            tvg_id: None,
+            tvg_name: None,
+            tvg_logo_hint: None,
+            group_title: None,
+            tvg_chno: Some(num),
+            container_ext: Some("ts".into()),
+            url_ciphertext: None,
+            url_nonce: None,
+            url_display_hint: None,
+            codec_hint_json: None,
+            catchup_meta_json: None,
+            last_seen_at: now.clone(),
+            stale: false,
+            consecutive_failures: 0,
+            cooldown_until: None,
+            last_error: None,
+        };
+        engine
+            .db()
+            .upsert_livetv_stream_encrypted(
+                engine.vault(),
+                &row,
+                &format!("http://{upstream_addr}/{cid}.ts"),
+            )
+            .await
+            .unwrap();
+        engine
+            .db()
+            .set_livetv_channel_streams(
+                cid,
+                &[LiveTvChannelStreamRow {
+                    channel_id: cid.into(),
+                    stream_id: st_id,
+                    priority: 0,
+                    enabled: true,
+                    profile_override_id: None,
+                }],
+            )
+            .await
+            .unwrap();
+    }
+
+    let _prof = engine
+        .livetv_upsert_channel_profile(json!({
+            "id": "prof-clean",
+            "name": "Clean Profile",
+        }))
+        .await
+        .unwrap();
+    engine
+        .livetv_set_channel_profile_items(
+            "prof-clean",
+            json!({ "items": [{ "channel_id": "ch-clean" }] }),
+        )
+        .await
+        .unwrap();
+
+    let tok_a = engine
+        .livetv_upsert_client(json!({
+            "name": "JF Client A",
+            "profile_id": "prof-clean",
+            "allow_adult_groups": false,
+            "allow_m3u": true,
+        }))
+        .await
+        .unwrap();
+    let raw_a = tok_a["raw_token"].as_str().unwrap().to_string();
+
+    let tok_b = engine
+        .livetv_upsert_client(json!({
+            "name": "JF Client B",
+            "allow_adult_groups": true,
+            "allow_m3u": true,
+        }))
+        .await
+        .unwrap();
+    let raw_b = tok_b["raw_token"].as_str().unwrap().to_string();
+
+    let app = engine.protocol_router();
+    let jf = engine.jellyfin_livetv_router();
+
+    // All /LiveTv/* endpoints reject unauthenticated requests with 401 + x-monarr-auth-failed: 1
+    for (method, path, body) in [
+        (Method::GET, "/LiveTv/Info", Body::empty()),
+        (Method::GET, "/LiveTv/Channels", Body::empty()),
+        (Method::GET, "/LiveTv/Programs", Body::empty()),
+        (Method::POST, "/LiveTv/Programs", Body::from("{}")),
+        (
+            Method::POST,
+            "/LiveTv/LiveStreams/Open",
+            Body::from(r#"{"ItemId":"ch-clean"}"#),
+        ),
+        (
+            Method::POST,
+            "/LiveTv/LiveStreams/Close?liveStreamId=jf-12345678",
+            Body::empty(),
+        ),
+    ] {
+        let resp = jf
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path} unauthed");
+        assert_eq!(
+            resp.headers()
+                .get(X_MONARR_AUTH_FAILED_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "{path} must emit x-monarr-auth-failed"
+        );
+    }
+
+    // All 5 auth methods work for server token & scoped client token:
+    for req in [
+        Request::builder()
+            .uri("/LiveTv/Info")
+            .header("x-mediabrowser-token", "jf-server-secret-token")
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .uri("/LiveTv/Info")
+            .header(
+                header::AUTHORIZATION,
+                format!("MediaBrowser Client=\"JF\", Token=\"{raw_a}\""),
+            )
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .uri("/LiveTv/Info")
+            .header(header::AUTHORIZATION, format!("Bearer {raw_a}"))
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .uri(format!("/LiveTv/Info?api_key={raw_a}"))
+            .body(Body::empty())
+            .unwrap(),
+    ] {
+        let resp = jf.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Client A scoped to prof-clean only sees ch-clean in Channels & Programs, and gets 404 opening ch-adult
+    let resp_ch_a = jf
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/LiveTv/Channels")
+                .header("x-emby-token", raw_a.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ch_a_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_ch_a.into_body(), 1024 * 64)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ch_a_json["TotalRecordCount"], 1);
+    assert_eq!(ch_a_json["Items"][0]["Id"], "ch-clean");
+
+    let resp_prog_a = jf
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/LiveTv/Programs")
+                .header("x-emby-token", raw_a.as_str())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"ChannelIds":["ch-adult"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let prog_a_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_prog_a.into_body(), 1024 * 64)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prog_a_json["TotalRecordCount"], 0);
+
+    let resp_open_adult = jf
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/LiveTv/LiveStreams/Open")
+                .header("x-emby-token", raw_a.as_str())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"ItemId":"ch-adult"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_open_adult.status(), StatusCode::NOT_FOUND);
+
+    // Client A opens ch-clean -> receives tokenized /livetv/stream/ URL + LiveStreamId
+    let resp_open = jf
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/LiveTv/LiveStreams/Open")
+                .header("x-emby-token", raw_a.as_str())
+                .header("host", "127.0.0.1:8787")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"ItemId":"ch-clean"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_open.status(), StatusCode::OK);
+    let open_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_open.into_body(), 1024 * 64)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ls_id = open_json["MediaSource"]["LiveStreamId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(ls_id.starts_with("jf-"));
+    let path_url = open_json["MediaSource"]["Path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        path_url.contains("/livetv/stream/jfs_"),
+        "expected tokenized single-stream URL, got {path_url}"
+    );
+    assert!(
+        !path_url.contains("/hdhr/"),
+        "must not emit unauthenticated HDHR URL: {path_url}"
+    );
+    assert!(path_url.contains(&format!("client_id={ls_id}")));
+
+    // Extract path + query to hit protocol_router directly (without any auth headers)
+    let parsed_u = url::Url::parse(&path_url).unwrap();
+    let pq = format!(
+        "{}?{}",
+        parsed_u.path(),
+        parsed_u.query().unwrap_or_default()
+    );
+    let resp_stream = app
+        .clone()
+        .oneshot(Request::builder().uri(&pq).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp_stream.status(), StatusCode::OK);
+    let mut body = resp_stream.into_body().into_data_stream();
+    let chunk = tokio::time::timeout(Duration::from_secs(3), futures::StreamExt::next(&mut body))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!chunk.is_empty());
+
+    // Cross-token Close by Client B must fail with 403 Forbidden and keep A streaming
+    let resp_close_b = jf
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/LiveTv/LiveStreams/Close?liveStreamId={ls_id}"))
+                .header("x-emby-token", raw_b.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_close_b.status(), StatusCode::FORBIDDEN);
+    assert_eq!(engine.hub().telemetry_snapshot().await.active_clients, 1);
+
+    // Owner Close by Client A returns 204 and tears down Client A's active stream handle
+    let resp_close_a = jf
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/LiveTv/LiveStreams/Close?liveStreamId={ls_id}"))
+                .header("x-emby-token", raw_a.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_close_a.status(), StatusCode::NO_CONTENT);
+    let drained = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match futures::StreamExt::next(&mut body).await {
+                Some(Ok(_)) => continue,
+                None | Some(Err(_)) => break true,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(drained, "owner close must cancel active stream");
+
+    // Invalid client_id format rejected with 400 Bad Request
+    let resp_bad_cid = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/livetv/stream/{raw_a}/ch-clean.ts?client_id=bad!id"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_bad_cid.status(), StatusCode::BAD_REQUEST);
+
+    upstream_srv.abort();
+}
+
+#[tokio::test]
+async fn hls_segment_enforces_profile_and_adult_acl_zero_oracle_404() {
+    let dir = tempdir().unwrap();
+    let engine = build_test_engine(LiveTvModuleConfig::default(), dir.path());
+    let now = Utc::now().to_rfc3339();
+
+    engine
+        .livetv_upsert_group(json!({ "id": "grp-gen", "name": "General" }))
+        .await
+        .unwrap();
+    engine
+        .livetv_upsert_group(json!({ "id": "grp-xxx", "name": "Adult", "is_adult": true }))
+        .await
+        .unwrap();
+
+    let mut _hls_guards = Vec::new();
+    for (cid, name, gid) in [
+        ("ch-pub", "Public", "grp-gen"),
+        ("ch-other", "Other", "grp-gen"),
+        ("ch-xxx", "Adult", "grp-xxx"),
+    ] {
+        engine
+            .db()
+            .upsert_livetv_channel(&LiveTvChannelRow {
+                id: cid.into(),
+                xc_stream_id: None,
+                channel_number: Some(1.0),
+                name: name.into(),
+                slug: cid.into(),
+                group_id: Some(gid.into()),
+                logo_url_hint: None,
+                logo_cache_key: None,
+                epg_channel_id: None,
+                epg_match_mode: "auto".into(),
+                dummy_epg_block_mins: 60,
+                timeshift_mins: 0,
+                stream_profile_id: None,
+                is_hd: false,
+                is_favorite: false,
+                catchup_mode: None,
+                catchup_days: 0,
+                catchup_source_template: None,
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .await
+            .unwrap();
+        let hls_dir = monarr_livetv::proxy::LiveHlsDir::create(dir.path(), cid).unwrap();
+        std::fs::write(
+            hls_dir.dir().join("seg0.ts"),
+            format!("seg-{cid}").as_bytes(),
+        )
+        .unwrap();
+        _hls_guards.push(hls_dir);
+    }
+
+    engine
+        .livetv_upsert_channel_profile(json!({
+            "id": "prof-only-pub",
+            "name": "Only Pub",
+        }))
+        .await
+        .unwrap();
+    engine
+        .livetv_set_channel_profile_items(
+            "prof-only-pub",
+            json!({ "items": [{ "channel_id": "ch-pub" }] }),
+        )
+        .await
+        .unwrap();
+
+    let tok_scoped = engine
+        .livetv_upsert_client(json!({
+            "name": "Scoped",
+            "profile_id": "prof-only-pub",
+            "allow_adult_groups": false,
+            "allow_m3u": true,
+        }))
+        .await
+        .unwrap();
+    let tok_adult = engine
+        .livetv_upsert_client(json!({
+            "name": "AdultOK",
+            "allow_adult_groups": true,
+            "allow_m3u": true,
+        }))
+        .await
+        .unwrap();
+    let raw_scoped = tok_scoped["raw_token"].as_str().unwrap();
+    let raw_adult = tok_adult["raw_token"].as_str().unwrap();
+
+    let app = engine.protocol_router();
+    let ok_pub = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/livetv/hls/{raw_scoped}/ch-pub/seg0.ts"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_pub.status(), StatusCode::OK);
+
+    for denied_ch in ["ch-other", "ch-xxx", "nonexistent"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/livetv/hls/{raw_scoped}/{denied_ch}/seg0.ts"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "zero-oracle 404 required for {denied_ch}"
+        );
+    }
+
+    let ok_adult = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/livetv/hls/{raw_adult}/ch-xxx/seg0.ts"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_adult.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn xc_timeshift_validates_params_encodes_and_blocks_origin_mismatch() {
+    // Unit checks on expand_catchup_template (no silent Utc::now() fallback!)
+    assert!(
+        monarr_livetv::protocols::xtream_server::expand_catchup_template(
+            "https://origin.example/c?s={start}&d={duration}",
+            "not-a-timestamp",
+            "30"
+        )
+        .is_err()
+    );
+    assert!(
+        monarr_livetv::protocols::xtream_server::expand_catchup_template(
+            "https://origin.example/c?s={start}&d={duration}",
+            "2026-13-01:00-00",
+            "30"
+        )
+        .is_err()
+    );
+    assert!(
+        monarr_livetv::protocols::xtream_server::expand_catchup_template(
+            "https://origin.example/c?s={start}&d={duration}",
+            "2026-01-02:03-04",
+            "1441"
+        )
+        .is_err()
+    );
+    let expanded = monarr_livetv::protocols::xtream_server::expand_catchup_template(
+        "https://origin.example:8443/c?s={start}&d={duration}&Y={Y}&m={m}&d2={d}",
+        "2026-01-02:03-04",
+        "45",
+    )
+    .unwrap();
+    assert_eq!(
+        expanded,
+        "https://origin.example:8443/c?s=2026-01-02%3A03-04&d=45&Y=2026&m=01&d2=02"
+    );
+
+    let dir = tempdir().unwrap();
+    let engine = build_test_engine(LiveTvModuleConfig::default(), dir.path());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 7\r\n\r\nCATCHUP")
+                    .await;
+            });
+        }
+    });
+
+    let now = Utc::now().to_rfc3339();
+    engine
+        .db()
+        .upsert_livetv_source(&LiveTvSourceRow {
+            id: "ts-src".into(),
+            name: "TS Src".into(),
+            kind: "m3u".into(),
+            enabled: true,
+            priority: 1,
+            host_hint: Some("127.0.0.1".into()),
+            vault_secret_key: None,
+            user_agent: None,
+            max_connections: 2,
+            allow_private_ip: true,
+            refresh_interval_secs: 3600,
+            filter_groups_json: "[]".into(),
+            max_streams_cap: 100,
+            account_status: None,
+            account_expires_at: None,
+            upstream_max_conns: None,
+            last_sync_at: None,
+            last_sync_streams: 0,
+            last_error: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .await
+        .unwrap();
+
+    for (cid, xc_id, tpl) in [
+        (
+            "ch-ok",
+            101,
+            format!("http://{addr}/catchup?start={{start}}&dur={{duration}}"),
+        ),
+        (
+            "ch-evil",
+            102,
+            "http://evil.invalid:9999/catchup?start={start}&dur={duration}".to_string(),
+        ),
+    ] {
+        engine
+            .db()
+            .upsert_livetv_channel(&LiveTvChannelRow {
+                id: cid.into(),
+                xc_stream_id: Some(xc_id),
+                channel_number: Some(xc_id as f64),
+                name: cid.into(),
+                slug: cid.into(),
+                group_id: None,
+                logo_url_hint: None,
+                logo_cache_key: None,
+                epg_channel_id: None,
+                epg_match_mode: "auto".into(),
+                dummy_epg_block_mins: 60,
+                timeshift_mins: 0,
+                stream_profile_id: None,
+                is_hd: false,
+                is_favorite: false,
+                catchup_mode: None,
+                catchup_days: 3,
+                catchup_source_template: Some(tpl),
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .await
+            .unwrap();
+        let st_id = format!("st-{cid}");
+        let row = LiveTvStreamRow {
+            id: st_id.clone(),
+            source_id: "ts-src".into(),
+            external_id: cid.into(),
+            stream_kind: "live".into(),
+            name: cid.into(),
+            tvg_id: None,
+            tvg_name: None,
+            tvg_logo_hint: None,
+            group_title: None,
+            tvg_chno: Some(xc_id as f64),
+            container_ext: Some("ts".into()),
+            url_ciphertext: None,
+            url_nonce: None,
+            url_display_hint: None,
+            codec_hint_json: None,
+            catchup_meta_json: None,
+            last_seen_at: now.clone(),
+            stale: false,
+            consecutive_failures: 0,
+            cooldown_until: None,
+            last_error: None,
+        };
+        engine
+            .db()
+            .upsert_livetv_stream_encrypted(
+                engine.vault(),
+                &row,
+                &format!("http://{addr}/live/{cid}.ts"),
+            )
+            .await
+            .unwrap();
+        engine
+            .db()
+            .set_livetv_channel_streams(
+                cid,
+                &[LiveTvChannelStreamRow {
+                    channel_id: cid.into(),
+                    stream_id: st_id,
+                    priority: 0,
+                    enabled: true,
+                    profile_override_id: None,
+                }],
+            )
+            .await
+            .unwrap();
+    }
+
+    let tok = engine
+        .livetv_upsert_client(json!({ "name": "XC Catchup", "allow_xc": true }))
+        .await
+        .unwrap();
+    let user = tok["xc_username"].as_str().unwrap();
+    let pass = tok["raw_xc_password"].as_str().unwrap();
+    let app = engine.protocol_router();
+
+    for bad_path in [
+        format!("/xc/timeshift/{user}/{pass}/0/2026-01-02:03-04/101.ts"),
+        format!("/xc/timeshift/{user}/{pass}/1441/2026-01-02:03-04/101.ts"),
+        format!("/xc/timeshift/{user}/{pass}/bad/2026-01-02:03-04/101.ts"),
+        format!("/xc/timeshift/{user}/{pass}/30/not_a_date/101.ts"),
+        format!("/xc/timeshift/{user}/{pass}/30/2026-13-01:00-00/101.ts"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&bad_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad_path}");
+    }
+
+    let mismatch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/xc/timeshift/{user}/{pass}/30/2026-01-02:03-04/102.ts"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), StatusCode::FORBIDDEN);
+
+    let ok_resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/xc/timeshift/{user}/{pass}/30/2026-01-02:03-04/101.ts"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(ok_resp.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"CATCHUP");
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn local_m3u_and_xmltv_reject_etc_passwd_and_symlink_escape_but_allow_imports() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path();
+    let imports_dir = data_dir.join("imports");
+    let outside_dir = dir.path().join("outside_root");
+    std::fs::create_dir_all(&imports_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let outside_m3u = outside_dir.join("secret.m3u");
+    std::fs::write(
+        &outside_m3u,
+        "#EXTM3U\n#EXTINF:-1,Bad\nhttp://example.com/1.ts\n",
+    )
+    .unwrap();
+    let link_inside = imports_dir.join("escape.m3u");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_m3u, &link_inside).unwrap();
+
+    let valid_m3u = imports_dir.join("good.m3u");
+    std::fs::write(
+        &valid_m3u,
+        "#EXTM3U\n#EXTINF:-1 tvg-id=\"good.1\",Good Local\nhttps://example.com/good.ts\n",
+    )
+    .unwrap();
+    let valid_xmltv = imports_dir.join("guide.xml");
+    std::fs::write(
+        &valid_xmltv,
+        r#"<?xml version="1.0" encoding="UTF-8"?><tv><channel id="good.1"><display-name>Good Local</display-name></channel></tv>"#,
+    )
+    .unwrap();
+
+    let engine = build_test_engine(LiveTvModuleConfig::default(), data_dir);
+
+    for bad_path in [
+        "/etc/passwd".to_string(),
+        "../outside_root/secret.m3u".to_string(),
+        outside_m3u.to_string_lossy().to_string(),
+        link_inside.to_string_lossy().to_string(),
+        "good\0.m3u".to_string(),
+    ] {
+        assert!(
+            monarr_livetv::ingest::validate_contained_local_source_path(&bad_path, data_dir, &[])
+                .is_err(),
+            "must reject local source path: {bad_path}"
+        );
+    }
+
+    let ok_path = monarr_livetv::ingest::validate_contained_local_source_path(
+        &valid_m3u.to_string_lossy(),
+        data_dir,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(ok_path, std::fs::canonicalize(&valid_m3u).unwrap());
+
+    // End-to-end M3U source & XMLTV EPG source rejection vs acceptance
+    engine
+        .livetv_upsert_source(json!({
+            "id": "src-bad-local",
+            "name": "Bad Local",
+            "kind": "m3u",
+            "file_path": "/etc/passwd",
+        }))
+        .await
+        .unwrap();
+    assert!(engine.livetv_sync_source("src-bad-local").await.is_err());
+
+    engine
+        .livetv_upsert_source(json!({
+            "id": "src-good-local",
+            "name": "Good Local",
+            "kind": "m3u",
+            "file_path": "good.m3u",
+        }))
+        .await
+        .unwrap();
+    let m3u_sum = engine.livetv_sync_source("src-good-local").await.unwrap();
+    assert_eq!(m3u_sum["streams_synced"], 1);
+
+    engine
+        .livetv_upsert_epg_source(json!({
+            "id": "epg-bad-local",
+            "name": "Bad EPG",
+            "kind": "xmltv_file",
+            "file_path": "/etc/passwd",
+        }))
+        .await
+        .unwrap();
+    assert!(engine
+        .livetv_sync_epg_source("epg-bad-local")
+        .await
+        .is_err());
+
+    engine
+        .livetv_upsert_epg_source(json!({
+            "id": "epg-good-local",
+            "name": "Good EPG",
+            "kind": "xmltv_file",
+            "file_path": "guide.xml",
+        }))
+        .await
+        .unwrap();
+    let epg_sum = engine
+        .livetv_sync_epg_source("epg-good-local")
+        .await
+        .unwrap();
+    assert_eq!(epg_sum["channels_seen"], 1);
+}
+
+#[tokio::test]
+async fn proxy_xc_vod_finds_item_505_and_enforces_passthrough_guard_and_kick() {
+    let dir = tempdir().unwrap();
+    let engine = build_test_engine(LiveTvModuleConfig::default(), dir.path());
+
+    // Endless chunked VOD upstream + short VOD #505 upstream
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/1505.") {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 7\r\n\r\nVOD_505")
+                        .await;
+                } else {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n\r\n")
+                        .await;
+                    loop {
+                        if s.write_all(b"CHUNK_DATA").await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            });
+        }
+    });
+
+    engine
+        .livetv_upsert_source(json!({
+            "id": "vod-src",
+            "name": "VOD XC",
+            "kind": "xtream",
+            "server_url": format!("http://{addr}"),
+            "username": "u",
+            "password": "p",
+            "allow_private_ip": true,
+            "max_connections": 1,
+        }))
+        .await
+        .unwrap();
+
+    let now = Utc::now().to_rfc3339();
+    let mut rows = Vec::with_capacity(505);
+    for i in 1..=505 {
+        rows.push(monarr_db::livetv::LiveTvVodMappingRow {
+            id: format!("vm-{i:03}"),
+            source_id: "vod-src".into(),
+            stream_id: None,
+            vod_kind: "movie".into(),
+            external_id: format!("{}", 1000 + i),
+            title: format!("Movie {i}"),
+            year: Some(2025),
+            tmdb_id: None,
+            catalog_item_id: None,
+            category_name: Some("Action".into()),
+            container_ext: Some("mp4".into()),
+            metadata_json: "{}".into(),
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        });
+    }
+    engine
+        .db()
+        .upsert_livetv_vod_mappings_batch(&rows)
+        .await
+        .unwrap();
+
+    let tok = engine
+        .livetv_upsert_client(json!({
+            "name": "VOD Tok",
+            "allow_xc": true,
+            "allow_vod": true,
+            "max_concurrent_streams": 4,
+        }))
+        .await
+        .unwrap();
+    let user = tok["xc_username"].as_str().unwrap();
+    let pass = tok["raw_xc_password"].as_str().unwrap();
+    let app = engine.protocol_router();
+
+    // Item #505 (external_id 1505) is resolved via get_livetv_vod_mapping_by_external_id (not capped at 500)
+    let resp_505 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/xc/movie/{user}/{pass}/1505.mp4"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_505.status(), StatusCode::OK);
+    let b_505 = axum::body::to_bytes(resp_505.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&b_505[..], b"VOD_505");
+
+    // Endless item #1 (external_id 1001) holds provider Semaphore (max_connections = 1) & active_clients entry
+    let resp_hold = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/xc/movie/{user}/{pass}/1001.mp4"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_hold.status(), StatusCode::OK);
+    let mut hold_body = resp_hold.into_body().into_data_stream();
+    let _first = futures::StreamExt::next(&mut hold_body)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let snap = engine.hub().telemetry_snapshot().await;
+    assert_eq!(snap.active_clients, 1);
+    let pt_sid = snap.clients[0].client_session_id.clone();
+
+    // Second concurrent VOD request must fail with 429 due to provider max_connections=1 semaphore
+    let resp_cap = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/xc/movie/{user}/{pass}/1002.mp4"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_cap.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Kicking the passthrough session via hub cancels the endless stream
+    assert!(engine.hub().kick_client(&pt_sid).await.unwrap());
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match futures::StreamExt::next(&mut hold_body).await {
+                Some(Ok(_)) => continue,
+                None | Some(Err(_)) => break true,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(ended, "kick_client must terminate passthrough HTTP stream");
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn ffmpeg_transcode_hls_disk_bytes_transitions_hub_session_to_streaming() {
+    let dir = tempdir().unwrap();
+    let fake_ffmpeg = dir.path().join("fake-ffmpeg.sh");
+    // POSIX shell built-in segment write + `exec sleep 30` avoids 4 extra external sub-forks
+    // (`dirname`/`mkdir`/`sleep 0.15`/`dd`) that can stall past tight deadlines under parallel load.
+    std::fs::write(
+        &fake_ffmpeg,
+        "#!/bin/sh\nfor last in \"$@\"; do :; done\ndir=\"${last%/*}\"\n[ -d \"$dir\" ] || mkdir -p \"$dir\"\nprintf '%4096s' '' > \"$dir/seg000.ts\"\nexec sleep 30\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let cfg = LiveTvModuleConfig {
+        ffmpeg_bin: fake_ffmpeg.to_string_lossy().to_string(),
+        drain_grace_secs: 1,
+        ..Default::default()
+    };
+    let engine = build_test_engine(cfg, dir.path());
+
+    let now = Utc::now().to_rfc3339();
+    engine
+        .db()
+        .upsert_livetv_source(&LiveTvSourceRow {
+            id: "hls-src".into(),
+            name: "HLS Src".into(),
+            kind: "m3u".into(),
+            enabled: true,
+            priority: 1,
+            host_hint: Some("127.0.0.1".into()),
+            vault_secret_key: None,
+            user_agent: None,
+            max_connections: 1,
+            allow_private_ip: true,
+            refresh_interval_secs: 3600,
+            filter_groups_json: "[]".into(),
+            max_streams_cap: 100,
+            account_status: None,
+            account_expires_at: None,
+            upstream_max_conns: None,
+            last_sync_at: None,
+            last_sync_streams: 0,
+            last_error: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .await
+        .unwrap();
+
+    let prof = LiveTvStreamProfileRow {
+        id: "hls-transcode".into(),
+        name: "HLS Transcode".into(),
+        kind: "ffmpeg_transcode".into(),
+        output_format: "hls".into(),
+        audio_codec: "aac".into(),
+        hw_accel_override: None,
+        ffmpeg_args_json: "[]".into(),
+        user_agent_override: None,
+        startup_timeout_secs: 20,
+        read_timeout_secs: 20,
+        allow_redirect_expose: false,
+        is_default: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    engine
+        .db()
+        .upsert_livetv_stream_profile(&prof)
+        .await
+        .unwrap();
+
+    let ch = LiveTvChannelRow {
+        id: "ch-hls-test".into(),
+        xc_stream_id: None,
+        channel_number: Some(50.0),
+        name: "HLS Test".into(),
+        slug: "hls-test".into(),
+        group_id: None,
+        logo_url_hint: None,
+        logo_cache_key: None,
+        epg_channel_id: None,
+        epg_match_mode: "auto".into(),
+        dummy_epg_block_mins: 60,
+        timeshift_mins: 0,
+        stream_profile_id: Some("hls-transcode".into()),
+        is_hd: false,
+        is_favorite: false,
+        catchup_mode: None,
+        catchup_days: 0,
+        catchup_source_template: None,
+        enabled: true,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    engine.db().upsert_livetv_channel(&ch).await.unwrap();
+    let stream_row = LiveTvStreamRow {
+        id: "st-hls".into(),
+        source_id: "hls-src".into(),
+        external_id: "st-hls".into(),
+        stream_kind: "live".into(),
+        name: "HLS".into(),
+        tvg_id: None,
+        tvg_name: None,
+        tvg_logo_hint: None,
+        group_title: None,
+        tvg_chno: Some(50.0),
+        container_ext: None,
+        url_ciphertext: None,
+        url_nonce: None,
+        url_display_hint: None,
+        codec_hint_json: None,
+        catchup_meta_json: None,
+        last_seen_at: now,
+        stale: false,
+        consecutive_failures: 0,
+        cooldown_until: None,
+        last_error: None,
+    };
+    engine
+        .db()
+        .upsert_livetv_stream_encrypted(
+            engine.vault(),
+            &stream_row,
+            "http://127.0.0.1:9999/live.m3u8",
+        )
+        .await
+        .unwrap();
+    engine
+        .db()
+        .set_livetv_channel_streams(
+            &ch.id,
+            &[LiveTvChannelStreamRow {
+                channel_id: ch.id.clone(),
+                stream_id: "st-hls".into(),
+                priority: 0,
+                enabled: true,
+                profile_override_id: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+    let SubscribeOutcome::Stream(_handle) = engine
+        .hub()
+        .subscribe_channel(
+            &ch,
+            &prof,
+            ClientConnectMeta {
+                token_id: None,
+                client_name: "HLSViewer".into(),
+                client_ip: "127.0.0.1".into(),
+                protocol: "m3u".into(),
+                max_concurrent_streams: 2,
+                is_admin: false,
+                requested_session_id: None,
+                owner_key: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected stream handle");
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut transitioned = false;
+    let mut last_snap = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        let snap = engine.hub().telemetry_snapshot().await;
+        last_snap = snap.channels.clone();
+        if let Some(ch_snap) = snap.channels.iter().find(|c| c.channel_id == ch.id) {
+            if ch_snap.state == monarr_livetv::proxy::FailoverState::Streaming
+                && ch_snap.bytes_total >= 4096
+            {
+                transitioned = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        transitioned,
+        "PumpEvent::HlsDiskBytes must transition HLS channel to Streaming with bytes_total >= 4096; last_snap={last_snap:?}"
+    );
+
+    drop(_handle);
+    engine.hub().shutdown_all().await;
+    let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < stop_deadline {
+        if engine.hub().telemetry_snapshot().await.active_channels == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

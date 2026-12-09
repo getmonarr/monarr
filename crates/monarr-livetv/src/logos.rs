@@ -1,6 +1,8 @@
 use monarr_core::{MonarrError, Result, SecretVault};
 use monarr_db::livetv::derive_livetv_pepper;
-use monarr_kernel::{send_with_ssrf_redirects, HttpClientPool, MAX_SSRF_REDIRECT_HOPS};
+use monarr_kernel::{
+    send_with_ssrf_redirects_with_policy, HttpClientPool, IpScopePolicy, MAX_SSRF_REDIRECT_HOPS,
+};
 use monarr_storage::artwork::{validate_image_magic, ArtworkStore};
 use reqwest::Method;
 use ring::hmac;
@@ -30,8 +32,8 @@ impl LogoService {
     ) -> Result<Self> {
         let pepper = derive_livetv_pepper(vault);
         let dir: PathBuf = data_dir.join("cache").join("livetv-logos");
-        let store = ArtworkStore::new(dir, max_mb.max(4), &pepper)?;
-        let hmac_key = Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &pepper));
+        let store = ArtworkStore::new(dir, max_mb.max(4), pepper.as_slice())?;
+        let hmac_key = Arc::new(hmac::Key::new(hmac::HMAC_SHA256, pepper.as_slice()));
         Ok(Self {
             store,
             hmac_key,
@@ -133,11 +135,16 @@ pub async fn fetch_and_validate_logo_bytes(
     upstream_url: &str,
     allow_private: bool,
 ) -> Result<(Vec<u8>, String)> {
-    let mut resp = send_with_ssrf_redirects(
+    let policy = if allow_private {
+        IpScopePolicy::AllowPrivateButBlockMetadata
+    } else {
+        IpScopePolicy::PublicOnly
+    };
+    let mut resp = send_with_ssrf_redirects_with_policy(
         http,
         Method::GET,
         upstream_url,
-        allow_private,
+        policy,
         false,
         MAX_SSRF_REDIRECT_HOPS,
         |rb, _| rb,

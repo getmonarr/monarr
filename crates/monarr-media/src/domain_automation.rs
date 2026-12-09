@@ -5583,38 +5583,35 @@ impl MediaManager {
             &ctx.rename_cf_names,
             ctx.mediainfo.as_ref(),
         );
-        if let Some(parent) = dest_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
 
         let existing_before = self.db.list_media_files(Some(item.id.clone())).await?;
         let is_upgrade = !existing_before.is_empty();
 
+        let dest_existed_before = tokio::fs::try_exists(&dest_path).await.unwrap_or(true);
         let outcome = self
-            .storage
-            .import_file(
+            .import_file_confined(
+                MediaKind::Movie,
                 source_path,
                 &dest_path,
-                self.import_mode,
                 source_info_hash.clone(),
             )
             .await?;
 
         let now = Utc::now();
+        let mf_entry = MediaFileEntry {
+            id: Uuid::new_v4().to_string(),
+            catalog_item_id: item.id.clone(),
+            path: dest_path.clone(),
+            size_bytes: outcome.identity.size_bytes,
+            dev: outcome.identity.dev,
+            ino: outcome.identity.ino,
+            quality_label: ctx.quality_label.clone(),
+            score: ctx.canonical_score,
+            source_info_hash,
+            imported_at: now,
+        };
         let mf_id = self
-            .db
-            .insert_media_file(&MediaFileEntry {
-                id: Uuid::new_v4().to_string(),
-                catalog_item_id: item.id.clone(),
-                path: dest_path.clone(),
-                size_bytes: outcome.identity.size_bytes,
-                dev: outcome.identity.dev,
-                ino: outcome.identity.ino,
-                quality_label: ctx.quality_label.clone(),
-                score: ctx.canonical_score,
-                source_info_hash,
-                imported_at: now,
-            })
+            .insert_media_file_or_rollback(&mf_entry, dest_existed_before)
             .await?;
 
         let bindings = self.db.list_transfer_bindings_for_item(&item.id).await?;
@@ -6231,6 +6228,7 @@ impl MediaManager {
                 continue;
             }
             let started_at = Utc::now();
+            let mut fetch_error: Option<String> = None;
             let mut entries: Vec<(u64, String, Option<u16>, Option<String>)> = cfg
                 .get("items")
                 .and_then(Value::as_array)
@@ -6257,38 +6255,52 @@ impl MediaManager {
                 .unwrap_or_default();
 
             if entries.is_empty() {
-                if let Some(url) = cfg.get("url").and_then(Value::as_str) {
-                    if (url.starts_with("http://") || url.starts_with("https://"))
-                        && !url.contains("://127.")
-                        && !url.contains("://169.254.")
+                if let Some(url) = cfg
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match fetch_movie_import_list_json_with_policy(
+                        url,
+                        monarr_core::IpScopePolicy::PublicOnly,
+                        crate::tv_automation::MAX_IMPORT_LIST_BODY_BYTES,
+                    )
+                    .await
                     {
-                        if let Ok(resp) = self.http.get(url).send().await {
-                            if let Ok(val) = resp.json::<Value>().await {
-                                if let Some(arr) = val
-                                    .as_array()
-                                    .or_else(|| val.get("results").and_then(Value::as_array))
-                                {
-                                    for v in arr.iter().take(100) {
-                                        if let (Some(tid), Some(title)) = (
-                                            v.get("tmdb_id")
-                                                .or_else(|| v.get("id"))
-                                                .and_then(Value::as_u64),
-                                            v.get("title").and_then(Value::as_str),
-                                        ) {
-                                            entries.push((
-                                                tid,
-                                                title.to_string(),
-                                                v.get("year")
-                                                    .and_then(Value::as_u64)
-                                                    .and_then(|y| u16::try_from(y).ok()),
-                                                v.get("imdb_id")
-                                                    .and_then(Value::as_str)
-                                                    .map(ToOwned::to_owned),
-                                            ));
-                                        }
+                        Ok(val) => {
+                            if let Some(arr) = val
+                                .as_array()
+                                .or_else(|| val.get("results").and_then(Value::as_array))
+                            {
+                                for v in arr.iter().take(100) {
+                                    if let (Some(tid), Some(title)) = (
+                                        v.get("tmdb_id")
+                                            .or_else(|| v.get("id"))
+                                            .and_then(Value::as_u64),
+                                        v.get("title").and_then(Value::as_str),
+                                    ) {
+                                        entries.push((
+                                            tid,
+                                            title.to_string(),
+                                            v.get("year")
+                                                .and_then(Value::as_u64)
+                                                .and_then(|y| u16::try_from(y).ok()),
+                                            v.get("imdb_id")
+                                                .and_then(Value::as_str)
+                                                .map(ToOwned::to_owned),
+                                        ));
                                     }
                                 }
                             }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                list_id = %id,
+                                error = %err,
+                                "movie import list fetch rejected or failed"
+                            );
+                            fetch_error = Some(err.to_string());
                         }
                     }
                 }
@@ -6370,23 +6382,31 @@ impl MediaManager {
             let fin_iso = finished_at.to_rfc3339();
             let st_iso = started_at.to_rfc3339();
             let run_id = Uuid::new_v4().to_string();
+            let run_status = if fetch_error.is_some() {
+                "error"
+            } else {
+                "completed"
+            };
+            let run_err = fetch_error.clone();
             let _ = self
                 .db
                 .with_conn(move |conn| {
                     conn.execute(
-                        "UPDATE import_lists SET last_synced_at = ?2, last_error = NULL, updated_at = ?2 WHERE id = ?1",
-                        params![lid_upd, fin_iso],
+                        "UPDATE import_lists SET last_synced_at = ?2, last_error = ?3, updated_at = ?2 WHERE id = ?1",
+                        params![lid_upd, fin_iso, run_err],
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                     conn.execute(
                         "INSERT INTO import_list_runs (id, list_id, status, fetched_count, added_count, excluded_count, error, started_at, finished_at)
-                         VALUES (?1, ?2, 'completed', ?3, ?4, ?5, NULL, ?6, ?7)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                         params![
                             run_id,
                             lid_upd,
+                            run_status,
                             fetched_count as i64,
                             added_count as i64,
                             excluded_count as i64,
+                            run_err,
                             st_iso,
                             fin_iso
                         ],
@@ -6396,14 +6416,18 @@ impl MediaManager {
                 })
                 .await;
 
-            runs.push(json!({
+            let mut run_obj = json!({
                 "listId": id,
                 "name": name,
                 "provider": provider,
                 "fetched": fetched_count,
                 "added": added_count,
                 "excluded": excluded_count,
-            }));
+            });
+            if let Some(err_msg) = fetch_error {
+                run_obj["error"] = json!(err_msg);
+            }
+            runs.push(run_obj);
         }
 
         Ok(json!({ "runs": runs }))
@@ -7181,6 +7205,32 @@ impl MediaManager {
     }
 }
 
+/// Fetch and size-bound a remote movie import list JSON payload with SSRF redirect protection.
+#[cfg(feature = "movies")]
+pub(crate) async fn fetch_movie_import_list_json_with_policy(
+    url: &str,
+    policy: monarr_core::IpScopePolicy,
+    max_bytes: usize,
+) -> Result<Value> {
+    let resp = monarr_kernel::send_with_ssrf_redirects_with_policy(
+        monarr_kernel::HttpClientPool::shared(),
+        reqwest::Method::GET,
+        url,
+        policy,
+        false,
+        monarr_kernel::MAX_SSRF_REDIRECT_HOPS,
+        |req, _| req.timeout(std::time::Duration::from_secs(15)),
+    )
+    .await?;
+    if !resp.status().is_success() {
+        return Err(MonarrError::Network(format!(
+            "movie import list returned HTTP {}",
+            resp.status()
+        )));
+    }
+    monarr_kernel::read_bounded_json(resp, max_bytes).await
+}
+
 #[cfg(all(test, feature = "movies"))]
 mod tests {
     use super::*;
@@ -7258,6 +7308,7 @@ mod tests {
                 seeding_time_limit_mins: None,
                 inactive_seeding_time_limit_mins: None,
                 client_state: None,
+                ..TransferInfo::default()
             };
             self.transfers.lock().unwrap().push(info.clone());
             Ok(info)
@@ -7588,6 +7639,7 @@ mod tests {
                 seeding_time_limit_mins: None,
                 inactive_seeding_time_limit_mins: None,
                 client_state: None,
+                ..TransferInfo::default()
             }]),
             save_root: dl_v1.clone(),
         });
@@ -8991,5 +9043,144 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn movie_import_list_blocks_localhost_ipv6_decimal_and_oversized_json() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mv_root = dir.path().join("movies");
+        std::fs::create_dir_all(&mv_root).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: mv_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_v4 = Arc::clone(&hits);
+        let app_v4 = Router::new().route(
+            "/list.json",
+            get(move || {
+                let h = Arc::clone(&hits_v4);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!([{ "tmdb_id": 123, "title": "Trap Movie", "year": 2024 }]))
+                }
+            }),
+        );
+        let listener_v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_v4 = listener_v4.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_v4, app_v4).await;
+        });
+
+        let mut urls = vec![
+            (
+                "ssrf-localhost",
+                format!("http://localhost:{port_v4}/list.json"),
+            ),
+            (
+                "ssrf-decimal",
+                format!("http://2130706433:{port_v4}/list.json"),
+            ),
+            (
+                "ssrf-imds",
+                "http://169.254.169.254/latest/meta-data/".to_string(),
+            ),
+        ];
+        if let Ok(listener_v6) = TcpListener::bind("[::1]:0").await {
+            let port_v6 = listener_v6.local_addr().unwrap().port();
+            let hits_v6 = Arc::clone(&hits);
+            let app_v6 = Router::new().route(
+                "/list.json",
+                get(move || {
+                    let h = Arc::clone(&hits_v6);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!([{ "tmdb_id": 124, "title": "Trap V6", "year": 2024 }]))
+                    }
+                }),
+            );
+            tokio::spawn(async move {
+                let _ = axum::serve(listener_v6, app_v6).await;
+            });
+            urls.push(("ssrf-ipv6", format!("http://[::1]:{port_v6}/list.json")));
+        }
+
+        for (idx, (id, url)) in urls.iter().enumerate() {
+            mgr.radarr_compat_import_list_upsert(
+                &json!({
+                    "name": format!("Blocked {id}"),
+                    "implementation": "CustomListImport",
+                    "enabled": true,
+                    "enableAuto": false,
+                    "searchOnAdd": false,
+                    "qualityProfile": "HD-1080p",
+                    "rootFolderPath": mv_root.to_string_lossy(),
+                    "config": { "url": url }
+                }),
+                Some((idx + 10) as u64),
+            )
+            .await
+            .unwrap();
+        }
+
+        let sync = mgr.sync_movie_import_lists(None).await.unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "movie import list must never contact localhost, IPv6 loopback, or decimal 127.0.0.1"
+        );
+        let runs = sync["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), urls.len());
+        for run in runs {
+            assert_eq!(run["fetched"], 0);
+            assert!(
+                run.get("error").and_then(Value::as_str).is_some(),
+                "blocked movie import list run must surface error: {run}"
+            );
+        }
+
+        // Oversized JSON (> MAX_IMPORT_LIST_BODY_BYTES) must be rejected via bounded streaming reader.
+        let big_app = Router::new().route(
+            "/oversized.json",
+            get(|| async {
+                let pad = "a".repeat(crate::tv_automation::MAX_IMPORT_LIST_BODY_BYTES + 4096);
+                format!(r#"[{{"tmdb_id":1,"title":"{pad}"}}]"#)
+            }),
+        );
+        let big_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(big_listener, big_app).await;
+        });
+
+        let oversized_err = fetch_movie_import_list_json_with_policy(
+            &format!("http://{big_addr}/oversized.json"),
+            monarr_core::IpScopePolicy::AllowPrivateButBlockMetadata,
+            crate::tv_automation::MAX_IMPORT_LIST_BODY_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(oversized_err, MonarrError::Policy(_)),
+            "expected oversized Policy error, got {oversized_err}"
+        );
     }
 }

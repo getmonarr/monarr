@@ -38,7 +38,7 @@ use monarr_core::{
 use monarr_db::{Database, TrackerAccountStateRecord, TrackerSnatchRecord};
 use monarr_indexers::btn_rpc::{parse_btn_snatch_time, BtnJsonRpcClient};
 use monarr_storage::StorageEngine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,10 +49,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use walkdir::WalkDir;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardianAuditReport {
     pub dry_run_default: bool,
     pub auto_prune_enabled: bool,
+    #[serde(default)]
+    pub hydration_degraded: bool,
     pub total_transfers: usize,
     pub entries: Vec<GuardianAuditEntry>,
     pub orphan_files: Vec<PathBuf>,
@@ -65,6 +67,10 @@ pub struct GuardianAuditReport {
     pub eligible_prune_count: usize,
     pub active_downloading_count: usize,
     pub missing_file_count: usize,
+    #[serde(default)]
+    pub fleet_ip_limit_exceeded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fleet_ip_warnings: Vec<String>,
     pub audit_duration_ms: u64,
     pub generated_at: DateTime<Utc>,
 }
@@ -106,12 +112,15 @@ pub struct BtnSyncReport {
     pub synced_at: DateTime<Utc>,
 }
 
+type TrackerStatusCache = Arc<StdRwLock<HashMap<String, (Option<String>, DateTime<Utc>)>>>;
+
 #[derive(Clone)]
 pub struct GuardianEngine {
     cfg: Arc<StdRwLock<GuardianConfig>>,
     rules: Arc<StdRwLock<GuardianRuleSet>>,
     mutation_policy: Arc<StdRwLock<MutationPolicy>>,
     unregistered_first_seen: Arc<StdRwLock<BTreeMap<String, DateTime<Utc>>>>,
+    tracker_status_cache: TrackerStatusCache,
     download_roots: Vec<PathBuf>,
     db: Database,
     transfers: TransferRouter,
@@ -121,6 +130,7 @@ pub struct GuardianEngine {
     last_report: Arc<RwLock<Option<GuardianAuditReport>>>,
     btn_rpc: Arc<RwLock<Option<Arc<BtnJsonRpcClient>>>>,
     cleanuperr: Arc<StdRwLock<Option<CleanuperrRunner>>>,
+    hydrate_timeout: Duration,
 }
 
 impl GuardianEngine {
@@ -136,6 +146,7 @@ impl GuardianEngine {
             rules: Arc::new(StdRwLock::new(GuardianRuleSet::default())),
             mutation_policy: Arc::new(StdRwLock::new(MutationPolicy::default())),
             unregistered_first_seen: Arc::new(StdRwLock::new(BTreeMap::new())),
+            tracker_status_cache: Arc::new(StdRwLock::new(HashMap::new())),
             download_roots,
             db,
             transfers,
@@ -145,7 +156,14 @@ impl GuardianEngine {
             last_report: Arc::new(RwLock::new(None)),
             btn_rpc: Arc::new(RwLock::new(None)),
             cleanuperr: Arc::new(StdRwLock::new(None)),
+            hydrate_timeout: Duration::from_secs(30),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_hydrate_timeout(mut self, timeout: Duration) -> Self {
+        self.hydrate_timeout = timeout;
+        self
     }
 
     pub fn with_cleanuperr(self, runner: CleanuperrRunner) -> Self {
@@ -569,65 +587,220 @@ impl GuardianEngine {
         let store = self.store();
 
         let mut transfers = self.transfers.list_transfers().await?;
-        if cfg.exhaustive_client_audit
-            && tokio::time::timeout(
-                Duration::from_secs(30),
-                self.transfers.hydrate_transfers(&mut transfers),
-            )
-            .await
-            .is_err()
-        {
-            warn!(
-                count = transfers.len(),
-                "guardian hydrate_transfers exceeded 30s bound; continuing with partial metadata"
-            );
-        }
+        let hydration_degraded = if cfg.exhaustive_client_audit {
+            // Prefer single-RPC `torrents/info?includeTrackers=true` (`v5.1+`, >= 2.11.4) per
+            // qBittorrent backend to eliminate per-hash `/torrents/trackers` N+1 storms.
+            let mut bulk_hydrated_keys: HashSet<(String, String)> = HashSet::new();
+            let mut bulk_timed_out = false;
+            let qbit_backends = self.transfers.qbit_backends().await;
+            if !qbit_backends.is_empty() {
+                let mut bulk_map: HashMap<(String, String), TransferInfo> = HashMap::new();
+                for qb in qbit_backends {
+                    let can_inline = qb
+                        .ensure_capabilities()
+                        .await
+                        .is_ok_and(|c| c.supports_include_trackers);
+                    if !can_inline {
+                        continue;
+                    }
+                    match tokio::time::timeout(
+                        self.hydrate_timeout,
+                        qb.list_transfers_hydrated(true, false),
+                    )
+                    .await
+                    {
+                        Ok(Ok(rows)) => {
+                            let inst_low = qb.instance_id().trim().to_ascii_lowercase();
+                            for row in rows {
+                                let h_low = row.info_hash.trim().to_ascii_lowercase();
+                                bulk_hydrated_keys.insert((inst_low.clone(), h_low.clone()));
+                                bulk_map.insert((inst_low.clone(), h_low), row);
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            warn!(
+                                instance = %qb.instance_id(),
+                                error = %e,
+                                "guardian list_transfers_hydrated(true, false) failed; falling back to incremental hydration"
+                            );
+                        }
+                        Err(_) => {
+                            warn!(
+                                instance = %qb.instance_id(),
+                                "guardian list_transfers_hydrated(true, false) timed out; marking hydration degraded"
+                            );
+                            bulk_timed_out = true;
+                        }
+                    }
+                }
+                if !bulk_map.is_empty() {
+                    let mut cache = self
+                        .tracker_status_cache
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for t in &mut transfers {
+                        let key = (
+                            t.instance_id.trim().to_ascii_lowercase(),
+                            t.info_hash.trim().to_ascii_lowercase(),
+                        );
+                        if let Some(inline) = bulk_map.get(&key) {
+                            t.tracker_status = inline.tracker_status.clone();
+                            if t.tracker_domain.is_none() {
+                                t.tracker_domain = inline.tracker_domain.clone();
+                            }
+                            if inline.has_tracker_error.is_some() {
+                                t.has_tracker_error = inline.has_tracker_error;
+                            }
+                            if inline.has_tracker_warning.is_some() {
+                                t.has_tracker_warning = inline.has_tracker_warning;
+                            }
+                            if inline.has_other_announce_error.is_some() {
+                                t.has_other_announce_error = inline.has_other_announce_error;
+                            }
+                            cache.insert(key.1, (t.tracker_status.clone(), now));
+                        }
+                    }
+                }
+            }
 
-        // Load persisted unregistered first-seen ledger and update atomically for active hashes.
+            // Lazy/incremental tracker hydration for older clients or files: reuse inline v5.1+
+            // tracker status, `sync/maindata` v5.2+ healthy flags (`has_tracker_error=false` &&
+            // `has_tracker_warning=false` && `has_other_announce_error=false`), or cached healthy
+            // tracker_status within 120s for stable seeding/paused transfers. Always hydrate any
+            // transfer flagged with a tracker error/warning or missing files for orphan scans.
+            let mut to_hydrate_indices = Vec::new();
+            {
+                let cache = self
+                    .tracker_status_cache
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (idx, t) in transfers.iter_mut().enumerate() {
+                    let needs_files = include_orphans && t.files.is_empty() && t.total_bytes > 0;
+                    let inst_low = t.instance_id.trim().to_ascii_lowercase();
+                    let key = t.info_hash.trim().to_ascii_lowercase();
+                    let stable_state =
+                        matches!(t.state, TransferState::Seeding | TransferState::Paused)
+                            && t.progress >= 1.0;
+                    let sync_reports_issue = t.has_tracker_error == Some(true)
+                        || t.has_tracker_warning == Some(true)
+                        || t.has_other_announce_error == Some(true);
+                    let sync_reports_healthy = t.has_tracker_error == Some(false)
+                        && t.has_tracker_warning == Some(false)
+                        && t.has_other_announce_error == Some(false);
+                    let already_bulk_hydrated =
+                        bulk_hydrated_keys.contains(&(inst_low, key.clone()));
+                    let cached_healthy = cache.get(&key).filter(|(cached_status, cached_at)| {
+                        (now - *cached_at).num_seconds() < 120
+                            && !cached_status
+                                .as_deref()
+                                .is_some_and(|s| share_limits::matches_unregistered_status(s, &cfg))
+                    });
+                    if !needs_files && already_bulk_hydrated && !sync_reports_issue {
+                        continue;
+                    }
+                    if !needs_files
+                        && !sync_reports_issue
+                        && stable_state
+                        && t.tracker_status.is_none()
+                    {
+                        if let Some((cached_status, _)) = cached_healthy {
+                            t.tracker_status = cached_status.clone();
+                            continue;
+                        }
+                        if sync_reports_healthy {
+                            continue;
+                        }
+                    }
+                    to_hydrate_indices.push(idx);
+                }
+            }
+
+            if to_hydrate_indices.is_empty() {
+                bulk_timed_out
+            } else {
+                let mut subset: Vec<TransferInfo> = to_hydrate_indices
+                    .iter()
+                    .map(|&idx| transfers[idx].clone())
+                    .collect();
+                if tokio::time::timeout(
+                    self.hydrate_timeout,
+                    self.transfers.hydrate_transfers(&mut subset),
+                )
+                .await
+                .is_err()
+                {
+                    warn!(
+                        count = subset.len(),
+                        total = transfers.len(),
+                        "guardian hydrate_transfers exceeded 30s bound; continuing with partial metadata"
+                    );
+                    true
+                } else {
+                    let mut cache = self
+                        .tracker_status_cache
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for (idx, hydrated) in to_hydrate_indices.into_iter().zip(subset.into_iter()) {
+                        let key = hydrated.info_hash.trim().to_ascii_lowercase();
+                        cache.insert(key, (hydrated.tracker_status.clone(), now));
+                        transfers[idx] = hydrated;
+                    }
+                    cache.retain(|_, (_, ts)| (now - *ts).num_seconds() < 600);
+                    bulk_timed_out
+                }
+            }
+        } else {
+            false
+        };
+
+        // Load persisted unregistered first-seen ledger and update atomically for active hashes
+        // (skipped when hydration is degraded so missing tracker metadata never prunes the ledger).
         let mut first_seen_map = store
             .load_kv_timestamps("guardian.unregistered_first_seen")
             .await
             .unwrap_or_default();
-        let mut first_seen_dirty = false;
-        let mut current_unreg_hashes = HashSet::new();
-        for t in &transfers {
-            let hash_low = t.info_hash.trim().to_ascii_lowercase();
-            let is_unreg = cfg.prune_unregistered
-                && t.tracker_status
-                    .as_deref()
-                    .is_some_and(|s| share_limits::matches_unregistered_status(s, &cfg));
-            if is_unreg {
-                current_unreg_hashes.insert(hash_low.clone());
-                if let std::collections::btree_map::Entry::Vacant(e) =
-                    first_seen_map.entry(hash_low)
-                {
-                    e.insert(now);
-                    first_seen_dirty = true;
+        if !hydration_degraded {
+            let mut first_seen_dirty = false;
+            let mut current_unreg_hashes = HashSet::new();
+            for t in &transfers {
+                let hash_low = t.info_hash.trim().to_ascii_lowercase();
+                let is_unreg = cfg.prune_unregistered
+                    && t.tracker_status
+                        .as_deref()
+                        .is_some_and(|s| share_limits::matches_unregistered_status(s, &cfg));
+                if is_unreg {
+                    current_unreg_hashes.insert(hash_low.clone());
+                    if let std::collections::btree_map::Entry::Vacant(e) =
+                        first_seen_map.entry(hash_low)
+                    {
+                        e.insert(now);
+                        first_seen_dirty = true;
+                    }
                 }
             }
-        }
-        let prev_len = first_seen_map.len();
-        first_seen_map.retain(|h, _| current_unreg_hashes.contains(h));
-        while first_seen_map.len() > 10_000 {
-            if let Some(oldest) = first_seen_map.keys().next().cloned() {
-                first_seen_map.remove(&oldest);
-            } else {
-                break;
+            let prev_len = first_seen_map.len();
+            first_seen_map.retain(|h, _| current_unreg_hashes.contains(h));
+            while first_seen_map.len() > 10_000 {
+                if let Some(oldest) = first_seen_map.keys().next().cloned() {
+                    first_seen_map.remove(&oldest);
+                } else {
+                    break;
+                }
             }
-        }
-        if first_seen_map.len() != prev_len {
-            first_seen_dirty = true;
-        }
-        if first_seen_dirty {
+            if first_seen_map.len() != prev_len {
+                first_seen_dirty = true;
+            }
             *self
                 .unregistered_first_seen
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = first_seen_map.clone();
-            if let Err(e) = store
-                .save_kv_timestamps("guardian.unregistered_first_seen", &first_seen_map)
-                .await
-            {
-                warn!(error = %e, "failed to persist guardian.unregistered_first_seen");
+            if first_seen_dirty {
+                if let Err(e) = store
+                    .save_kv_timestamps("guardian.unregistered_first_seen", &first_seen_map)
+                    .await
+                {
+                    warn!(error = %e, "failed to persist guardian.unregistered_first_seen");
+                }
             }
         } else {
             *self
@@ -648,7 +821,7 @@ impl GuardianEngine {
                 })
                 .collect();
 
-            let orphan_files = if include_orphans {
+            let orphan_files = if include_orphans && !hydration_degraded {
                 let active_paths: HashSet<PathBuf> = transfers
                     .iter()
                     .flat_map(|t| t.files.iter().map(|f| f.path.clone()))
@@ -733,9 +906,29 @@ impl GuardianEngine {
             }
         }
 
+        let ip_audit = self.transfers.audit_fleet_egress_ips().await;
+        let fleet_ip_limit_exceeded = ip_audit.exceeded;
+        let mut fleet_ip_warnings = ip_audit.warnings;
+        if fleet_ip_limit_exceeded {
+            if fleet_ip_warnings.is_empty() {
+                fleet_ip_warnings.push(format!(
+                    "BTN/PTP simultaneous seeding IP limit exceeded: {} distinct egress IPs active (max {}): {}",
+                    ip_audit.distinct_ips.len(),
+                    ip_audit.max_allowed,
+                    ip_audit.distinct_ips.join(", ")
+                ));
+            }
+            warn!(
+                distinct_ips = ?ip_audit.distinct_ips,
+                max_allowed = ip_audit.max_allowed,
+                "guardian fleet egress IP audit exceeded strict tracker limit (>3 distinct IPs on BTN/PTP)"
+            );
+        }
+
         let report = GuardianAuditReport {
             dry_run_default: self.config().dry_run,
             auto_prune_enabled: self.config().effective_auto_prune(),
+            hydration_degraded,
             total_transfers,
             entries,
             orphan_files,
@@ -748,11 +941,13 @@ impl GuardianEngine {
             eligible_prune_count,
             active_downloading_count,
             missing_file_count,
+            fleet_ip_limit_exceeded,
+            fleet_ip_warnings,
             audit_duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             generated_at: Utc::now(),
         };
 
-        if include_orphans {
+        if include_orphans && !report.hydration_degraded {
             *self.last_report.write().await = Some(report.clone());
         }
         Ok(report)
@@ -877,6 +1072,11 @@ impl GuardianEngine {
         };
         let default_policy = policy_override.unwrap_or(cfg.default_delete_policy);
         let report = self.audit_for_prune(dry_run).await?;
+        if !dry_run && report.hydration_degraded {
+            return Err(MonarrError::Policy(
+                "guardian transfer hydration timed out (hydration_degraded); refusing live prune with incomplete tracker/file metadata — retry once client responsiveness recovers or run with dry_run=true".into(),
+            ));
+        }
         let rules = self.rule_set();
         let live_transfers: HashMap<String, TransferInfo> = if !dry_run {
             self.transfers
@@ -1524,6 +1724,7 @@ mod tests {
             seeding_time_limit_mins: None,
             inactive_seeding_time_limit_mins: None,
             client_state: None,
+            ..TransferInfo::default()
         }
     }
 
@@ -2379,9 +2580,11 @@ mod tests {
         let unlinked_path = dir.path().join("ep1.mkv");
         let linked_src = dir.path().join("ep2.mkv");
         let linked_lib = dir.path().join("ep2_library.mkv");
+        let xseed_path = dir.path().join("ep3_xseed.mkv");
         std::fs::write(&unlinked_path, b"ep1").unwrap();
         std::fs::write(&linked_src, b"ep2").unwrap();
         std::fs::hard_link(&linked_src, &linked_lib).unwrap();
+        std::fs::write(&xseed_path, b"ep3").unwrap();
 
         let db = Database::open_in_memory().unwrap();
         let store = GuardianStore::new(db.clone());
@@ -2423,7 +2626,7 @@ mod tests {
         t_xseed.category = Some("tv-sonarr".into());
         t_xseed.tags = vec!["cross-seed".into(), "keep".into()];
         t_xseed.files = vec![TransferFile {
-            path: unlinked_path.clone(),
+            path: xseed_path.clone(),
             size_bytes: 3,
             progress: 1.0,
             priority: Default::default(),
@@ -2505,6 +2708,7 @@ mod tests {
         assert!(!unlinked_path.exists());
         assert!(linked_src.exists());
         assert!(linked_lib.exists());
+        assert!(xseed_path.exists());
         let remaining_hashes: Vec<String> = backend
             .transfers
             .read()
@@ -3179,6 +3383,298 @@ mod tests {
         assert!(
             !tmp.path().join("monarr.db-shm").exists(),
             "monarr.db-shm must remain absent"
+        );
+    }
+
+    #[tokio::test]
+    async fn hydration_timeout_marks_degraded_and_blocks_live_prune_and_orphan_scan() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct HangingHydrateBackend {
+            transfers: Vec<TransferInfo>,
+            remove_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl TransferBackend for HangingHydrateBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "hanging-qbit"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.transfers.clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .transfers
+                    .iter()
+                    .find(|t| t.info_hash == info_hash)
+                    .cloned())
+            }
+            async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
+                Err(MonarrError::Internal("unused".into()))
+            }
+            async fn control_transfer(
+                &self,
+                _info_hash: &str,
+                action: TransferAction,
+                _delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                if action == TransferAction::Remove {
+                    self.remove_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn hydrate_transfer_details(
+                &self,
+                _transfers: &mut [TransferInfo],
+            ) -> Result<()> {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Ok(())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let active_file = dir.path().join("Active.Movie.mkv");
+        let orphan_candidate = dir.path().join("Orphan.Candidate.mkv");
+        std::fs::write(&active_file, b"active").unwrap();
+        std::fs::write(&orphan_candidate, b"orphan").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let mut t = sample_transfer(10, 0.1, Some("Unregistered torrent"));
+        t.id = "active_hash_1".into();
+        t.info_hash = "active_hash_1".into();
+        t.category = Some("tv-sonarr".into());
+        t.added_at = Utc::now() - chrono::Duration::hours(2);
+        t.files = vec![monarr_core::TransferFile {
+            index: 0,
+            path: active_file,
+            size_bytes: 6,
+            verified_bytes: 6,
+            progress: 1.0,
+            priority: monarr_core::TransferFilePriority::Normal,
+        }];
+
+        let backend = Arc::new(HangingHydrateBackend {
+            transfers: vec![t],
+            remove_calls: AtomicUsize::new(0),
+        });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let g = GuardianEngine::new(
+            GuardianConfig {
+                dry_run: false,
+                lock_dry_run: false,
+                exhaustive_client_audit: true,
+                ..GuardianConfig::default()
+            },
+            vec![dir.path().to_path_buf()],
+            db.clone(),
+            router.clone(),
+            EventBus::default(),
+        )
+        .with_hydrate_timeout(Duration::from_millis(50));
+
+        let mut seeded_unreg = BTreeMap::new();
+        seeded_unreg.insert(
+            "preserved_unreg_hash".to_string(),
+            Utc::now() - chrono::Duration::hours(5),
+        );
+        seeded_unreg.insert(
+            "active_hash_1".to_string(),
+            Utc::now() - chrono::Duration::hours(5),
+        );
+        g.store()
+            .save_kv_timestamps("guardian.unregistered_first_seen", &seeded_unreg)
+            .await
+            .unwrap();
+
+        let mut seeded_strikes = StrikeCounter::default();
+        seeded_strikes.inc_stalled("preserved_strike_hash", Utc::now());
+        g.store()
+            .save_cleanuperr_strikes(&seeded_strikes)
+            .await
+            .unwrap();
+
+        // 1. Audit marks hydration_degraded=true, skips scan_orphans, and preserves unregistered_first_seen.
+        let report = g.audit().await.unwrap();
+        assert!(report.hydration_degraded);
+        assert!(
+            report.orphan_files.is_empty(),
+            "orphan scan must be skipped when hydration is degraded"
+        );
+        let after_unreg = g
+            .store()
+            .load_kv_timestamps("guardian.unregistered_first_seen")
+            .await
+            .unwrap();
+        assert!(
+            after_unreg.contains_key("preserved_unreg_hash"),
+            "unregistered_first_seen must NOT be pruned when hydration is degraded"
+        );
+
+        // 2. Live prune_selected fails closed with Policy error and performs zero deletions.
+        let prune_err = g
+            .prune_selected(Some(false), Some(DeletePolicy::SafeHardlink), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(prune_err, MonarrError::Policy(_)));
+        assert_eq!(backend.remove_calls.load(AtomicOrdering::SeqCst), 0);
+
+        // 3. CleanuperrRunner forces dry_run=true, marks hydration_degraded=true, and skips StrikeCounter mutation/prune.
+        let runner = CleanuperrRunner::new(
+            g.clone(),
+            db.clone(),
+            router,
+            EventBus::default(),
+            monarr_core::config::CleanuperrConfig {
+                enabled: true,
+                dry_run: false,
+                allowed_categories: vec!["tv-sonarr".into()],
+                ..Default::default()
+            },
+            MutationPolicy::default(),
+        )
+        .with_hydrate_timeout(Duration::from_millis(50));
+        let summary = runner.run_once(Some(false)).await.unwrap();
+        assert!(summary.hydration_degraded);
+        assert!(summary.dry_run);
+        assert_eq!(summary.removed_count, 0);
+        assert_eq!(backend.remove_calls.load(AtomicOrdering::SeqCst), 0);
+
+        let after_strikes = g.store().load_cleanuperr_strikes().await.unwrap();
+        assert_eq!(
+            after_strikes
+                .entries
+                .get("preserved_strike_hash")
+                .map(|e| e.stalled_strikes),
+            Some(1),
+            "StrikeCounter must NOT be pruned/mutated when hydration is degraded"
+        );
+    }
+
+    #[tokio::test]
+    async fn guardian_skips_n_plus_1_hydration_when_sync_flags_report_healthy_and_hydrates_on_error(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct FlaggedBackend {
+            transfers: Vec<TransferInfo>,
+            hydrate_calls: Arc<AtomicUsize>,
+            hydrated_hashes: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl TransferBackend for FlaggedBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "flagged-qbit"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.transfers.clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .transfers
+                    .iter()
+                    .find(|t| t.info_hash == info_hash)
+                    .cloned())
+            }
+            async fn hydrate_transfer_details(&self, items: &mut [TransferInfo]) -> Result<()> {
+                self.hydrate_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                let mut g = self.hydrated_hashes.lock().unwrap();
+                for t in items {
+                    g.push(t.info_hash.clone());
+                    if t.has_tracker_error == Some(true) {
+                        t.tracker_status = Some("unregistered torrent".into());
+                    }
+                }
+                Ok(())
+            }
+            async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                _info_hash: &str,
+                _action: TransferAction,
+                _delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let healthy = TransferInfo {
+            info_hash: "healthy_sync_hash".into(),
+            name: "Show.S01E01.1080p".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            instance_id: "qb1".into(),
+            state: TransferState::Seeding,
+            progress: 1.0,
+            total_bytes: 1024,
+            has_tracker_error: Some(false),
+            has_tracker_warning: Some(false),
+            has_other_announce_error: Some(false),
+            ..Default::default()
+        };
+        let errored = TransferInfo {
+            info_hash: "errored_sync_hash".into(),
+            name: "Show.S01E02.1080p".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            instance_id: "qb1".into(),
+            state: TransferState::Seeding,
+            progress: 1.0,
+            total_bytes: 1024,
+            has_tracker_error: Some(true),
+            has_tracker_warning: Some(false),
+            has_other_announce_error: Some(false),
+            ..Default::default()
+        };
+
+        let hydrate_calls = Arc::new(AtomicUsize::new(0));
+        let hydrated_hashes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let router = TransferRouter::new(monarr_core::config::ExternalClientsConfig::default());
+        router
+            .register_backend(Arc::new(FlaggedBackend {
+                transfers: vec![healthy, errored],
+                hydrate_calls: Arc::clone(&hydrate_calls),
+                hydrated_hashes: Arc::clone(&hydrated_hashes),
+            }))
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("guardian_flags.db")).unwrap();
+        let g = GuardianEngine::new(
+            GuardianConfig {
+                exhaustive_client_audit: true,
+                prune_unregistered: true,
+                ..Default::default()
+            },
+            vec![],
+            db,
+            router,
+            EventBus::default(),
+        );
+
+        let report = g.run_audit_fresh_locked(false).await.unwrap();
+        assert!(!report.fleet_ip_limit_exceeded);
+        assert!(report.fleet_ip_warnings.is_empty());
+        assert_eq!(hydrate_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            *hydrated_hashes.lock().unwrap(),
+            vec!["errored_sync_hash".to_string()],
+            "healthy sync/maindata transfer must skip N+1 per-hash hydration while errored transfer hydrates immediately"
         );
     }
 }

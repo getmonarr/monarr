@@ -1,46 +1,27 @@
-use crate::api::{api_get, api_post, arr_field, b_field, f_field, i_field, s_field, url_encode};
-use crate::components::icons::IconKind;
-use crate::components::modals::ui_kit as k;
-use crate::state::{
-    canonical_mod_id, parse_module_status, AppState, LibraryTab, ModuleStatus, OpsTab, Route,
-    SettingsTab,
+use crate::api::{
+    arr_field, b_field, f_field, fetch_qbit_instances, fetch_qbit_ip_audit, fmt_fixed1, i_field,
+    qbit_freshness_visual, qbit_vpn_visual, s_field, spawn_req_cb, spawn_req_res, url_encode,
 };
-use crate::views::schedule::kit as sk;
+use crate::components::dom::{self as d, IconKind};
+use crate::json_lite::{json, Value};
+use crate::state::{
+    canonical_mod_id, parse_module_status, AppState, LibraryTab, ModuleStatus, OpsTab, PipelineTab,
+    Route, SettingsTab,
+};
+use crate::views::qbit_drawers::{
+    is_valid_qbit_api_key_fmt, render_instance_diag, render_ip_audit_card,
+    render_path_verify_report, render_whitelist_badges,
+};
 use leptos::prelude::*;
-use serde_json::{json, Value};
-use wasm_bindgen_futures::spawn_local;
 
-/// Shared non-generic `AnyView` leaf helpers for settings workspaces so each HTML
-/// element shape monomorphizes at most once across `settings_setup`, `settings_system`,
-/// and `settings_indexers`.
+/// Temporary bridge while remaining view files migrate to `crate::components::dom`.
 pub(crate) mod set_kit {
-    use crate::components::icons::IconKind;
-    use crate::components::modals::ui_kit as k;
-    use crate::components::primitives::{KpiCard, RawJsonDetails, StatusBadge};
-    use crate::views::schedule::kit as sk;
+    use crate::components::dom::{self, IconKind};
+    use crate::json_lite::Value;
     use leptos::prelude::*;
-    use serde_json::Value;
-    use std::sync::Arc;
-
-    pub struct InputCfg {
-        pub id: &'static str,
-        pub cls: &'static str,
-        pub style: &'static str,
-        pub min: &'static str,
-        pub step: &'static str,
-        pub ty: Box<dyn Fn() -> &'static str + Send + Sync>,
-        pub placeholder: Box<dyn Fn() -> String + Send + Sync>,
-        pub value: Box<dyn Fn() -> String + Send + Sync>,
-        pub on_input: Box<dyn Fn(String)>,
-        pub on_enter: Option<Box<dyn Fn()>>,
-    }
 
     pub fn badge_icon(tone: &'static str, label: String, icon: IconKind) -> AnyView {
-        view! { <StatusBadge tone=tone label=label icon=icon /> }.into_any()
-    }
-
-    pub fn raw_json(value: Value, label: &'static str) -> AnyView {
-        view! { <RawJsonDetails value=value label=label /> }.into_any()
+        dom::badge_icon(tone, label, icon)
     }
 
     pub fn kpi_tone(
@@ -49,34 +30,35 @@ pub(crate) mod set_kit {
         detail: String,
         tone: &'static str,
     ) -> AnyView {
-        view! { <KpiCard label=label.to_string() value=value detail=detail tone=tone /> }.into_any()
+        dom::kpi_tone(label, value, detail, tone)
     }
 
     pub fn div_role(
         cls: &'static str,
-        style: &'static str,
+        _style: &'static str,
         role: &'static str,
         aria_label: &'static str,
         kids: Vec<AnyView>,
     ) -> AnyView {
-        let r = (!role.is_empty()).then_some(role);
-        let a = (!aria_label.is_empty()).then_some(aria_label);
-        view! { <div class=cls style=style role=r aria-label=a>{kids}</div> }.into_any()
+        dom::el_role(cls, role, aria_label.to_string(), false, kids)
     }
 
     pub fn div_t_ex(
         cls: &'static str,
-        style: &'static str,
+        _style: &'static str,
         title: String,
         text: String,
     ) -> AnyView {
-        let t = (!title.is_empty()).then_some(title);
-        view! { <div class=cls style=style title=t>{text}</div> }.into_any()
+        dom::div_t_title(cls, title, text)
     }
 
-    pub fn span_ex(cls: &'static str, style: &'static str, title: String, text: String) -> AnyView {
-        let t = (!title.is_empty()).then_some(title);
-        view! { <span class=cls style=style title=t>{text}</span> }.into_any()
+    pub fn span_ex(
+        cls: &'static str,
+        _style: &'static str,
+        title: String,
+        text: String,
+    ) -> AnyView {
+        dom::span_t_title(cls, title, text)
     }
 
     pub fn progress_bar(
@@ -86,92 +68,11 @@ pub(crate) mod set_kit {
         now: i64,
         max: i64,
     ) -> AnyView {
-        let fill_cls = if tone.is_empty() {
-            "progress-fill".to_string()
-        } else {
-            format!("progress-fill {tone}")
-        };
-        view! {
-            <div
-                class=track_cls
-                role="progressbar"
-                aria-valuemin="0"
-                aria-valuenow=now.max(0).to_string()
-                aria-valuemax=max.max(1).to_string()
-            >
-                <div class=fill_cls style=format!("width:{pct:.1}%;")></div>
-            </div>
-        }
-        .into_any()
-    }
-
-    pub fn details_box(
-        cls: &'static str,
-        style: &'static str,
-        sum_cls: &'static str,
-        sum_style: &'static str,
-        summary: String,
-        body: Vec<AnyView>,
-    ) -> AnyView {
-        view! {
-            <details class=cls style=style>
-                <summary class=sum_cls style=sum_style>{summary}</summary>
-                {body}
-            </details>
-        }
-        .into_any()
-    }
-
-    pub fn pre_dyn(
-        cls: &'static str,
-        style: &'static str,
-        text: Box<dyn Fn() -> String + Send + Sync>,
-    ) -> AnyView {
-        view! { <pre class=cls style=style>{move || text()}</pre> }.into_any()
+        dom::progress_bar(pct, track_cls, tone, now, max)
     }
 
     pub fn label_for(for_id: &'static str, text: String) -> AnyView {
-        let f = (!for_id.is_empty()).then_some(for_id);
-        view! { <label class="field-label" for=f>{text}</label> }.into_any()
-    }
-
-    pub fn input_ex(cfg: InputCfg) -> AnyView {
-        let InputCfg {
-            id,
-            cls,
-            style,
-            min,
-            step,
-            ty,
-            placeholder,
-            value,
-            on_input,
-            on_enter,
-        } = cfg;
-        let id_opt = (!id.is_empty()).then_some(id);
-        let min_opt = (!min.is_empty()).then_some(min);
-        let step_opt = (!step.is_empty()).then_some(step);
-        view! {
-            <input
-                id=id_opt
-                class=cls
-                style=style
-                min=min_opt
-                step=step_opt
-                type=ty
-                placeholder=placeholder
-                prop:value=value
-                on:input=move |ev| on_input(event_target_value(&ev))
-                on:keydown=move |ev| {
-                    if let Some(cb) = on_enter.as_ref() {
-                        if ev.key() == "Enter" {
-                            cb();
-                        }
-                    }
-                }
-            />
-        }
-        .into_any()
+        dom::label_for(for_id, text)
     }
 
     pub fn num_field(
@@ -181,24 +82,7 @@ pub(crate) mod set_kit {
         ph: &'static str,
         sig: RwSignal<String>,
     ) -> AnyView {
-        k::div(
-            "field",
-            vec![
-                label_for("", label.to_string()),
-                input_ex(InputCfg {
-                    id: "",
-                    cls: "",
-                    style: "",
-                    min,
-                    step,
-                    ty: Box::new(|| "number"),
-                    placeholder: Box::new(move || ph.to_string()),
-                    value: Box::new(move || sig.get()),
-                    on_input: Box::new(move |v| sig.set(v)),
-                    on_enter: None,
-                }),
-            ],
-        )
+        dom::num_field(label, min, step, ph, sig)
     }
 
     pub fn check_ex(
@@ -207,86 +91,18 @@ pub(crate) mod set_kit {
         disabled: Box<dyn Fn() -> bool + Send + Sync>,
         on_change: Box<dyn Fn(bool)>,
     ) -> AnyView {
-        view! {
-            <label class="check-row">
-                <input
-                    type="checkbox"
-                    disabled=disabled
-                    prop:checked=checked
-                    on:change=move |ev| on_change(event_target_checked(&ev))
-                />
-                <span>{label}</span>
-            </label>
-        }
-        .into_any()
+        dom::check_ex(label, checked, disabled, on_change)
     }
 
     pub fn select_ex(
         id: &'static str,
         cls: &'static str,
-        style: &'static str,
+        _style: &'static str,
         val: Box<dyn Fn() -> String + Send + Sync>,
         on_change: Box<dyn Fn(String)>,
         opts: Box<dyn Fn() -> Vec<(String, String)> + Send + Sync>,
     ) -> AnyView {
-        let id_opt = (!id.is_empty()).then_some(id);
-        view! {
-            <select
-                id=id_opt
-                class=cls
-                style=style
-                prop:value=val
-                on:change=move |ev| on_change(event_target_value(&ev))
-            >
-                {move || {
-                    opts()
-                        .into_iter()
-                        .map(|(v, l)| view! { <option value=v>{l}</option> }.into_any())
-                        .collect::<Vec<AnyView>>()
-                }}
-            </select>
-        }
-        .into_any()
-    }
-
-    pub fn tab_btn(
-        active: RwSignal<&'static str>,
-        key: &'static str,
-        label: &'static str,
-    ) -> AnyView {
-        view! {
-            <button
-                type="button"
-                role="tab"
-                aria-selected=move || if active.get() == key { "true" } else { "false" }
-                class=move || if active.get() == key { "seg-btn active" } else { "seg-btn" }
-                on:click=move |_| active.set(key)
-            >{label}</button>
-        }
-        .into_any()
-    }
-
-    pub fn btn_kids(
-        cls: &'static str,
-        style: &'static str,
-        title: String,
-        aria: String,
-        on_click: Box<dyn Fn()>,
-        kids: Vec<AnyView>,
-    ) -> AnyView {
-        let t = (!title.is_empty()).then_some(title);
-        let a = (!aria.is_empty()).then_some(aria);
-        view! {
-            <button
-                class=cls
-                style=style
-                type="button"
-                title=t
-                aria-label=a
-                on:click=move |_| on_click()
-            >{kids}</button>
-        }
-        .into_any()
+        dom::select_ex(id, cls, "", val, on_change, opts)
     }
 
     pub fn btn_busy_lbl(
@@ -296,14 +112,7 @@ pub(crate) mod set_kit {
         busy: Box<dyn Fn() -> bool + Send + Sync>,
         on_click: Box<dyn Fn()>,
     ) -> AnyView {
-        let b = Arc::new(busy);
-        let b1 = b.clone();
-        sk::btn_dyn(
-            move || cls,
-            move || b1(),
-            move || if b() { busy_lbl } else { idle }.to_string(),
-            on_click,
-        )
+        dom::btn_busy_lbl(cls, idle, busy_lbl, busy, on_click)
     }
 
     pub fn btn_busy_dis(
@@ -314,137 +123,53 @@ pub(crate) mod set_kit {
         disabled: Box<dyn Fn() -> bool + Send + Sync>,
         on_click: Box<dyn Fn()>,
     ) -> AnyView {
-        sk::btn_dyn(
-            move || cls,
-            disabled,
-            move || if busy() { busy_lbl } else { idle }.to_string(),
-            on_click,
-        )
-    }
-
-    pub fn chip_btn_dyn(
-        active: Box<dyn Fn() -> bool + Send + Sync>,
-        label: Box<dyn Fn() -> String + Send + Sync>,
-        on_click: Box<dyn Fn()>,
-    ) -> AnyView {
-        sk::btn_dyn(
-            move || if active() { "chip active" } else { "chip" },
-            || false,
-            label,
-            on_click,
-        )
+        dom::btn_busy_dis(cls, idle, busy_lbl, busy, disabled, on_click)
     }
 
     pub fn seg_btn(active: RwSignal<String>, val: &'static str, label: &'static str) -> AnyView {
-        sk::btn_dyn(
-            move || {
-                if active.get() == val {
-                    "seg-btn active"
-                } else {
-                    "seg-btn"
-                }
-            },
-            || false,
-            move || label.to_string(),
-            move || active.set(val.to_string()),
-        )
+        dom::seg_btn(active, val, label)
     }
 
     pub fn td_ex(
         cls: &'static str,
-        style: &'static str,
+        _style: &'static str,
         title: String,
         kids: Vec<AnyView>,
     ) -> AnyView {
-        let t = (!title.is_empty()).then_some(title);
-        view! { <td class=cls style=style title=t>{kids}</td> }.into_any()
+        dom::td_ex(cls, title, kids)
     }
 
-    pub fn td_t_ex(cls: &'static str, style: &'static str, title: String, text: String) -> AnyView {
-        td_ex(cls, style, title, vec![text.into_any()])
-    }
-
-    pub fn tr_s(style: &'static str, cells: Vec<AnyView>) -> AnyView {
-        view! { <tr style=style>{cells}</tr> }.into_any()
+    pub fn td_t_ex(
+        cls: &'static str,
+        _style: &'static str,
+        title: String,
+        text: String,
+    ) -> AnyView {
+        dom::td_t_title(cls, title, text)
     }
 
     pub fn table_raw(
         headers: &'static [&'static str],
-        max_h: &'static str,
+        _max_h: &'static str,
         rows: Vec<AnyView>,
     ) -> AnyView {
-        let ths: Vec<AnyView> = headers
-            .iter()
-            .map(|&h| view! { <th>{h}</th> }.into_any())
-            .collect();
-        view! {
-            <div class="table-wrap" style=max_h>
-                <table>
-                    <thead><tr>{ths}</tr></thead>
-                    <tbody>{rows}</tbody>
-                </table>
-            </div>
-        }
-        .into_any()
+        dom::table_wrap(headers, "", rows)
     }
 
-    pub fn h3_dyn(text: Box<dyn Fn() -> String + Send + Sync>) -> AnyView {
-        view! { <h3>{move || text()}</h3> }.into_any()
-    }
-
-    pub fn modal_wide(
-        open: RwSignal<bool>,
-        aria_label: &'static str,
-        head_left: Box<dyn Fn() -> Vec<AnyView> + Send + Sync>,
-        body: Box<dyn Fn() -> Vec<AnyView> + Send + Sync>,
-        foot: Box<dyn Fn() -> Vec<AnyView> + Send + Sync>,
-    ) -> AnyView {
-        k::show_if(
-            Box::new(move || open.get()),
-            Box::new(move || {
-                let hl = head_left();
-                let bd = body();
-                let ft = foot();
-                view! {
-                    <div class="backdrop" on:click=move |_| open.set(false)>
-                        <div
-                            class="modal-card wide"
-                            role="dialog"
-                            aria-modal="true"
-                            aria-label=aria_label
-                            on:click=move |ev| ev.stop_propagation()
-                        >
-                            <div class="modal-head">
-                                <div style="min-width:0;">{hl}</div>
-                                {k::btn("btn sm", "Close", Box::new(move || open.set(false)))}
-                            </div>
-                            <div class="modal-body">{bd}</div>
-                            <div class="modal-foot">{ft}</div>
-                        </div>
-                    </div>
-                }
-                .into_any()
-            }),
-        )
-    }
-    #[inline(never)]
     pub(crate) fn sig_str(s: &str) -> RwSignal<String> {
-        RwSignal::new(s.to_string())
+        dom::sig_str(s)
     }
 
-    #[inline(never)]
     pub(crate) fn sig_bool(v: bool) -> RwSignal<bool> {
-        RwSignal::new(v)
+        dom::sig_bool(v)
     }
 
-    #[inline(never)]
     pub(crate) fn sig_vals() -> RwSignal<Vec<Value>> {
-        RwSignal::new(Vec::new())
+        dom::sig_vals()
     }
 
-    #[inline(never)]
     pub(crate) fn sig_null() -> RwSignal<Value> {
-        RwSignal::new(Value::Null)
+        dom::sig_null()
     }
 }
 
@@ -478,13 +203,7 @@ const MODULE_DOMAINS: &[ModDomain] = &[
     },
     ModDomain {
         title: "Downloads & Protection",
-        ids: &[
-            "bt-native",
-            "bt-external",
-            "usenet",
-            "cross-seed",
-            "guardian",
-        ],
+        ids: &["bt-external", "usenet", "cross-seed", "guardian"],
     },
     ModDomain {
         title: "Automation & Companion",
@@ -547,7 +266,12 @@ fn mod_matches_query(m: &Value, q: &str) -> bool {
 }
 
 fn nav_btn(cls: &'static str, label: &'static str, app: AppState, route: Route) -> AnyView {
-    k::btn(cls, label, Box::new(move || app.navigate(route.clone())))
+    d::btn_boxed(
+        cls,
+        label.to_string(),
+        false,
+        Box::new(move || app.navigate(route.clone())),
+    )
 }
 
 fn readiness_tile(
@@ -557,10 +281,10 @@ fn readiness_tile(
     footer: AnyView,
 ) -> AnyView {
     let mut kids = Vec::with_capacity(body.len() + 2);
-    kids.push(k::div("row", vec![k::strong(title.to_string()), badge]));
+    kids.push(d::el("row", vec![d::strong_t(title.to_string()), badge]));
     kids.append(&mut body);
     kids.push(footer);
-    k::div("subbox stack", kids)
+    d::el("subbox stack", kids)
 }
 
 fn render_module_card(
@@ -586,28 +310,23 @@ fn render_module_card(
     let id_cmp = id.clone();
     let id_t = id.clone();
 
-    let mut left_kids = vec![sk::el_s(
-        "flex wrap",
-        "gap:6px;",
-        vec![k::strong(name), k::span("badge mono", id)],
+    let mut left_kids = vec![d::el(
+        "flex wrap g-6",
+        vec![d::strong_t(name), d::span_t("badge mono", id)],
     )];
     if !desc.is_empty() {
-        left_kids.push(k::div_text("field-hint", desc));
+        left_kids.push(d::div_t("field-hint", desc));
     }
     if !last_err.is_empty() {
-        left_kids.push(sk::div_ts(
-            "field-hint",
-            "color:var(--danger-fg);",
-            last_err,
-        ));
+        left_kids.push(d::div_t("field-hint fg-danger", last_err));
     }
 
     let right_kids = if is_web {
-        vec![sk::status_badge("accent", "Core (Always On)".to_string())]
+        vec![d::status_badge("accent", "Core (Always On)".to_string())]
     } else {
         vec![
-            sk::status_badge(st.badge_tone(), st.label().to_string()),
-            k::btn_dis(
+            d::status_badge(st.badge_tone(), st.label().to_string()),
+            d::btn_dis_fn(
                 if is_enabled {
                     "btn xs"
                 } else {
@@ -620,40 +339,59 @@ fn render_module_card(
                     let i = id_t.clone();
                     let next = !is_enabled;
                     toggling_mod.set(Some(i.clone()));
-                    spawn_local(async move {
-                        match api_post(
-                            &format!("/api/v1/modules/{}/toggle", url_encode(&i)),
-                            json!({ "enabled": next }),
-                        )
-                        .await
-                        {
-                            Ok(_) => {
-                                if let Ok(v) = api_get("/api/v1/modules").await {
-                                    app.modules.set(arr_field(&v, &["modules"]).to_vec());
+                    spawn_req_res(
+                        "POST",
+                        crate::api::fmt_wrap("/api/v1/modules/", &(url_encode(&i)), "/toggle"),
+                        Some(json!({ "enabled": next })),
+                        Box::new(move |res| {
+                            let _ = toggling_mod.try_set(None);
+                            match res {
+                                Ok(_) => {
+                                    spawn_req_cb(
+                                        app,
+                                        "GET",
+                                        "/api/v1/modules".to_string(),
+                                        None,
+                                        None,
+                                        "",
+                                        Box::new(move |v| {
+                                            let _ = app
+                                                .modules
+                                                .try_set(arr_field(&v, &["modules"]).to_vec());
+                                        }),
+                                    );
+                                    spawn_req_cb(
+                                        app,
+                                        "GET",
+                                        "/api/v1/status".to_string(),
+                                        None,
+                                        None,
+                                        "",
+                                        Box::new(move |v| {
+                                            let _ = app.status.try_set(v);
+                                        }),
+                                    );
+                                    app.toast(
+                                        "ok",
+                                        crate::api::sbuf!(
+                                            i,
+                                            " ",
+                                            if next { "enabled" } else { "disabled" }
+                                        ),
+                                    );
                                 }
-                                if let Ok(v) = api_get("/api/v1/status").await {
-                                    app.status.set(v);
-                                }
-                                app.toast(
-                                    "ok",
-                                    format!("{i} {}", if next { "enabled" } else { "disabled" }),
-                                );
+                                Err(e) => app.toast("danger", e.to_string()),
                             }
-                            Err(e) => app.toast("danger", e.to_string()),
-                        }
-                        toggling_mod.set(None);
-                    });
+                        }),
+                    );
                 }),
             ),
         ]
     };
 
-    k::div(
+    d::el(
         "subbox row",
-        vec![
-            sk::el_s("", "min-width:0;flex:1;", left_kids),
-            k::div("flex wrap", right_kids),
-        ],
+        vec![d::el("mw-0 f-1", left_kids), d::el("flex wrap", right_kids)],
     )
 }
 
@@ -665,7 +403,7 @@ fn app_endpoint_hint(a: &Value) -> String {
     let port = i_field(a, &["port"]);
     let ping = s_field(a, &["ping_path"]);
     if port > 0 {
-        format!("localhost:{port}{ping}")
+        crate::api::sbuf!("localhost:", port, ping)
     } else if !ping.is_empty() {
         ping.to_string()
     } else {
@@ -679,27 +417,26 @@ fn render_arr_app_card(a: Value, online: bool) -> AnyView {
     let version = s_field(&a, &["version"]).to_string();
     let configured = b_field(&a, &["configured"]);
 
-    let mut top = vec![k::strong(name)];
+    let mut top = vec![d::strong_t(name)];
     if online && !version.is_empty() {
-        top.push(k::span("badge mono", version));
+        top.push(d::span_t("badge mono", version));
     }
     if configured {
-        top.push(k::span("badge accent", "Configured".to_string()));
+        top.push(d::span_t("badge accent", "Configured".to_string()));
     }
     let right = if online {
-        sk::status_badge("ok", "Online".to_string())
+        d::status_badge("ok", "Online".to_string())
     } else {
-        k::span("badge", "Offline".to_string())
+        d::span_t("badge", "Offline".to_string())
     };
-    k::div(
+    d::el(
         "subbox row",
         vec![
-            sk::el_s(
-                "",
-                "min-width:0;flex:1;",
+            d::el(
+                "mw-0 f-1",
                 vec![
-                    sk::el_s("flex wrap", "gap:6px;", top),
-                    k::div_text("field-hint mono trunc sensitive-text", endpoint),
+                    d::el("flex wrap g-6", top),
+                    d::div_t("field-hint mono trunc sensitive-text", endpoint),
                 ],
             ),
             right,
@@ -786,56 +523,56 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
         .unwrap_or("")
         .to_string();
 
-    let meters = k::div(
+    let meters = d::el(
         "two-col",
         vec![
-            k::div(
+            d::el(
                 "subbox stack",
                 vec![
-                    k::div(
+                    d::el(
                         "row",
                         vec![
-                            k::strong("Core Stack Readiness".to_string()),
-                            sk::status_badge(
+                            d::strong_t("Core Stack Readiness".to_string()),
+                            d::status_badge(
                                 if core_ok { "ok" } else { "warn" },
-                                format!("{core_done} / {core_total} ready"),
+                                crate::api::sbuf!(core_done, " / ", core_total, " ready"),
                             ),
                         ],
                     ),
-                    set_kit::progress_bar(
+                    d::progress_bar(
                         core_pct,
                         "progress-track",
                         if core_ok { "ok" } else { "accent" },
                         core_done,
                         core_total,
                     ),
-                    k::div_text(
+                    d::div_t(
                         "field-hint",
                         "Vault, Indexers, Metadata, Plex & Email Alerts".to_string(),
                     ),
                 ],
             ),
-            k::div(
+            d::el(
                 "subbox stack",
                 vec![
-                    k::div(
+                    d::el(
                         "row",
                         vec![
-                            k::strong("Optional Capabilities".to_string()),
-                            sk::status_badge(
+                            d::strong_t("Optional Capabilities".to_string()),
+                            d::status_badge(
                                 if opt_done == opt_total { "ok" } else { "info" },
-                                format!("{opt_done} / {opt_total} active"),
+                                crate::api::sbuf!(opt_done, " / ", opt_total, " active"),
                             ),
                         ],
                     ),
-                    set_kit::progress_bar(
+                    d::progress_bar(
                         opt_pct,
                         "progress-track",
                         if opt_done == opt_total { "ok" } else { "info" },
                         opt_done,
                         opt_total,
                     ),
-                    k::div_text(
+                    d::div_t(
                         "field-hint",
                         "IRC Racer, IRC Email Bridge & AI Assistant".to_string(),
                     ),
@@ -845,43 +582,44 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
     );
 
     let blocked_view = if blocked_chans.is_empty() {
-        k::div_text("field-hint", "Blocked Outbound Channels: 0".to_string())
+        d::div_t("field-hint", "Blocked Outbound Channels: 0".to_string())
     } else {
         let cnt = blocked_chans.len();
-        set_kit::details_box(
-            "debug-raw",
-            "margin-top:0;",
+        d::details_box(
+            "debug-raw mt-0",
             "",
-            "",
-            format!("Blocked Outbound Channels ({cnt})"),
-            vec![sk::el_s(
-                "flex wrap",
-                "margin-top:6px;",
+            d::text_s(crate::api::fmt_wrap(
+                "Blocked Outbound Channels (",
+                &(cnt),
+                ")",
+            )),
+            vec![d::el(
+                "flex wrap mt-6",
                 blocked_chans
                     .into_iter()
-                    .map(|ch| k::span("badge warn mono", ch))
+                    .map(|ch| d::span_t("badge warn mono", ch))
                     .collect(),
             )],
         )
     };
 
-    let safety_box = k::div(
+    let safety_box = d::el(
         "subbox stack",
         vec![
-            k::div(
+            d::el(
                 "row",
                 vec![
-                    k::div(
+                    d::el(
                         "flex",
                         vec![
-                            sk::icon(IconKind::Shield, 15),
-                            sk::strong_s("font-size:13px;", "Safety Posture".to_string()),
+                            d::icon(IconKind::Shield, 15),
+                            d::strong_cls("fs-13", "Safety Posture".to_string()),
                         ],
                     ),
-                    k::div(
+                    d::el(
                         "flex wrap",
                         vec![
-                            set_kit::badge_icon(
+                            d::badge_icon(
                                 if lock_mut { "warn" } else { "ok" },
                                 if lock_mut {
                                     "Runtime Mutations Locked"
@@ -895,7 +633,7 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
                                     IconKind::Check
                                 },
                             ),
-                            sk::status_badge(
+                            d::status_badge(
                                 if guardian_dry { "info" } else { "warn" },
                                 if guardian_dry {
                                     "Guardian Dry-Run"
@@ -904,17 +642,21 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
                                 }
                                 .to_string(),
                             ),
-                            sk::status_badge(
+                            d::status_badge(
                                 if qbit_ro { "info" } else { "accent" },
                                 if qbit_ro {
                                     "qBit Read-Only".to_string()
                                 } else if qbit_cats.is_empty() {
                                     "qBit Live".to_string()
                                 } else {
-                                    format!("qBit Scoped ({} cats)", qbit_cats.len())
+                                    crate::api::fmt_wrap(
+                                        "qBit Scoped (",
+                                        &(qbit_cats.len()),
+                                        " cats)",
+                                    )
                                 },
                             ),
-                            sk::status_badge(
+                            d::status_badge(
                                 if racer_listen { "info" } else { "warn" },
                                 if racer_listen {
                                     "Racer Listen-Only"
@@ -932,25 +674,23 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
     );
 
     let vault_missing = if missing_core.is_empty() {
-        sk::div_ts(
-            "field-hint",
-            "color:var(--ok-fg);",
+        d::div_t(
+            "field-hint fg-ok",
             "All core secret keys present".to_string(),
         )
     } else {
-        k::div(
+        d::el(
             "flex wrap",
             missing_core
                 .into_iter()
                 .map(|key| {
-                    let tip = format!("Open Secrets Vault to seal {key}");
-                    set_kit::btn_kids(
+                    let tip = crate::api::fmt_pre("Open Secrets Vault to seal ", &(key));
+                    d::btn_kids(
                         "chip",
-                        "",
                         tip,
                         String::new(),
                         Box::new(move || app.navigate(Route::Settings(SettingsTab::Vault))),
-                        vec![k::span("mono", key)],
+                        vec![d::span_t("mono", key)],
                     )
                 })
                 .collect(),
@@ -958,27 +698,26 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
     };
     let vault_tile = readiness_tile(
         "Secrets Vault",
-        sk::status_badge(
+        d::status_badge(
             if v_ready { "ok" } else { "warn" },
             if v_ready { "Sealed" } else { "Needs Keys" }.to_string(),
         ),
         vec![
-            set_kit::progress_bar(
+            d::progress_bar(
                 v_pct,
                 "progress-track",
                 if v_ready { "ok" } else { "warn" },
                 v_cfg,
                 v_known,
             ),
-            k::div_text(
+            d::div_t(
                 "field-hint mono",
-                format!("{v_cfg} / {v_known} known slots configured"),
+                crate::api::sbuf!(v_cfg, " / ", v_known, " known slots configured"),
             ),
             vault_missing,
         ],
-        sk::el_s(
-            "",
-            "margin-top:auto;",
+        d::el(
+            "mt-a",
             vec![nav_btn(
                 "btn xs primary",
                 "Open Secrets Vault",
@@ -988,10 +727,10 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
         ),
     );
 
-    let mut idx_body = vec![k::div(
+    let mut idx_body = vec![d::el(
         "flex wrap",
         vec![
-            sk::status_badge(
+            d::status_badge(
                 if btn_native { "ok" } else { "info" },
                 if btn_native {
                     "BTN Native"
@@ -1000,7 +739,7 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
                 }
                 .to_string(),
             ),
-            sk::status_badge(
+            d::status_badge(
                 if ptp_native { "ok" } else { "info" },
                 if ptp_native {
                     "PTP Native"
@@ -1012,10 +751,9 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
         ],
     )];
     if dup_prowlarr {
-        idx_body.push(sk::el_s(
-            "banner warn",
-            "padding:7px 10px;font-size:12px;",
-            vec![k::span(
+        idx_body.push(d::el(
+            "banner warn p-7-10 fs-12",
+            vec![d::span_t(
                 "",
                 "Duplicate Prowlarr indexers detected alongside native sources.".to_string(),
             )],
@@ -1023,18 +761,17 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
     }
     let idx_tile = readiness_tile(
         "Indexers",
-        sk::status_badge(
+        d::status_badge(
             if idx_ready { "ok" } else { "warn" },
             if idx_ready {
-                format!("{idx_native} native · {idx_total} total")
+                crate::api::sbuf!(idx_native, " native · ", idx_total, " total")
             } else {
                 "None Ready".to_string()
             },
         ),
         idx_body,
-        sk::el_s(
-            "",
-            "margin-top:auto;",
+        d::el(
+            "mt-a",
             vec![nav_btn(
                 "btn xs",
                 "Manage Indexers",
@@ -1046,7 +783,7 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
 
     let meta_tile = readiness_tile(
         "Metadata & Artwork",
-        sk::status_badge(
+        d::status_badge(
             if meta_ready { "ok" } else { "warn" },
             if meta_ready {
                 "TMDB Ready"
@@ -1056,34 +793,31 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
             .to_string(),
         ),
         vec![
-            sk::el_s(
-                "stack",
-                "gap:6px;",
+            d::el(
+                "stack g-6",
                 vec![
-                    sk::el_s(
-                        "row",
-                        "font-size:12px;",
+                    d::el(
+                        "row fs-12",
                         vec![
-                            k::span("field-hint", "Posters".to_string()),
-                            k::span("mono", format!("{poster_pct:.1}%")),
+                            d::span_t("field-hint", "Posters".to_string()),
+                            d::span_t("mono", crate::api::fmt_suf(&(fmt_fixed1(poster_pct)), "%")),
                         ],
                     ),
-                    set_kit::progress_bar(
+                    d::progress_bar(
                         poster_pct,
                         "progress-track",
                         "ok",
                         poster_pct.round() as i64,
                         100,
                     ),
-                    sk::el_s(
-                        "row",
-                        "font-size:12px;",
+                    d::el(
+                        "row fs-12",
                         vec![
-                            k::span("field-hint", "Fanart".to_string()),
-                            k::span("mono", format!("{fanart_pct:.1}%")),
+                            d::span_t("field-hint", "Fanart".to_string()),
+                            d::span_t("mono", crate::api::fmt_suf(&(fmt_fixed1(fanart_pct)), "%")),
                         ],
                     ),
-                    set_kit::progress_bar(
+                    d::progress_bar(
                         fanart_pct,
                         "progress-track",
                         "info",
@@ -1092,16 +826,26 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
                     ),
                 ],
             ),
-            k::div_text(
+            d::div_t(
                 "field-hint",
-                format!("{meta_total} items · missing {miss_ext} IDs, {miss_poster} posters, {miss_fanart} fanart, {miss_overview} overviews"),
+                crate::api::sbuf!(
+                    meta_total,
+                    " items · missing ",
+                    miss_ext,
+                    " IDs, ",
+                    miss_poster,
+                    " posters, ",
+                    miss_fanart,
+                    " fanart, ",
+                    miss_overview,
+                    " overviews"
+                ),
             ),
         ],
-        sk::el_s(
-            "row",
-            "margin-top:auto;",
+        d::el(
+            "row mt-a",
             vec![
-                k::span("badge", format!("Sidecar: {sidecar_lbl}")),
+                d::span_t("badge", crate::api::fmt_pre("Sidecar: ", &(sidecar_lbl))),
                 nav_btn(
                     "btn xs",
                     "Open Library",
@@ -1113,19 +857,18 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
     );
 
     let plex_label = if plex_name.is_empty() {
-        k::div_text("field-hint", "No server connected".to_string())
+        d::div_t("field-hint", "No server connected".to_string())
     } else {
         let title_attr = plex_name.clone();
-        set_kit::div_t_ex(
-            "trunc sensitive-text mono",
-            "font-size:12.5px;font-weight:600;",
+        d::div_t_title(
+            "trunc sensitive-text mono fs-125 fw-600",
             title_attr,
             plex_name,
         )
     };
     let plex_tile = readiness_tile(
         "Plex Media Server",
-        sk::status_badge(
+        d::status_badge(
             if plex_conn {
                 "ok"
             } else if plex_cfg {
@@ -1143,15 +886,14 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
             .to_string(),
         ),
         vec![
-            sk::el_s("", "min-width:0;max-width:100%;", vec![plex_label]),
-            k::div_text(
+            d::el("mw-0 maxw-full", vec![plex_label]),
+            d::div_t(
                 "field-hint mono",
-                format!("{plex_sections} libraries · {plex_synced} items synced"),
+                crate::api::sbuf!(plex_sections, " libraries · ", plex_synced, " items synced"),
             ),
         ],
-        sk::el_s(
-            "",
-            "margin-top:auto;",
+        d::el(
+            "mt-a",
             vec![nav_btn(
                 "btn xs",
                 "Configure",
@@ -1161,7 +903,7 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
         ),
     );
 
-    let mut email_badges = vec![sk::status_badge(
+    let mut email_badges = vec![d::status_badge(
         if dkim_req { "ok" } else { "warn" },
         if dkim_req {
             "DKIM/SPF Enforced"
@@ -1171,20 +913,20 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
         .to_string(),
     )];
     if !email_mode.is_empty() {
-        email_badges.push(k::span("badge mono", email_mode));
+        email_badges.push(d::span_t("badge mono", email_mode));
     }
     let email_addr_v = if email_addr.is_empty() {
-        k::div_text(
+        d::div_t(
             "field-hint",
             "No outbound/notification address set".to_string(),
         )
     } else {
         let t = email_addr.clone();
-        set_kit::div_t_ex("field-hint trunc sensitive-text", "", t, email_addr)
+        d::div_t_title("field-hint trunc sensitive-text", t, email_addr)
     };
     let email_tile = readiness_tile(
         "Email & Alerts",
-        sk::status_badge(
+        d::status_badge(
             if email_ready { "ok" } else { "info" },
             if email_ready {
                 "Ready"
@@ -1193,10 +935,9 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
             }
             .to_string(),
         ),
-        vec![k::div("flex wrap", email_badges), email_addr_v],
-        sk::el_s(
-            "",
-            "margin-top:auto;",
+        vec![d::el("flex wrap", email_badges), email_addr_v],
+        d::el(
+            "mt-a",
             vec![nav_btn(
                 "btn xs",
                 "Open Operations",
@@ -1208,7 +949,7 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
 
     let irc_tile = readiness_tile(
         "IRC Racer & Bridge",
-        sk::status_badge(
+        d::status_badge(
             if irc_conn && bridge_ready {
                 "ok"
             } else if irc_mod || irc_conn || bridge_ready {
@@ -1225,14 +966,14 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
             }
             .to_string(),
         ),
-        vec![k::div(
+        vec![d::el(
             "flex wrap",
             vec![
-                sk::status_badge(
+                d::status_badge(
                     if irc_mod { "ok" } else { "info" },
                     if irc_mod { "Module On" } else { "Module Off" }.to_string(),
                 ),
-                sk::status_badge(
+                d::status_badge(
                     if irc_conn { "ok" } else { "info" },
                     if irc_conn {
                         "IRC Connected"
@@ -1241,7 +982,7 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
                     }
                     .to_string(),
                 ),
-                sk::status_badge(
+                d::status_badge(
                     if bridge_ready { "ok" } else { "info" },
                     if bridge_ready {
                         "Bridge Ready"
@@ -1252,9 +993,8 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
                 ),
             ],
         )],
-        sk::el_s(
-            "",
-            "margin-top:auto;",
+        d::el(
+            "mt-a",
             vec![nav_btn(
                 "btn xs",
                 "Open Racer",
@@ -1265,25 +1005,24 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
     );
 
     let mut ai_body = vec![if ai_url.is_empty() {
-        k::div_text("field-hint", "No sidecar URL configured".to_string())
+        d::div_t("field-hint", "No sidecar URL configured".to_string())
     } else {
         let t = ai_url.clone();
-        set_kit::div_t_ex("field-hint mono trunc sensitive-text", "", t, ai_url)
+        d::div_t_title("field-hint mono trunc sensitive-text", t, ai_url)
     }];
     if !ai_ready && !ai_err.is_empty() {
         let t = ai_err.clone();
-        ai_body.push(set_kit::div_t_ex("field-hint trunc", "", t, ai_err));
+        ai_body.push(d::div_t_title("field-hint trunc", t, ai_err));
     }
     let ai_tile = readiness_tile(
         "AI Assistant",
-        sk::status_badge(
+        d::status_badge(
             if ai_ready { "ok" } else { "info" },
             if ai_ready { "Online" } else { "Offline" }.to_string(),
         ),
         ai_body,
-        sk::el_s(
-            "",
-            "margin-top:auto;",
+        d::el(
+            "mt-a",
             vec![nav_btn(
                 "btn xs",
                 "Configure",
@@ -1293,18 +1032,18 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
         ),
     );
 
-    k::div(
+    d::el(
         "stack",
         vec![
             meters,
             safety_box,
-            k::div(
+            d::el(
                 "auto-grid",
                 vec![
                     vault_tile, idx_tile, meta_tile, plex_tile, email_tile, irc_tile, ai_tile,
                 ],
             ),
-            set_kit::raw_json(ob, "Inspect raw onboarding JSON"),
+            d::raw_json(ob, "Inspect raw onboarding JSON"),
         ],
     )
 }
@@ -1332,14 +1071,14 @@ fn render_port_summary(out: Value) -> AnyView {
         .unwrap_or("")
         .to_string();
 
-    let mut kids = vec![k::div(
+    let mut kids = vec![d::el(
         "row",
         vec![
-            k::strong("Last Shadow Port Summary".to_string()),
-            k::div(
+            d::strong_t("Last Shadow Port Summary".to_string()),
+            d::el(
                 "flex wrap",
                 vec![
-                    sk::status_badge(
+                    d::status_badge(
                         if dry_run { "info" } else { "ok" },
                         if dry_run {
                             "Dry-Run Preview"
@@ -1348,95 +1087,1007 @@ fn render_port_summary(out: Value) -> AnyView {
                         }
                         .to_string(),
                     ),
-                    k::span("badge mono", format!("{det} detected · {cfg} configured")),
+                    d::span_t(
+                        "badge mono",
+                        crate::api::sbuf!(det, " detected · ", cfg, " configured"),
+                    ),
                 ],
             ),
         ],
     )];
     if !toggled.is_empty() {
-        let mut row_kids = vec![k::span("field-hint", "Modules enabled:".to_string())];
-        row_kids.extend(toggled.into_iter().map(|m| k::span("badge accent mono", m)));
-        kids.push(k::div("flex wrap", row_kids));
+        let mut row_kids = vec![d::span_t("field-hint", "Modules enabled:".to_string())];
+        row_kids.extend(
+            toggled
+                .into_iter()
+                .map(|m| d::span_t("badge accent mono", m)),
+        );
+        kids.push(d::el("flex wrap", row_kids));
     }
     if !skip_reason.is_empty() {
-        kids.push(k::div_text("field-hint", skip_reason));
+        kids.push(d::div_t("field-hint", skip_reason));
     }
     if !idx_err.is_empty() {
-        kids.push(sk::div_ts(
-            "field-hint",
-            "color:var(--warn-fg);",
-            format!("Indexer sync note: {idx_err}"),
+        kids.push(d::div_t(
+            "field-hint fg-warn",
+            crate::api::fmt_pre("Indexer sync note: ", &(idx_err)),
         ));
     }
     if !lib_err.is_empty() {
-        kids.push(sk::div_ts(
-            "field-hint",
-            "color:var(--warn-fg);",
-            format!("Library scan note: {lib_err}"),
+        kids.push(d::div_t(
+            "field-hint fg-warn",
+            crate::api::fmt_pre("Library scan note: ", &(lib_err)),
         ));
     }
-    kids.push(set_kit::raw_json(out, "Inspect raw shadow port JSON"));
-    k::div("subbox stack", kids)
+    kids.push(d::raw_json(out, "Inspect raw shadow port JSON"));
+    d::el("subbox stack", kids)
 }
 
-#[component]
-pub fn SetupWorkspace() -> impl IntoView {
-    let app = expect_context::<AppState>();
-    let onboarding = set_kit::sig_null();
-    let onboarding_err = RwSignal::new(Option::<String>::None);
-    let arr_apps = set_kit::sig_vals();
-    let port_out = set_kit::sig_null();
-    let port_busy = set_kit::sig_bool(false);
-    let mod_search = set_kit::sig_str("");
-    let toggling_mod = RwSignal::new(Option::<String>::None);
+fn collect_cfg_qbit_instances(cfg: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(clients) = cfg.get("clients") else {
+        return out;
+    };
+    if let Some(primary) = clients.get("qbittorrent") {
+        if primary.is_object() && !s_field(primary, &["url"]).is_empty() {
+            out.push(primary.clone());
+        }
+    }
+    for inst in arr_field(clients, &["qbittorrent_instances"]) {
+        if inst.is_object() && !s_field(inst, &["url"]).is_empty() {
+            out.push(inst.clone());
+        }
+    }
+    out
+}
+
+fn cfg_instance_id(v: &Value, idx: usize) -> String {
+    let raw = s_field(v, &["id", "instance_id"]).trim();
+    if !raw.is_empty() {
+        raw.to_string()
+    } else if idx == 0 {
+        "primary".to_string()
+    } else {
+        crate::api::fmt_pre("qbit-", &(idx + 1))
+    }
+}
+
+fn render_qbit_test_result(res: &Value) -> AnyView {
+    if res.is_null() {
+        return d::empty();
+    }
+    let reach = b_field(res, &["reachable"]);
+    let authed = b_field(res, &["authenticated"]);
+    let lat = i_field(res, &["latency_ms"]).max(0);
+    let err = s_field(res, &["error"]).to_string();
+    let def_sp = s_field(res, &["default_save_path"]).to_string();
+    let caps = res.get("capabilities").unwrap_or(&Value::Null);
+    let av = s_field(caps, &["app_version"]).to_string();
+    let wv = s_field(caps, &["webapi_version"]).to_string();
+    let vpn = res.get("vpn").unwrap_or(&Value::Null);
+    let (v_tone, v_lbl) = qbit_vpn_visual(vpn);
+
+    let ok = reach && authed && err.is_empty();
+    let mut head_badges = vec![d::badge_icon(
+        if ok { "ok" } else { "danger" },
+        if ok {
+            crate::api::fmt_wrap("Connection OK (", &(lat), " ms)")
+        } else if reach {
+            "Auth Rejected".to_string()
+        } else {
+            "Unreachable".to_string()
+        },
+        if ok { IconKind::Check } else { IconKind::Alert },
+    )];
+    if !av.is_empty() {
+        head_badges.push(d::span_t(
+            "badge mono",
+            crate::api::sbuf!("qBit ", av, " (API ", wv, ")"),
+        ));
+        head_badges.extend(render_whitelist_badges(caps));
+    }
+    if !vpn.is_null() {
+        head_badges.push(d::badge_icon(v_tone, v_lbl, IconKind::Shield));
+    }
+    let mut kids = vec![d::el("flex wrap g-6 ai-c", head_badges)];
+    if !def_sp.is_empty() {
+        kids.push(d::div_t(
+            "field-hint mono sensitive-text",
+            crate::api::fmt_pre("Default save path: ", &(def_sp)),
+        ));
+    }
+    if !err.is_empty() {
+        kids.push(d::div_t("banner danger fs-12", err));
+    }
+    d::el("subbox stack g-6", kids)
+}
+
+#[inline(never)]
+fn render_qbit_fleet_card(app: AppState) -> AnyView {
+    let live_cfg = d::sig_null();
+    let form_open = d::sig_bool(false);
+    let editing_orig_id = d::sig_opt_str();
+    let f_id = d::sig_str("primary");
+    let f_name = d::sig_str("");
+    let f_mode = d::sig_str("external");
+    let f_url = d::sig_str("http://127.0.0.1:8080");
+    let f_user = d::sig_str("admin");
+    let f_pass = d::sig_str("");
+    let f_api_key = d::sig_str("");
+    let f_def_cat = d::sig_str("");
+    let f_profile_dir = d::sig_str("");
+    let f_binary_path = d::sig_str("");
+    let f_lt_series = d::sig_str("");
+    let f_hook_en = d::sig_bool(false);
+    let f_tuner_en = d::sig_bool(false);
+    let f_tuner_dry = d::sig_bool(true);
+    let f_ro = d::sig_bool(false);
+    let f_cats = d::sig_str("");
+    let f_maps = RwSignal::new(Vec::<(String, String)>::new());
+    let map_rem_in = d::sig_str("");
+    let map_loc_in = d::sig_str("");
+
+    let armed_del = d::sig_opt_str();
+    let busy = d::sig_bool(false);
+    let test_out = d::sig_null();
+    let diag_out = d::sig_null();
+    let verify_out = d::sig_null();
+    let diag_inst = d::sig_str("");
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
-        spawn_local(async move {
-            match api_get("/api/v1/onboarding/status").await {
-                Ok(v) => {
-                    onboarding.set(v);
-                    onboarding_err.set(None);
-                }
-                Err(e) => onboarding_err.set(Some(e.to_string())),
-            }
-            if let Ok(v) = api_get("/api/v1/arr/discover").await {
-                arr_apps.set(arr_field(&v, &["apps", "discovered", "items"]).to_vec());
-            }
-        });
+        fetch_qbit_instances(app);
+        spawn_req_cb(
+            app,
+            "GET",
+            "/api/v1/config".to_string(),
+            None,
+            None,
+            "",
+            Box::new(move |v| {
+                let _ = live_cfg.try_set(v);
+            }),
+        );
     });
 
-    let onboarding_card = k::div(
+    let build_form_obj = move || -> Result<Value, &'static str> {
+        let id = f_id.get_untracked().trim().to_string();
+        let url = f_url.get_untracked().trim().to_string();
+        if id.is_empty() {
+            return Err("Enter an Instance ID (e.g. primary)");
+        }
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("Base URL must start with http:// or https://");
+        }
+        if url.contains('@') {
+            return Err("Do not embed credentials in URL; use the Write-Only Vault Password field");
+        }
+        let maps: Vec<Value> = f_maps
+            .get_untracked()
+            .into_iter()
+            .filter(|(r, l)| !r.trim().is_empty() && !l.trim().is_empty())
+            .map(|(r, l)| json!({ "remote_prefix": r.trim(), "local_prefix": l.trim() }))
+            .collect();
+        let allowed_cats: Vec<String> = f_cats
+            .get_untracked()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let dn = f_name.get_untracked().trim().to_string();
+        let dc = f_def_cat.get_untracked().trim().to_string();
+        let md = f_mode.get_untracked();
+        let prof = f_profile_dir.get_untracked().trim().to_string();
+        let binp = f_binary_path.get_untracked().trim().to_string();
+        let lts = f_lt_series.get_untracked();
+        if prof.contains("..") || binp.contains("..") {
+            return Err("Profile dir and binary path cannot contain '..'");
+        }
+        let ak = f_api_key.get_untracked().trim().to_string();
+        if !ak.is_empty() && !is_valid_qbit_api_key_fmt(&ak) {
+            return Err("API key must match qbt_<28 alphanumeric chars> (32 chars total)");
+        }
+        let mut obj = crate::json_lite::Map::new();
+        obj.insert("id".into(), json!(id));
+        if !dn.is_empty() {
+            obj.insert("display_name".into(), json!(dn));
+        }
+        obj.insert(
+            "mode".into(),
+            json!(if md.is_empty() {
+                "external"
+            } else {
+                md.as_str()
+            }),
+        );
+        obj.insert("url".into(), json!(url.trim_end_matches('/')));
+        obj.insert("username".into(), json!(f_user.get_untracked().trim()));
+        if !dc.is_empty() {
+            obj.insert("default_category".into(), json!(dc));
+        }
+        if !prof.is_empty() {
+            obj.insert("profile_dir".into(), json!(prof));
+        }
+        if !binp.is_empty() {
+            obj.insert("binary_path".into(), json!(binp));
+        }
+        if !lts.is_empty() {
+            obj.insert("lt_series".into(), json!(lts));
+        }
+        obj.insert("hook_enabled".into(), json!(f_hook_en.get_untracked()));
+        obj.insert("tuner_enabled".into(), json!(f_tuner_en.get_untracked()));
+        obj.insert("tuner_dry_run".into(), json!(f_tuner_dry.get_untracked()));
+        obj.insert("read_only".into(), json!(f_ro.get_untracked()));
+        obj.insert("allowed_write_categories".into(), json!(allowed_cats));
+        obj.insert("path_mappings".into(), json!(maps));
+        Ok(Value::Object(obj))
+    };
+
+    let patch_fleet_list = move |list: Vec<Value>, ok_msg: &'static str| {
+        let mut clients_patch = crate::json_lite::Map::new();
+        clients_patch.insert("default_backend".into(), json!("qbittorrent"));
+        if let Some(first) = list.first() {
+            clients_patch.insert("qbittorrent".into(), first.clone());
+            clients_patch.insert(
+                "qbittorrent_instances".into(),
+                Value::Array(list.into_iter().skip(1).collect()),
+            );
+        } else {
+            clients_patch.insert("qbittorrent".into(), Value::Null);
+            clients_patch.insert("qbittorrent_instances".into(), Value::Array(Vec::new()));
+        }
+        spawn_req_cb(
+            app,
+            "PATCH",
+            "/api/v1/config".to_string(),
+            Some(json!({ "clients": Value::Object(clients_patch) })),
+            Some(busy),
+            "Save qBit fleet failed",
+            Box::new(move |_| {
+                app.toast("ok", ok_msg);
+                let _ = form_open.try_set(false);
+                let _ = f_pass.try_set(String::new());
+                let _ = f_api_key.try_set(String::new());
+                app.trigger_refresh();
+            }),
+        );
+    };
+
+    let open_edit_for = move |id: String| {
+        let cfg = live_cfg.get_untracked();
+        let cfg_list = collect_cfg_qbit_instances(&cfg);
+        let found = cfg_list
+            .iter()
+            .enumerate()
+            .find(|(idx, v)| cfg_instance_id(v, *idx) == id)
+            .map(|(_, v)| v.clone())
+            .or_else(|| {
+                app.qbit_instances.with_untracked(|snaps| {
+                    snaps
+                        .iter()
+                        .find(|s| s_field(s, &["instance_id"]) == id)
+                        .cloned()
+                })
+            });
+        if let Some(v) = found {
+            editing_orig_id.set(Some(id.clone()));
+            f_id.set(id);
+            f_name.set(s_field(&v, &["display_name"]).to_string());
+            let md = s_field(&v, &["mode"]);
+            f_mode.set(if md.is_empty() { "external" } else { md }.to_string());
+            f_url.set(s_field(&v, &["url"]).to_string());
+            f_user.set(s_field(&v, &["username"]).to_string());
+            f_pass.set(String::new());
+            f_api_key.set(String::new());
+            f_def_cat.set(s_field(&v, &["default_category"]).to_string());
+            f_profile_dir.set(s_field(&v, &["profile_dir"]).to_string());
+            f_binary_path.set(s_field(&v, &["binary_path"]).to_string());
+            f_lt_series.set(s_field(&v, &["lt_series"]).to_string());
+            f_hook_en.set(b_field(&v, &["hook_enabled"]));
+            f_tuner_en.set(b_field(&v, &["tuner_enabled"]));
+            f_tuner_dry.set(
+                v.get("tuner_dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            );
+            f_ro.set(b_field(&v, &["read_only"]));
+            let cats: Vec<String> = arr_field(&v, &["allowed_write_categories"])
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect();
+            f_cats.set(cats.join(", "));
+            let maps: Vec<(String, String)> = arr_field(&v, &["path_mappings"])
+                .iter()
+                .map(|m| {
+                    (
+                        s_field(m, &["remote_prefix"]).to_string(),
+                        s_field(m, &["local_prefix"]).to_string(),
+                    )
+                })
+                .collect();
+            f_maps.set(maps);
+            form_open.set(true);
+        }
+    };
+
+    let run_full_diag = move |id: String| {
+        diag_inst.set(id.clone());
+        let enc = url_encode(&id);
+        spawn_req_cb(
+            app,
+            "GET",
+            crate::api::fmt_wrap("/api/v1/qbit/instances/", &(enc), "/diagnose"),
+            None,
+            None,
+            "",
+            Box::new(move |v| {
+                let _ = diag_out.try_set(v);
+            }),
+        );
+        spawn_req_cb(
+            app,
+            "POST",
+            crate::api::fmt_wrap("/api/v1/qbit/instances/", &(enc), "/verify-paths"),
+            Some(json!({})),
+            Some(busy),
+            "Path/EXDEV verify failed",
+            Box::new(move |v| {
+                let _ = verify_out.try_set(v);
+            }),
+        );
+    };
+
+    d::el(
         "card",
         vec![
-            sk::card_head(
+            d::card_head(
+                "qBittorrent Fleet & Path Diagnostics",
+                "Manage qBittorrent 4.x/5.x instances, write-only Vault passwords, remote-to-local path mappings & live hardlink/EXDEV verification",
+                vec![
+                    d::btn_icon(
+                        "btn sm primary",
+                        IconKind::Plus,
+                        14,
+                        "Add qBit Instance",
+                        move || {
+                            editing_orig_id.set(None);
+                            let n = app.qbit_instances.with_untracked(Vec::len);
+                            f_id.set(if n == 0 {
+                                "primary".to_string()
+                            } else {
+                                crate::api::fmt_pre("qbit-", &(n + 1))
+                            });
+                            f_name.set(String::new());
+                            f_mode.set("external".to_string());
+                            f_url.set("http://127.0.0.1:8080".to_string());
+                            f_user.set("admin".to_string());
+                            f_pass.set(String::new());
+                            f_api_key.set(String::new());
+                            f_def_cat.set(String::new());
+                            f_profile_dir.set(String::new());
+                            f_binary_path.set(String::new());
+                            f_lt_series.set(String::new());
+                            f_hook_en.set(false);
+                            f_tuner_en.set(false);
+                            f_tuner_dry.set(true);
+                            f_ro.set(false);
+                            f_cats.set(String::new());
+                            f_maps.set(Vec::new());
+                            test_out.set(Value::Null);
+                            form_open.set(true);
+                        },
+                    ),
+                    d::btn_icon(
+                        "btn sm",
+                        IconKind::Refresh,
+                        14,
+                        "Refresh Fleet",
+                        move || fetch_qbit_instances(app),
+                    ),
+                ],
+            ),
+            d::dyn_v_boxed(Box::new(move || {
+                let snaps = app.qbit_instances.get();
+                let fleet_err = app.qbit_fleet_error.get();
+                if snaps.is_empty() {
+                    if let Some(err) = fleet_err {
+                        return d::div_t(
+                            "banner warn fs-12",
+                            crate::api::fmt_pre("qBittorrent fleet refresh failed: ", &err),
+                        );
+                    }
+                    return d::empty_state(
+                        "No qBittorrent instances configured",
+                        "Click 'Add qBit Instance' above to connect qBittorrent 4.x or 5.x with Vault credentials and path mappings.",
+                    );
+                }
+                let mut cards: Vec<AnyView> = Vec::with_capacity(snaps.len() + 1);
+                if let Some(err) = fleet_err {
+                    cards.push(d::div_t(
+                        "banner warn fs-12",
+                        crate::api::fmt_pre(
+                            "qBittorrent fleet poll failed (showing last known state): ",
+                            &err,
+                        ),
+                    ));
+                }
+                cards.extend(snaps.into_iter().map(|inst| {
+                        let id = s_field(&inst, &["instance_id"]).to_string();
+                        let dn = s_field(&inst, &["display_name"]);
+                        let title = if dn.is_empty() { id.clone() } else { dn.to_string() };
+                        let url = s_field(&inst, &["url"]).to_string();
+                        let reach = b_field(&inst, &["reachable"]);
+                        let ro = b_field(&inst, &["read_only"]);
+                        let t_cnt = i_field(&inst, &["torrent_count"]).max(0);
+                        let m_cnt = arr_field(&inst, &["path_mappings"]).len();
+                        let (ft, fl) = qbit_freshness_visual(
+                            inst.get("freshness").unwrap_or(&Value::Null),
+                            reach,
+                        );
+                        let (vt, vl) = qbit_vpn_visual(inst.get("vpn").unwrap_or(&Value::Null));
+                        let caps = inst.get("capabilities").unwrap_or(&Value::Null);
+                        let av = s_field(caps, &["app_version"]).to_string();
+                        let inst_mode = s_field(&inst, &["mode"]);
+
+                        let mut badges = vec![
+                            d::span_t("badge mono", id.clone()),
+                            d::status_badge(
+                                "info",
+                                if inst_mode.is_empty() { "external" } else { inst_mode }.to_string(),
+                            ),
+                            d::status_badge(ft, fl),
+                            d::badge_icon(vt, vl, IconKind::Shield),
+                        ];
+                        if !av.is_empty() {
+                            badges.push(d::span_t(
+                                "badge mono",
+                                crate::api::fmt_pre("qBit ", &av),
+                            ));
+                            badges.extend(render_whitelist_badges(caps));
+                        }
+                        if ro {
+                            badges.push(d::status_badge("warn", "Read-Only".to_string()));
+                        }
+
+                        let id_diag = id.clone();
+                        let id_ed = id.clone();
+                        let id_pref = id.clone();
+                        let id_del = id.clone();
+                        let id_del_c = id.clone();
+                        d::el(
+                            "subbox stack g-8",
+                            vec![
+                                d::el(
+                                    "row",
+                                    vec![
+                                        d::el(
+                                            "stack g-4 mw-0 f-1",
+                                            vec![
+                                                d::el(
+                                                    "flex wrap g-6 ai-c",
+                                                    std::iter::once(d::strong_t(title))
+                                                        .chain(badges)
+                                                        .collect(),
+                                                ),
+                                                d::div_t(
+                                                    "field-hint mono sensitive-text trunc",
+                                                    crate::api::sbuf!(url, " · ", t_cnt, " torrent(s) · ", m_cnt, " path map(s)"),
+                                                ),
+                                            ],
+                                        ),
+                                        d::el(
+                                            "flex wrap g-4",
+                                            vec![
+                                                d::btn_busy_lbl(
+                                                    "btn xs primary",
+                                                    "Health & EXDEV",
+                                                    "Checking...",
+                                                    Box::new(move || busy.get()),
+                                                    Box::new(move || run_full_diag(id_diag.clone())),
+                                                ),
+                                                d::btn("btn xs", "VPN & Prefs", move || {
+                                                    app.qbit_active_instance.set(id_pref.clone());
+                                                    app.qbit_drawer_open.set(true);
+                                                    app.navigate(Route::Pipeline(
+                                                        PipelineTab::Transfers,
+                                                    ));
+                                                }),
+                                                d::btn("btn xs", "Edit", move || {
+                                                    open_edit_for(id_ed.clone());
+                                                }),
+                                                d::btn_dyn(
+                                                    move || "btn xs danger",
+                                                    move || busy.get(),
+                                                    move || {
+                                                        if armed_del.get().as_deref()
+                                                            == Some(id_del_c.as_str())
+                                                        {
+                                                            "Confirm Remove".to_string()
+                                                        } else {
+                                                            "Remove".to_string()
+                                                        }
+                                                    },
+                                                    move || {
+                                                        if armed_del.get_untracked().as_deref()
+                                                            != Some(id_del.as_str())
+                                                        {
+                                                            armed_del.set(Some(id_del.clone()));
+                                                            return;
+                                                        }
+                                                        armed_del.set(None);
+                                                        let cfg = live_cfg.get_untracked();
+                                                        let remaining: Vec<Value> =
+                                                            collect_cfg_qbit_instances(&cfg)
+                                                                .into_iter()
+                                                                .enumerate()
+                                                                .filter(|(idx, v)| {
+                                                                    cfg_instance_id(v, *idx)
+                                                                        != id_del
+                                                                })
+                                                                .map(|(_, v)| v)
+                                                                .collect();
+                                                        patch_fleet_list(
+                                                            remaining,
+                                                            "qBittorrent instance removed",
+                                                        );
+                                                    },
+                                                ),
+                                            ],
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        )
+                    }));
+                d::el("stack g-8", cards)
+            })),
+            d::dyn_v_boxed(Box::new(move || {
+                let audit_err = app.qbit_ip_audit_error.get();
+                if app.qbit_instances.with(Vec::is_empty)
+                    && app.qbit_ip_audit.with(Value::is_null)
+                    && audit_err.is_none()
+                {
+                    return d::empty();
+                }
+                let card = render_ip_audit_card(
+                    &app.qbit_ip_audit.get(),
+                    Box::new(move || fetch_qbit_ip_audit(app)),
+                );
+                if let Some(err) = audit_err {
+                    d::el(
+                        "stack g-6",
+                        vec![
+                            card,
+                            d::div_t(
+                                "banner warn fs-12",
+                                crate::api::fmt_pre(
+                                    "IP audit refresh failed (showing last known state): ",
+                                    &err,
+                                ),
+                            ),
+                        ],
+                    )
+                } else {
+                    card
+                }
+            })),
+            d::show_if_boxed(
+                Box::new(move || form_open.get()),
+                Box::new(move || {
+                    d::el(
+                        "subbox stack g-10",
+                        vec![
+                            d::el(
+                                "row",
+                                vec![
+                                    d::strong_t(if editing_orig_id.get().is_some() {
+                                        "Edit qBittorrent Instance".to_string()
+                                    } else {
+                                        "Add qBittorrent Instance".to_string()
+                                    }),
+                                    d::btn("btn xs ghost", "Close Form", move || {
+                                        form_open.set(false);
+                                    }),
+                                ],
+                            ),
+                            d::el(
+                                "two-col",
+                                vec![
+                                    d::field_input("Instance ID", "primary", f_id),
+                                    d::field_input("Display Name (optional)", "Home NAS qBit", f_name),
+                                    d::field_select(
+                                        "Deployment Mode",
+                                        f_mode,
+                                        &[
+                                            ("external", "External (BYO qBittorrent)"),
+                                            ("sidecar", "Sidecar (Docker Compose)"),
+                                            ("managed", "Managed (Local Supervisor)"),
+                                        ],
+                                    ),
+                                    d::field_input("Base URL", "http://127.0.0.1:8080", f_url),
+                                    d::field_input("Username", "admin", f_user),
+                                    d::field_input_ty(
+                                        "Password (Write-Only AES-256-GCM Vault)",
+                                        "password",
+                                        "Leave blank to keep existing secret",
+                                        f_pass,
+                                    ),
+                                    d::field_input_ty(
+                                        "WebUI API Key (Write-Only Vault, qBit 5.2+)",
+                                        "password",
+                                        "qbt_<28 chars> (leave blank to keep)",
+                                        f_api_key,
+                                    ),
+                                    d::field_input("Default Category (optional)", "tv-sonarr", f_def_cat),
+                                    d::field_input(
+                                        "Profile Dir (same-host DB/managed, optional)",
+                                        "/data/qbit-profile",
+                                        f_profile_dir,
+                                    ),
+                                    d::field_input(
+                                        "Binary Path (managed mode, optional)",
+                                        "/data/bin/qbittorrent-nox",
+                                        f_binary_path,
+                                    ),
+                                    d::field_select(
+                                        "libtorrent Series (pinned v5.3.1)",
+                                        f_lt_series,
+                                        &[
+                                            ("", "Auto / Default"),
+                                            ("lt21", "libtorrent 2.1.3"),
+                                            ("lt20", "libtorrent 2.0.16"),
+                                            ("lt12", "libtorrent 1.2.20"),
+                                        ],
+                                    ),
+                                ],
+                            ),
+                            d::el(
+                                "flex wrap g-10",
+                                vec![
+                                    d::checkbox_row(
+                                        "check-row",
+                                        "AutoRun HMAC Completion Hook (read-only helper)",
+                                        f_hook_en,
+                                    ),
+                                    d::checkbox_row(
+                                        "check-row",
+                                        "Adaptive Speed Tuner (Discounted-UCB)",
+                                        f_tuner_en,
+                                    ),
+                                    d::checkbox_row(
+                                        "check-row",
+                                        "Tuner Dry-Run Advisory Mode",
+                                        f_tuner_dry,
+                                    ),
+                                ],
+                            ),
+                            d::el(
+                                "two-col",
+                                vec![
+                                    d::checkbox_row(
+                                        "check-row",
+                                        "Read-Only Mode (block mutations unless allowlisted)",
+                                        f_ro,
+                                    ),
+                                    d::field_input(
+                                        "Allowed Write Categories (comma-sep)",
+                                        "tv-sonarr, movies-radarr",
+                                        f_cats,
+                                    ),
+                                ],
+                            ),
+                            d::el(
+                                "subbox stack g-6",
+                                vec![
+                                    d::span_t(
+                                        "field-label",
+                                        "Remote-to-Local Path Mappings (qBit path → Monarr local path)"
+                                            .to_string(),
+                                    ),
+                                    d::el(
+                                        "flex wrap g-6",
+                                        vec![
+                                            d::input_sig(
+                                                "text",
+                                                "input-sm sensitive-text f-1",
+                                                "Remote prefix (e.g. /downloads)",
+                                                map_rem_in,
+                                            ),
+                                            d::input_sig(
+                                                "text",
+                                                "input-sm sensitive-text f-1",
+                                                "Local prefix (e.g. /mnt/nas/downloads)",
+                                                map_loc_in,
+                                            ),
+                                            d::btn("btn xs", "+ Add Mapping", move || {
+                                                let r = map_rem_in.get_untracked().trim().to_string();
+                                                let l = map_loc_in.get_untracked().trim().to_string();
+                                                if r.is_empty() || l.is_empty() {
+                                                    app.toast("warn", "Enter both remote and local prefixes");
+                                                    return;
+                                                }
+                                                if r.contains("..") || l.contains("..") {
+                                                    app.toast("danger", "Path mappings cannot contain '..'");
+                                                    return;
+                                                }
+                                                f_maps.update(|v| v.push((r, l)));
+                                                map_rem_in.set(String::new());
+                                                map_loc_in.set(String::new());
+                                            }),
+                                        ],
+                                    ),
+                                    d::dyn_v_boxed(Box::new(move || {
+                                        let maps = f_maps.get();
+                                        if maps.is_empty() {
+                                            return d::div_t(
+                                                "field-hint",
+                                                "No path mappings (required only when qBit runs in a container/remote host with different mount paths).".to_string(),
+                                            );
+                                        }
+                                        let rows: Vec<AnyView> = maps
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(idx, (r, l))| {
+                                                d::el(
+                                                    "row",
+                                                    vec![
+                                                        d::span_t(
+                                                            "mono sensitive-text fs-12",
+                                                            crate::api::sbuf!(r, " → ", l),
+                                                        ),
+                                                        d::btn("btn xs danger", "×", move || {
+                                                            f_maps.update(|v| {
+                                                                if idx < v.len() {
+                                                                    v.remove(idx);
+                                                                }
+                                                            });
+                                                        }),
+                                                    ],
+                                                )
+                                            })
+                                            .collect();
+                                        d::el("stack g-4", rows)
+                                    })),
+                                ],
+                            ),
+                            d::el(
+                                "flex wrap g-6",
+                                vec![
+                                    d::btn_busy_lbl(
+                                        "btn sm",
+                                        "Test Connection",
+                                        "Testing...",
+                                        Box::new(move || busy.get()),
+                                        Box::new(move || {
+                                            let mut cfg_obj = match build_form_obj() {
+                                                Ok(v) => v,
+                                                Err(msg) => {
+                                                    app.toast("warn", msg);
+                                                    return;
+                                                }
+                                            };
+                                            let pw = f_pass.get_untracked();
+                                            if !pw.is_empty() {
+                                                cfg_obj["password"] = json!(pw);
+                                            }
+                                            let ak = f_api_key.get_untracked().trim().to_string();
+                                            if !ak.is_empty() {
+                                                cfg_obj["api_key"] = json!(ak);
+                                            }
+                                            spawn_req_cb(
+                                                app,
+                                                "POST",
+                                                "/api/v1/qbit/instances/test".to_string(),
+                                                Some(cfg_obj),
+                                                Some(busy),
+                                                "Connection test failed",
+                                                Box::new(move |v| {
+                                                    let _ = test_out.try_set(v);
+                                                }),
+                                            );
+                                        }),
+                                    ),
+                                    d::btn_busy_lbl(
+                                        "btn sm primary",
+                                        "Save Instance",
+                                        "Saving...",
+                                        Box::new(move || busy.get()),
+                                        Box::new(move || {
+                                            let new_obj = match build_form_obj() {
+                                                Ok(v) => v,
+                                                Err(msg) => {
+                                                    app.toast("warn", msg);
+                                                    return;
+                                                }
+                                            };
+                                            let id = s_field(&new_obj, &["id"]).to_string();
+                                            let pw = f_pass.get_untracked();
+                                            let ak = f_api_key.get_untracked().trim().to_string();
+                                            let orig = editing_orig_id.get_untracked();
+                                            let cfg = live_cfg.get_untracked();
+                                            let mut list = collect_cfg_qbit_instances(&cfg);
+                                            let match_key = orig.unwrap_or_else(|| id.clone());
+                                            if let Some(pos) = list
+                                                .iter()
+                                                .enumerate()
+                                                .position(|(i, v)| cfg_instance_id(v, i) == match_key)
+                                            {
+                                                list[pos] = new_obj;
+                                            } else {
+                                                list.push(new_obj);
+                                            }
+                                            let save_api_then_patch = move |list_in: Vec<Value>, id_in: String, ak_in: String| {
+                                                if !ak_in.is_empty() {
+                                                    let akey = crate::api::fmt_wrap("clients.qbittorrent.", &id_in, ".api_key");
+                                                    spawn_req_cb(
+                                                        app,
+                                                        "POST",
+                                                        crate::api::fmt_pre("/api/v1/secrets/", &url_encode(&akey)),
+                                                        Some(json!({ "value": ak_in })),
+                                                        Some(busy),
+                                                        "Save Vault API key failed",
+                                                        Box::new(move |_| {
+                                                            patch_fleet_list(
+                                                                list_in,
+                                                                "qBittorrent instance saved & hot-reloaded",
+                                                            );
+                                                        }),
+                                                    );
+                                                } else {
+                                                    patch_fleet_list(
+                                                        list_in,
+                                                        "qBittorrent instance saved & hot-reloaded",
+                                                    );
+                                                }
+                                            };
+                                            if !pw.is_empty() {
+                                                let key = crate::api::fmt_wrap("clients.qbittorrent.", &(id), ".password");
+                                                spawn_req_cb(
+                                                    app,
+                                                    "POST",
+                                                    crate::api::fmt_pre("/api/v1/secrets/", &(url_encode(&key))),
+                                                    Some(json!({ "value": pw })),
+                                                    Some(busy),
+                                                    "Save Vault password failed",
+                                                    Box::new(move |_| {
+                                                        save_api_then_patch(list, id, ak);
+                                                    }),
+                                                );
+                                            } else {
+                                                save_api_then_patch(list, id, ak);
+                                            }
+                                        }),
+                                    ),
+                                ],
+                            ),
+                            d::dyn_v_boxed(Box::new(move || render_qbit_test_result(&test_out.get()))),
+                        ],
+                    )
+                }),
+            ),
+            d::dyn_v_boxed(Box::new(move || {
+                let d_val = diag_out.get();
+                let v_val = verify_out.get();
+                if d_val.is_null() && v_val.is_null() {
+                    return d::empty();
+                }
+                let id_edit = diag_inst.get();
+                let id_prefs = id_edit.clone();
+                d::el(
+                    "stack g-8",
+                    vec![
+                        d::el(
+                            "row",
+                            vec![
+                                d::strong_t(crate::api::fmt_pre("Diagnostic Results", &(if id_edit.is_empty() {
+                                        String::new()
+                                    } else {
+                                        crate::api::fmt_pre(" · ", &(id_edit))
+                                    }))),
+                                d::el(
+                                    "flex wrap g-4",
+                                    vec![
+                                        d::btn("btn xs", "Edit Path Mappings", move || {
+                                            open_edit_for(id_edit.clone());
+                                        }),
+                                        d::btn("btn xs", "Open VPN & Prefs", move || {
+                                            app.qbit_active_instance.set(id_prefs.clone());
+                                            app.qbit_drawer_open.set(true);
+                                            app.navigate(Route::Pipeline(PipelineTab::Transfers));
+                                        }),
+                                        d::btn("btn xs ghost", "Dismiss", move || {
+                                            diag_out.set(Value::Null);
+                                            verify_out.set(Value::Null);
+                                        }),
+                                    ],
+                                ),
+                            ],
+                        ),
+                        render_instance_diag(&d_val),
+                        render_path_verify_report(&v_val),
+                    ],
+                )
+            })),
+        ],
+    )
+}
+
+pub fn setup_workspace() -> AnyView {
+    let app = expect_context::<AppState>();
+    let onboarding = d::sig_null();
+    let onboarding_err = d::sig_opt_str();
+    let arr_apps = d::sig_vals();
+    let port_out = d::sig_null();
+    let port_busy = d::sig_bool(false);
+    let mod_search = d::sig_str("");
+    let toggling_mod = d::sig_opt_str();
+
+    Effect::new(move |_| {
+        let _tick = app.refresh_tick.get();
+        spawn_req_res(
+            "GET",
+            "/api/v1/onboarding/status".to_string(),
+            None,
+            Box::new(move |res| match res {
+                Ok(v) => {
+                    let _ = onboarding.try_set(v);
+                    let _ = onboarding_err.try_set(None);
+                }
+                Err(e) => {
+                    let _ = onboarding_err.try_set(Some(e.to_string()));
+                }
+            }),
+        );
+        spawn_req_cb(
+            app,
+            "GET",
+            "/api/v1/arr/discover".to_string(),
+            None,
+            None,
+            "",
+            Box::new(move |v| {
+                let _ = arr_apps.try_set(arr_field(&v, &["apps", "discovered", "items"]).to_vec());
+            }),
+        );
+    });
+
+    let onboarding_card = d::el(
+        "card",
+        vec![
+            d::card_head(
                 "Stack Onboarding & Readiness",
                 "Actionable readiness across Vault, Indexers, Metadata, Plex, Alerts & Safety Locks",
-                vec![sk::btn_icon(
+                vec![d::btn_icon(
                     "btn sm",
                     IconKind::Refresh,
                     14,
                     "Refresh",
-                    move || app.trigger_refresh(),
+                    Box::new(move || app.trigger_refresh()),
                 )],
             ),
-            k::dyn_v(Box::new(move || {
+            d::dyn_v_boxed(Box::new(move || {
                 let ob = onboarding.get();
                 if ob.is_null() {
                     if let Some(err) = onboarding_err.get() {
-                        return k::div(
+                        return d::el(
                             "banner warn",
                             vec![
-                                k::span("", format!("Could not load onboarding status: {err}")),
-                                k::btn("btn xs", "Retry", Box::new(move || app.trigger_refresh())),
+                                d::span_t("", crate::api::fmt_pre("Could not load onboarding status: ", &(err))),
+                                d::btn_boxed(
+                                    "btn xs",
+                                    "Retry".to_string(),
+                                    false,
+                                    Box::new(move || app.trigger_refresh()),
+                                ),
                             ],
                         );
                     }
-                    return k::div(
+                    return d::el(
                         "stack",
                         vec![
-                            sk::el_s("skeleton", "width:60%;", vec![]),
-                            sk::el_s("skeleton", "width:100%;height:72px;", vec![]),
+                            d::el("skeleton w-60p", vec![]),
+                            d::el("skeleton w-full h-72", vec![]),
                         ],
                     );
                 }
@@ -1445,30 +2096,24 @@ pub fn SetupWorkspace() -> impl IntoView {
         ],
     );
 
-    let modules_card = k::div(
+    let modules_card = d::el(
         "card",
         vec![
-            sk::card_head(
+            d::card_head(
                 "Runtime Modules Matrix",
                 "Enable or pause compiled capabilities dynamically by domain",
                 vec![
-                    k::dyn_v(Box::new(move || {
+                    d::dyn_v_boxed(Box::new(move || {
                         let (run, comp, unhealthy, _) = app.module_counts();
-                        sk::status_badge(
+                        d::status_badge(
                             if unhealthy > 0 { "warn" } else { "ok" },
-                            format!("{run} / {comp} running"),
+                            crate::api::sbuf!(run, " / ", comp, " running"),
                         )
                     })),
-                    sk::input_sig(
-                        "search",
-                        "input-sm",
-                        "min-width:210px;",
-                        "Filter modules...",
-                        mod_search,
-                    ),
+                    d::input_sig("search", "input-sm mw-210", "Filter modules...", mod_search),
                 ],
             ),
-            k::dyn_v(Box::new(move || {
+            d::dyn_v_boxed(Box::new(move || {
                 let q = mod_search.get().trim().to_ascii_lowercase();
                 let mut compiled_mods = Vec::new();
                 let mut uncompiled_mods = Vec::new();
@@ -1495,23 +2140,17 @@ pub fn SetupWorkspace() -> impl IntoView {
                         continue;
                     }
                     let cnt = matching.len();
-                    domain_sections.push(sk::el_s(
-                        "stack",
-                        "gap:8px;",
+                    domain_sections.push(d::el(
+                        "stack g-8",
                         vec![
-                            k::div(
+                            d::el(
                                 "row",
                                 vec![
-                                    set_kit::span_ex(
-                                        "field-label",
-                                        "text-transform:uppercase;letter-spacing:0.04em;",
-                                        String::new(),
-                                        dom.title.to_string(),
-                                    ),
-                                    k::span("badge mono", cnt.to_string()),
+                                    d::span_t("field-label caps", dom.title.to_string()),
+                                    d::span_t("badge mono", cnt.to_string()),
                                 ],
                             ),
-                            k::div(
+                            d::el(
                                 "auto-grid",
                                 matching
                                     .into_iter()
@@ -1529,17 +2168,11 @@ pub fn SetupWorkspace() -> impl IntoView {
                     })
                     .collect();
                 if !other.is_empty() {
-                    domain_sections.push(sk::el_s(
-                        "stack",
-                        "gap:8px;",
+                    domain_sections.push(d::el(
+                        "stack g-8",
                         vec![
-                            set_kit::span_ex(
-                                "field-label",
-                                "text-transform:uppercase;letter-spacing:0.04em;",
-                                String::new(),
-                                "Other Modules".to_string(),
-                            ),
-                            k::div(
+                            d::span_t("field-label caps", "Other Modules".to_string()),
+                            d::el(
                                 "auto-grid",
                                 other
                                     .into_iter()
@@ -1551,12 +2184,12 @@ pub fn SetupWorkspace() -> impl IntoView {
                 }
 
                 let mut wrap = vec![if domain_sections.is_empty() {
-                    sk::empty_state(
+                    d::empty_state(
                         "No matching runtime modules",
                         "Clear the search filter to view all compiled capabilities.",
                     )
                 } else {
-                    sk::el_s("stack", "gap:14px;", domain_sections)
+                    d::el("stack g-14", domain_sections)
                 }];
 
                 if !uncompiled_mods.is_empty() {
@@ -1572,66 +2205,71 @@ pub fn SetupWorkspace() -> impl IntoView {
                                 dn.to_string()
                             };
                             let desc = s_field(&m, &["description"]).to_string();
-                            let mut left = vec![sk::el_s(
-                                "flex wrap",
-                                "gap:6px;",
-                                vec![k::strong(name), k::span("badge mono", id)],
+                            let mut left = vec![d::el(
+                                "flex wrap g-6",
+                                vec![d::strong_t(name), d::span_t("badge mono", id)],
                             )];
                             if !desc.is_empty() {
-                                left.push(k::div_text("field-hint", desc));
+                                left.push(d::div_t("field-hint", desc));
                             }
-                            k::div(
+                            d::el(
                                 "subbox row",
                                 vec![
-                                    sk::el_s("", "min-width:0;flex:1;", left),
-                                    k::span("badge", "Not Compiled".to_string()),
+                                    d::el("mw-0 f-1", left),
+                                    d::span_t("badge", "Not Compiled".to_string()),
                                 ],
                             )
                         })
                         .collect();
-                    wrap.push(set_kit::details_box(
+                    wrap.push(d::details_box(
                         "debug-raw",
                         "",
-                        "",
-                        "",
-                        format!("Not compiled in this build ({cnt})"),
-                        vec![sk::el_s("auto-grid", "margin-top:10px;", cards)],
+                        d::text_s(crate::api::fmt_wrap(
+                            "Not compiled in this build (",
+                            &(cnt),
+                            ")",
+                        )),
+                        vec![d::el("auto-grid mt-10", cards)],
                     ));
                 }
 
-                k::div("stack", wrap)
+                d::el("stack", wrap)
             })),
         ],
     );
 
-    let discover_card = k::div(
+    let discover_card = d::el(
         "card",
         vec![
-            sk::card_head(
+            d::card_head(
                 "Local *arr Discovery & Read-Only Shadow Port",
                 "Probe companion services and mirror catalogs, profiles, CFs & indexers safely",
                 vec![
-                    k::btn("btn sm", "Scan Stack", Box::new(move || app.trigger_refresh())),
-                    set_kit::btn_busy_lbl(
+                    d::btn_boxed(
+                        "btn sm",
+                        "Scan Stack".to_string(),
+                        false,
+                        Box::new(move || app.trigger_refresh()),
+                    ),
+                    d::btn_busy_lbl(
                         "btn sm primary",
                         "Shadow Port (Read-Only)",
                         "Porting...",
                         Box::new(move || port_busy.get()),
                         Box::new(move || {
-                            port_busy.set(true);
-                            spawn_local(async move {
-                                match api_post("/api/v1/arr/port", json!({ "read_only": true }))
-                                    .await
-                                {
-                                    Ok(v) => {
-                                        port_out.set(v);
-                                        app.toast("ok", "Shadow *arr port complete");
-                                        app.trigger_refresh();
-                                    }
-                                    Err(e) => app.toast("danger", e.to_string()),
-                                }
-                                port_busy.set(false);
-                            });
+                            spawn_req_cb(
+                                app,
+                                "POST",
+                                "/api/v1/arr/port".to_string(),
+                                Some(json!({ "read_only": true })),
+                                Some(port_busy),
+                                "Shadow port failed",
+                                Box::new(move |v| {
+                                    let _ = port_out.try_set(v);
+                                    app.toast("ok", "Shadow *arr port complete");
+                                    app.trigger_refresh();
+                                }),
+                            );
                         }),
                     ),
                     nav_btn(
@@ -1642,26 +2280,26 @@ pub fn SetupWorkspace() -> impl IntoView {
                     ),
                 ],
             ),
-            k::div(
+            d::el(
                 "explainer-banner",
-                vec![k::div(
+                vec![d::el(
                     "explainer-banner-body",
-                    vec![sk::span_kids(
+                    vec![d::span_kids(
                         "explainer-banner-text",
                         vec![
-                            k::strong("Shadow Port (Read-Only): ".to_string()),
-                            sk::text(
+                            d::strong_t("Shadow Port (Read-Only): ".to_string()),
+                            d::text(
                                 "one-shot catalog & indexer mirror into Monarr with zero writes to legacy apps. ",
                             ),
-                            k::strong("Open Transition Studio ->: ".to_string()),
-                            sk::text(
+                            d::strong_t("Open Transition Studio ->: ".to_string()),
+                            d::text(
                                 "guided 4-step migration with hardlink verification, parity scoring, and rollback.",
                             ),
                         ],
                     )],
                 )],
             ),
-            k::dyn_v(Box::new(move || {
+            d::dyn_v_boxed(Box::new(move || {
                 let mut online = Vec::new();
                 let mut offline = Vec::new();
                 for a in arr_apps.get() {
@@ -1672,12 +2310,12 @@ pub fn SetupWorkspace() -> impl IntoView {
                     }
                 }
                 let mut stack_kids = vec![if online.is_empty() {
-                    sk::empty_state(
+                    d::empty_state(
                         "No companion *arr apps detected online",
                         "Start services locally and click Scan Stack, or expand undetected apps below.",
                     )
                 } else {
-                    k::div(
+                    d::el(
                         "auto-grid",
                         online
                             .into_iter()
@@ -1687,15 +2325,12 @@ pub fn SetupWorkspace() -> impl IntoView {
                 }];
                 if !offline.is_empty() {
                     let cnt = offline.len();
-                    stack_kids.push(set_kit::details_box(
+                    stack_kids.push(d::details_box(
                         "debug-raw",
                         "",
-                        "",
-                        "",
-                        format!("Show {cnt} undetected companion apps"),
-                        vec![sk::el_s(
-                            "auto-grid",
-                            "margin-top:10px;",
+                        d::text_s(crate::api::fmt_wrap("Show ", &(cnt), " undetected companion apps")),
+                        vec![d::el(
+                            "auto-grid mt-10",
                             offline
                                 .into_iter()
                                 .map(|a| render_arr_app_card(a, false))
@@ -1703,17 +2338,24 @@ pub fn SetupWorkspace() -> impl IntoView {
                         )],
                     ));
                 }
-                k::div("stack", stack_kids)
+                d::el("stack", stack_kids)
             })),
-            k::show_if(
+            d::show_if_boxed(
                 Box::new(move || !port_out.get().is_null()),
                 Box::new(move || render_port_summary(port_out.get())),
             ),
         ],
     );
 
-    k::div(
+    let qbit_fleet_card = render_qbit_fleet_card(app);
+
+    d::el(
         "page-wrap",
-        vec![onboarding_card, modules_card, discover_card],
+        vec![
+            onboarding_card,
+            qbit_fleet_card,
+            modules_card,
+            discover_card,
+        ],
     )
 }

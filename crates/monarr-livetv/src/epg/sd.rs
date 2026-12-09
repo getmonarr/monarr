@@ -5,13 +5,17 @@ use chrono::{DateTime, Utc};
 use monarr_core::{MonarrError, Result, SecretVault};
 use monarr_db::livetv::{LiveTvEpgChannelRow, LiveTvEpgProgrammeRow, LiveTvEpgSourceRow};
 use monarr_db::Database;
-use monarr_kernel::{send_with_ssrf_redirects, HttpClientPool, MAX_SSRF_REDIRECT_HOPS};
+use monarr_kernel::{
+    read_bounded_json, send_with_ssrf_redirects_with_policy, HttpClientPool, IpScopePolicy,
+    MAX_SSRF_REDIRECT_HOPS,
+};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use zeroize::Zeroize;
 
+pub const MAX_SD_JSON_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_SD_API_BASE: &str = "https://json.schedulesdirect.org/20141201";
 
 /// Schedules Direct Vault secret payload stored under `livetv.epg.<id>`.
@@ -345,11 +349,16 @@ async fn sd_request(
 ) -> Result<Value> {
     let tok = token.map(str::to_string);
     let body_clone = body.clone();
-    let resp = send_with_ssrf_redirects(
+    let policy = if allow_private {
+        IpScopePolicy::AllowPrivateButBlockMetadata
+    } else {
+        IpScopePolicy::PublicOnly
+    };
+    let resp = send_with_ssrf_redirects_with_policy(
         http,
         method,
         url,
-        allow_private,
+        policy,
         false,
         MAX_SSRF_REDIRECT_HOPS,
         move |mut rb, is_same_origin| {
@@ -373,7 +382,7 @@ async fn sd_request(
             resp.status().as_u16()
         )));
     }
-    resp.json::<Value>()
+    read_bounded_json::<Value>(resp, MAX_SD_JSON_BYTES)
         .await
         .map_err(|e| MonarrError::Parse(format!("Schedules Direct invalid JSON: {e}")))
 }

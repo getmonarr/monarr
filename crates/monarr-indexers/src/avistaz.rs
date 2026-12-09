@@ -130,10 +130,16 @@ impl AvistazAdapter {
             });
         }
 
-        let json: Value = resp.json().await.map_err(|e| MonarrError::Indexer {
-            indexer: indexer_id.to_string(),
-            message: scrub_secrets(&format!("AvistaZ auth JSON parse failed: {e}"), &secrets),
-        })?;
+        let json: Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: indexer_id.to_string(),
+                    message: scrub_secrets(
+                        &format!("AvistaZ auth JSON parse failed: {e}"),
+                        &secrets,
+                    ),
+                })?;
 
         let token = json
             .get("token")
@@ -417,10 +423,13 @@ impl IndexerClient for AvistazAdapter {
             });
         }
 
-        let json: Value = resp.json().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: scrub_secrets(&format!("AvistaZ JSON parse failed: {e}"), &secrets),
-        })?;
+        let json: Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: scrub_secrets(&format!("AvistaZ JSON parse failed: {e}"), &secrets),
+                })?;
 
         Ok(Self::parse_avistaz_json(
             &self.cfg.id,

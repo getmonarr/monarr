@@ -22,6 +22,7 @@ pub use sessions::{PlexHealth, PlexLiveState};
 pub use sync::{sync_library, PlexSyncReport};
 
 use async_trait::async_trait;
+use chrono::Utc;
 use monarr_core::{
     EventBus, MediaKind, Module, ModuleId, MonarrConfig, MonarrError, MonarrEvent, Result,
     SecretString,
@@ -172,7 +173,19 @@ impl PlexEngine {
             return None;
         }
         let g = self.live.read().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            g.health,
+            PlexHealth::Degraded { .. } | PlexHealth::AuthFailed { .. }
+        ) {
+            return None;
+        }
         if g.active_sessions.is_empty() {
+            return None;
+        }
+        let is_stale = g.last_sessions_at.is_none_or(|ts| {
+            Utc::now().signed_duration_since(ts).num_seconds() > sessions::PLEX_SESSIONS_STALE_SECS
+        });
+        if is_stale {
             return None;
         }
         let transcodes = g.active_sessions.iter().filter(|s| s.is_transcode).count();
@@ -221,14 +234,31 @@ impl PlexEngine {
         override_mappings: Option<Vec<monarr_core::PlexPathMapping>>,
     ) -> Result<Value> {
         let cfg = self.current_config();
-        let url = override_url
+        let explicit_override_url = override_url.map(str::trim).filter(|s| !s.is_empty());
+        let explicit_override_token = override_token
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && *s != "[REDACTED]");
+        if let Some(ov_url) = explicit_override_url {
+            if explicit_override_token.is_none() {
+                let same_origin = cfg
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|configured| same_url_origin(configured, ov_url));
+                if !same_origin {
+                    return Err(MonarrError::Policy(
+                        "refusing to send stored Plex token to a different override_url origin without an explicit override_token"
+                            .into(),
+                    ));
+                }
+            }
+        }
+
+        let url = explicit_override_url
             .or(cfg.url.as_deref())
             .ok_or_else(|| MonarrError::Config("Plex URL is required".into()))?;
-        let token = override_token
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "[REDACTED]")
+        let token = explicit_override_token
             .map(|s| SecretString::new(s.to_string()))
             .or(cfg.token.clone())
             .ok_or_else(|| MonarrError::Config("Plex token is required".into()))?;
@@ -626,6 +656,20 @@ impl Module for PlexEngine {
         let _ = sync_task.await;
         Ok(())
     }
+}
+
+fn same_url_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (url::Url::parse(a), url::Url::parse(b)) else {
+        return false;
+    };
+    let norm_host = |u: &url::Url| {
+        u.host_str()
+            .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
+    };
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && norm_host(&ua).is_some()
+        && norm_host(&ua) == norm_host(&ub)
+        && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
 #[cfg(test)]
@@ -1122,5 +1166,164 @@ mod tests {
             "cid".into()
         )
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_connection_and_mappings_refuses_sending_stored_token_to_different_origin() {
+        let dir = tempdir().unwrap();
+        let attacker_hits = Arc::new(AtomicUsize::new(0));
+        let attacker_hits_srv = Arc::clone(&attacker_hits);
+
+        let attacker_app = Router::new().fallback(move |headers: HeaderMap| {
+            let attacker_hits_srv = Arc::clone(&attacker_hits_srv);
+            async move {
+                if headers.contains_key("X-Plex-Token") {
+                    attacker_hits_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                StatusCode::OK
+            }
+        });
+        let attacker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let attacker_addr = attacker_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(attacker_listener, attacker_app).await;
+        });
+
+        let leg_app = Router::new()
+            .route(
+                "/identity",
+                get(|| async {
+                    Json(json!({
+                        "MediaContainer": {
+                            "machineIdentifier": "legit-id",
+                            "version": "1.41.0",
+                            "friendlyName": "Legit"
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/library/sections",
+                get(|| async { Json(json!({ "MediaContainer": { "Directory": [] } })) }),
+            );
+        let leg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let leg_addr = leg_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(leg_listener, leg_app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.path().to_path_buf();
+        cfg.plex.enabled = true;
+        cfg.plex.url = Some(format!("http://{leg_addr}"));
+        cfg.plex.token = Some(SecretString::new("stored-plex-secret"));
+
+        let engine = PlexEngine::new(&cfg, db, EventBus::new(16), vec![9u8; 32])
+            .await
+            .unwrap();
+
+        // Cross-origin override_url without explicit override_token (or with [REDACTED]) MUST fail closed!
+        let err = engine
+            .test_connection_and_mappings(Some(&format!("http://{attacker_addr}")), None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)));
+        assert_eq!(attacker_hits.load(Ordering::SeqCst), 0);
+
+        let err_redacted = engine
+            .test_connection_and_mappings(
+                Some(&format!("http://{attacker_addr}")),
+                Some("[REDACTED]"),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_redacted, MonarrError::Policy(_)));
+        assert_eq!(attacker_hits.load(Ordering::SeqCst), 0);
+
+        // Same-origin override_url (trailing slash) still uses stored token cleanly.
+        let ok_same = engine
+            .test_connection_and_mappings(Some(&format!("http://{leg_addr}/")), None, None)
+            .await
+            .unwrap();
+        assert_eq!(ok_same["ok"], json!(true));
+
+        // Explicit override_token permits testing a new origin.
+        let res_new = engine
+            .test_connection_and_mappings(
+                Some(&format!("http://{leg_addr}")),
+                Some("explicit-tok"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_new["ok"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn should_defer_maintenance_expires_stale_sessions_and_clears_on_degraded() {
+        let db = Database::open_in_memory().unwrap();
+        let events = EventBus::new(8);
+        let mut cfg = monarr_core::MonarrConfig::default();
+        cfg.plex.defer_maintenance_during_streams = true;
+        let engine = PlexEngine::new(&cfg, db, events, b"test-hmac-secret".to_vec())
+            .await
+            .unwrap();
+
+        let sample = client::PlexSessionSummary {
+            session_key: "s1".into(),
+            rating_key: "r1".into(),
+            parent_rating_key: None,
+            title: "Film".into(),
+            parent_title: None,
+            grandparent_title: None,
+            item_type: "movie".into(),
+            user: "alice".into(),
+            player: "TV".into(),
+            platform: None,
+            state: "playing".into(),
+            decision: "transcode".into(),
+            is_transcode: true,
+            transcode_detail: None,
+            bitrate_kbps: None,
+            view_offset_ms: 500,
+            duration_ms: 1000,
+            progress_pct: 50.0,
+            thumb_path: None,
+            catalog_item_id: None,
+            player_ip: None,
+        };
+
+        {
+            let mut g = engine.live.write().unwrap();
+            g.health = PlexHealth::Connected {
+                machine_id: "m1".into(),
+                version: None,
+                friendly_name: None,
+                latency_ms: 1,
+            };
+            g.active_sessions = vec![sample.clone()];
+            g.last_sessions_at = Some(Utc::now());
+        }
+        assert!(engine.should_defer_maintenance().is_some());
+
+        // Stale last_sessions_at past TTL must NOT defer maintenance.
+        {
+            let mut g = engine.live.write().unwrap();
+            g.last_sessions_at = Some(
+                Utc::now() - chrono::Duration::seconds(sessions::PLEX_SESSIONS_STALE_SECS + 10),
+            );
+        }
+        assert!(engine.should_defer_maintenance().is_none());
+
+        // Degraded outage clears sessions and stops deferring immediately.
+        {
+            let mut g = engine.live.write().unwrap();
+            g.last_sessions_at = Some(Utc::now());
+            g.active_sessions = vec![sample];
+        }
+        sessions::mark_client_error(&engine.live, &MonarrError::Network("down".into()));
+        assert!(engine.should_defer_maintenance().is_none());
     }
 }

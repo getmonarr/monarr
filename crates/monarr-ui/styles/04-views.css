@@ -485,9 +485,6 @@
   align-items: start;
   min-width: 0;
 }
-.cal-layout.no-inspector {
-  grid-template-columns: minmax(0, 1fr);
-}
 .cal-main-panel {
   min-width: 0;
   display: flex;
@@ -1497,19 +1494,6 @@
   word-break: break-word;
 }
 
-.dropzone {
-  padding: 18px;
-  border-radius: var(--radius-md);
-  border: 1.5px dashed var(--border-strong);
-  background: var(--bg-inset);
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-}
-.dropzone:hover { border-color: var(--accent); background: var(--accent-bg); }
-
 .mass-bar {
   position: sticky;
   bottom: 12px;
@@ -2061,82 +2045,5 @@
 .table-wrap {
   overflow: auto;
   max-width: 100%;
-  min-width: 0;
-}
-
-.card-row-nowrap {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  flex-wrap: nowrap;
-  gap: 10px;
-  min-width: 0;
-}
-.card-row-nowrap > :first-child {
-  min-width: 0;
-  flex: 1 1 auto;
-}
-.card-row-nowrap > .badge {
-  flex-shrink: 0;
-}
-
-.preset-catalog-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(210px, 100%), 1fr));
-  gap: 8px;
-  min-width: 0;
-}
-.preset-catalog-grid > * {
-  min-width: 0;
-}
-
-.quality-reorder-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-.quality-reorder-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-inset);
-  min-width: 0;
-}
-
-.token-pill-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
-}
-.token-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-height: 1.75rem;
-  padding: 0.1875rem 0.5625rem;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  background: var(--bg-inset);
-  color: var(--ink-1);
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  white-space: nowrap;
-}
-.token-pill:hover {
-  border-color: var(--accent-border);
-  background: var(--accent-bg);
-  color: var(--accent-fg);
-}
-
-.readiness-bar {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
   min-width: 0;
 }

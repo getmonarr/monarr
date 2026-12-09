@@ -1,8 +1,10 @@
 use crate::McpServer;
 use base64::Engine as _;
 use monarr_core::{
-    AddTransferRequest, CatalogItem, DeletePolicy, MediaKind, ModuleId, MonarrError, Result,
-    SearchQuery, TransferAction, TransferSource, TransferState,
+    is_valid_qbit_api_key, is_valid_share_limit_action, is_valid_share_limits_mode,
+    validate_safe_qbit_preferences_json, AddTransferRequest, CatalogItem, DeletePolicy, MediaKind,
+    ModuleId, MonarrError, QbitBatchTransferAction, QbitCategoryOptions, QbitQueuePriorityAction,
+    Result, SearchQuery, TransferAction, TransferContentLayout, TransferSource, TransferState,
 };
 use monarr_scoring::{
     builtin_trash_custom_formats, evaluate_candidate_canonical, evaluate_download_decision,
@@ -115,6 +117,7 @@ impl McpServer {
                 let category_filter = opt_str(&args, "category").map(str::to_ascii_lowercase);
                 let tag_filter = opt_str(&args, "tag").map(str::to_ascii_lowercase);
                 let backend_filter = opt_str(&args, "backend").map(str::to_ascii_lowercase);
+                let instance_filter = opt_str(&args, "instance_id").map(str::to_ascii_lowercase);
                 let limit = opt_usize(&args, "limit", 50).min(250);
                 let offset = opt_usize(&args, "offset", 0);
                 let include_files = opt_bool(&args, "include_files", false);
@@ -173,6 +176,11 @@ impl McpServer {
                                 return false;
                             }
                         }
+                        if let Some(ref inst) = instance_filter {
+                            if !t.instance_id.eq_ignore_ascii_case(inst) {
+                                return false;
+                            }
+                        }
                         true
                     })
                     .collect();
@@ -188,6 +196,7 @@ impl McpServer {
                         if !include_files {
                             if let Some(obj) = v.as_object_mut() {
                                 obj.remove("files");
+                                obj.retain(|_, val| !val.is_null());
                                 obj.insert("files_count".into(), json!(files_count));
                             }
                         }
@@ -222,35 +231,36 @@ impl McpServer {
                         "provide either 'magnet' or 'torrent_base64'".into(),
                     ));
                 };
-                match self
-                    .control
-                    .add_transfer(AddTransferRequest {
-                        source,
-                        save_path: None,
-                        category: args
-                            .get("category")
-                            .and_then(|v| v.as_str())
-                            .map(ToOwned::to_owned),
-                        tags: vec!["mcp".into()],
-                        paused: args
-                            .get("paused")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
-                        skip_hash_check: false,
-                        preferred_backend: None,
-                        tracker_hint: args
-                            .get("tracker_hint")
-                            .and_then(|v| v.as_str())
-                            .map(ToOwned::to_owned),
-                        auto_tmm: None,
-                        content_layout: None,
-                        preferred_backend_name: None,
-                        initial_file_priorities: None,
-                        ratio_limit: None,
-                        seeding_time_limit_mins: None,
+                let mut req = AddTransferRequest::from_source(source);
+                if let Some(sp) = opt_str(&args, "save_path") {
+                    validate_mcp_safe_path(sp, "save_path")?;
+                    req.save_path = Some(std::path::PathBuf::from(sp));
+                }
+                req.category = opt_str(&args, "category").map(ToOwned::to_owned);
+                req.tags = args
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
                     })
-                    .await
-                {
+                    .unwrap_or_else(|| vec!["mcp".into()]);
+                req.paused = opt_bool(&args, "paused", false);
+                req.auto_tmm = args.get("auto_tmm").and_then(Value::as_bool);
+                req.tracker_hint = opt_str(&args, "tracker_hint").map(ToOwned::to_owned);
+                req.instance_id = opt_str(&args, "instance_id").map(ToOwned::to_owned);
+                if let Some(raw_layout) = opt_str(&args, "content_layout") {
+                    let parsed = TransferContentLayout::parse(raw_layout).ok_or_else(|| {
+                        MonarrError::Parse(format!(
+                            "invalid content_layout '{raw_layout}'; expected Original, Subfolder, or NoSubfolder"
+                        ))
+                    })?;
+                    req.content_layout = Some(parsed);
+                }
+                match self.control.add_transfer(req).await {
                     Ok(added) => {
                         self.audit(name, "transfer_add", false, true, "ok", &added.info_hash)
                             .await;
@@ -324,6 +334,117 @@ impl McpServer {
                         Err(e)
                     }
                 }
+            }
+            "monarr_transfers_batch" => {
+                let hashes: Vec<String> = args
+                    .get("hashes")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if hashes.is_empty() {
+                    return Err(MonarrError::Parse(
+                        "monarr_transfers_batch requires non-empty 'hashes' string array".into(),
+                    ));
+                }
+                let instance_id = opt_str(&args, "instance_id").map(ToOwned::to_owned);
+                let dry_run = opt_bool(&args, "dry_run", false);
+                let action_val = match args.get("action") {
+                    Some(v) if v.is_object() => v.clone(),
+                    Some(v) if v.is_string() => args.clone(),
+                    _ => {
+                        return Err(MonarrError::Parse(
+                            "monarr_transfers_batch requires 'action'".into(),
+                        ));
+                    }
+                };
+                let parsed_action: QbitBatchTransferAction = serde_json::from_value(action_val)
+                    .map_err(|e| {
+                        MonarrError::Parse(format!("invalid batch transfer 'action': {e}"))
+                    })?;
+                match parsed_action {
+                    QbitBatchTransferAction::SetLocation { ref location } => {
+                        validate_mcp_safe_path(location, "location")?;
+                    }
+                    QbitBatchTransferAction::SetShareLimits {
+                        ref share_limits_mode,
+                        ref share_limit_action,
+                        ratio_limit,
+                        ..
+                    } => {
+                        if let Some(r) = ratio_limit {
+                            if !r.is_finite() {
+                                return Err(MonarrError::Parse(
+                                    "'ratio_limit' must be a finite number".into(),
+                                ));
+                            }
+                        }
+                        if let Some(m) = share_limits_mode.as_deref() {
+                            if !is_valid_share_limits_mode(m) {
+                                return Err(MonarrError::Parse(format!(
+                                    "invalid 'share_limits_mode' '{m}'; expected Default, MatchAny, or MatchAll"
+                                )));
+                            }
+                        }
+                        if let Some(a) = share_limit_action.as_deref() {
+                            if !is_valid_share_limit_action(a) {
+                                return Err(MonarrError::Parse(format!(
+                                    "invalid 'share_limit_action' '{a}'; expected Default, Stop, Remove, RemoveWithContent, or EnableSuperSeeding"
+                                )));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let action_json = serde_json::to_value(&parsed_action)
+                    .map_err(|e| MonarrError::Internal(format!("serialize batch action: {e}")))?;
+                let action_desc = format!(
+                    "transfers_batch:{}:{}:{}:dry_run={dry_run}",
+                    instance_id.as_deref().unwrap_or("default"),
+                    hashes.join(","),
+                    action_json
+                );
+                if !dry_run {
+                    self.check_read_only(name, &action_desc).await?;
+                }
+                if matches!(parsed_action, QbitBatchTransferAction::Remove { .. }) && !dry_run {
+                    if let Some(mut preview) = self
+                        .enforce_confirm_or_preview(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to execute batch transfer removal.",
+                        )
+                        .await?
+                    {
+                        let dry_req = json!({
+                            "hashes": hashes,
+                            "instance_id": instance_id,
+                            "action": action_json,
+                            "dry_run": true,
+                        });
+                        if let Ok(plan) = self.control.transfer_batch_control(dry_req).await {
+                            if let Some(obj) = preview.as_object_mut() {
+                                obj.insert("batch_preview".into(), plan);
+                            }
+                        }
+                        return Ok(preview);
+                    }
+                }
+                let req = json!({
+                    "hashes": hashes,
+                    "instance_id": instance_id,
+                    "action": action_json,
+                    "dry_run": dry_run,
+                });
+                let res = self.control.transfer_batch_control(req).await;
+                self.audit_and_fence(name, &action_desc, dry_run, !dry_run, "completed", res)
+                    .await
             }
             "monarr_transfer_inspect" => {
                 let hash = args
@@ -457,17 +578,23 @@ impl McpServer {
                 Ok(Value::Object(out))
             }
             "monarr_transfer_limits" => {
+                let instance_id = opt_str(&args, "instance_id").map(ToOwned::to_owned);
                 let has_update = args.get("download_limit_bps").is_some()
                     || args.get("upload_limit_bps").is_some()
                     || args.get("alt_speed_enabled").is_some();
                 if has_update {
                     self.check_read_only(name, "transfer_limits").await?;
-                    let res = self.control.transfer_global_limits(Some(args)).await?;
+                    let res = self
+                        .control
+                        .transfer_global_limits_for_instance(instance_id.as_deref(), Some(args))
+                        .await?;
                     self.audit(name, "transfer_limits", false, true, "ok", "updated")
                         .await;
                     Ok(res)
                 } else {
-                    self.control.transfer_global_limits(None).await
+                    self.control
+                        .transfer_global_limits_for_instance(instance_id.as_deref(), None)
+                        .await
                 }
             }
             "monarr_transfer_route" => {
@@ -518,140 +645,600 @@ impl McpServer {
                 self.audit_and_fence(name, &action_desc, dry_run, !dry_run, "completed", res)
                     .await
             }
-            "monarr_bt_telemetry" => {
-                let mut res = self.control.bt_native_telemetry().await?;
-                let hash_filter = opt_str(&args, "hash").map(str::to_ascii_lowercase);
-                let state_filter = opt_str(&args, "state").map(str::to_ascii_lowercase);
-                let include_torrents = args
-                    .get("include_torrents")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(hash_filter.is_some());
-                let limit = opt_usize(&args, "limit", 50).min(250);
-                let offset = opt_usize(&args, "offset", 0);
-                let include_security_events = opt_bool(&args, "include_security_events", false);
-                project_bt_telemetry(
-                    &mut res,
-                    include_torrents,
-                    hash_filter.as_deref(),
-                    state_filter.as_deref(),
-                    limit,
-                    offset,
-                    include_security_events,
-                );
+            "monarr_qbit_instances" => {
+                let res = self.control.qbit_instances_list().await?;
                 Ok(self.fence_payload_live(res).await)
             }
-            "monarr_bt_telemetry_windows" => {
-                let res = self.control.bt_native_telemetry_windows().await?;
+            "monarr_qbit_preferences_get" => {
+                let instance_id = req_str(&args, "instance_id")?;
+                let res = self
+                    .control
+                    .qbit_instance_preferences_get(instance_id)
+                    .await?;
                 Ok(self.fence_payload_live(res).await)
             }
-            "monarr_bt_diagnose" => {
-                let res = self.control.bt_native_diagnose().await?;
-                Ok(self.fence_payload_live(res).await)
-            }
-            "monarr_bt_dials_get" => {
-                let include_specs = opt_bool(&args, "include_specs", false);
-                let mut res = self.control.bt_native_dials_get().await?;
-                if let Some(obj) = res.as_object_mut() {
-                    let specs_count = obj
-                        .get("specs")
-                        .and_then(|v| v.as_array())
-                        .map_or(0, Vec::len);
-                    obj.insert("specs_included".into(), json!(include_specs));
-                    obj.insert("specs_count".into(), json!(specs_count));
-                    if !include_specs {
-                        obj.remove("specs");
-                    }
-                }
-                Ok(res)
-            }
-            "monarr_bt_dials_tune" => {
-                self.check_read_only(name, "bt_dials_tune").await?;
-                let res = self.control.bt_native_dials_patch(args.clone()).await?;
-                self.audit(
-                    name,
-                    "bt_dials_tune",
-                    false,
-                    true,
-                    "ok",
-                    "dial_patch_applied",
-                )
-                .await;
-                Ok(res)
-            }
-            "monarr_bt_dials_canary" => {
-                let action = args.get("action").and_then(|v| v.as_str()).ok_or_else(|| {
-                    MonarrError::Config(
-                        "monarr_bt_dials_canary requires 'action' ('commit' or 'rollback')".into(),
+            "monarr_qbit_preferences_patch" => {
+                let instance_id = req_str(&args, "instance_id")?;
+                let raw_patch = args.get("patch").ok_or_else(|| {
+                    MonarrError::Parse(
+                        "monarr_qbit_preferences_patch requires 'patch' object".into(),
                     )
                 })?;
-                self.check_read_only(name, "bt_dials_canary").await?;
-                let res = match action {
-                    "commit" => self.control.bt_native_dials_commit().await?,
-                    "rollback" => self.control.bt_native_dials_rollback().await?,
-                    other => {
-                        return Err(MonarrError::Config(format!(
-                        "invalid bt_dials_canary action '{other}'; expected 'commit' or 'rollback'"
-                    )))
-                    }
-                };
-                self.audit(name, "bt_dials_canary", false, true, "ok", action)
-                    .await;
-                Ok(res)
-            }
-            "monarr_bt_rl_control" => {
-                let action = args
-                    .get("action")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("status");
-                if action != "status" {
-                    self.check_read_only(name, "bt_rl_control").await?;
-                }
-                let res = self.control.bt_native_rl_control(args.clone()).await?;
-                if action != "status" {
-                    self.audit(name, "bt_rl_control", false, true, "ok", action)
-                        .await;
-                }
-                Ok(res)
-            }
-            "monarr_bt_strict_mode" => {
-                let enabled = args
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .ok_or_else(|| {
-                        MonarrError::Config(
-                            "monarr_bt_strict_mode requires boolean 'enabled'".into(),
-                        )
-                    })?;
-                let action_desc = format!("bt_strict_mode:enabled={enabled}");
-                self.check_read_only(name, &action_desc).await?;
-                if !enabled {
-                    if let Some(preview) = self
+                let validated = validate_safe_qbit_preferences_json(raw_patch)?;
+                let validated_json = serde_json::to_value(&validated).map_err(|e| {
+                    MonarrError::Internal(format!("serialize validated patch: {e}"))
+                })?;
+                let dry_run = opt_bool(&args, "dry_run", false);
+                let action_desc = format!("qbit_preferences_patch:{instance_id}:{validated_json}");
+                if !dry_run {
+                    self.check_read_only(name, &action_desc).await?;
+                    if let Some(mut preview) = self
                         .enforce_confirm_or_preview(
                             name,
                             &action_desc,
                             &args,
-                            "Re-invoke with confirm_token to disable global strict private-tracker mode.",
+                            "Re-invoke with confirm_token to apply this qBittorrent preferences patch.",
                         )
                         .await?
                     {
+                        if let Some(obj) = preview.as_object_mut() {
+                            obj.insert("instance_id".into(), json!(instance_id));
+                            obj.insert("validated_patch".into(), validated_json);
+                        }
                         return Ok(preview);
                     }
                 }
-                let res = self.control.bt_native_set_strict_mode(enabled).await?;
-                self.audit(
-                    name,
-                    "bt_strict_mode",
-                    false,
-                    true,
-                    "ok",
-                    if enabled {
-                        "strict_enabled"
-                    } else {
-                        "strict_disabled"
-                    },
-                )
-                .await;
+                let payload = json!({
+                    "patch": validated_json,
+                    "dry_run": dry_run,
+                });
+                let res = self
+                    .control
+                    .qbit_instance_preferences_patch(instance_id, payload)
+                    .await;
+                self.audit_and_fence(name, &action_desc, dry_run, !dry_run, "patched", res)
+                    .await
+            }
+            "monarr_qbit_categories" => {
+                let action = req_str(&args, "action")?;
+                let instance_id = opt_str(&args, "instance_id");
+                match action.trim().to_ascii_lowercase().as_str() {
+                    "list" => {
+                        let res = self.control.bt_list_categories(instance_id).await?;
+                        Ok(self.fence_payload_live(res).await)
+                    }
+                    "upsert" => {
+                        let cat_name = req_str(&args, "name")?;
+                        let save_path = opt_str(&args, "save_path").unwrap_or("");
+                        if !save_path.is_empty() {
+                            validate_mcp_safe_path(save_path, "save_path")?;
+                        }
+                        let download_path = opt_str(&args, "download_path");
+                        if let Some(dp) = download_path {
+                            validate_mcp_safe_path(dp, "download_path")?;
+                        }
+                        let download_path_enabled =
+                            args.get("download_path_enabled").and_then(Value::as_bool);
+                        let ratio_limit = args.get("ratio_limit").and_then(Value::as_f64);
+                        if let Some(r) = ratio_limit {
+                            if !r.is_finite() {
+                                return Err(MonarrError::Parse(
+                                    "'ratio_limit' must be a finite number".into(),
+                                ));
+                            }
+                        }
+                        let seeding_time_limit = args
+                            .get("seeding_time_limit")
+                            .or_else(|| args.get("seeding_time_limit_mins"))
+                            .and_then(Value::as_i64);
+                        let inactive_seeding_time_limit = args
+                            .get("inactive_seeding_time_limit")
+                            .or_else(|| args.get("inactive_seeding_time_limit_mins"))
+                            .and_then(Value::as_i64);
+                        let share_limits_mode = match opt_str(&args, "share_limits_mode") {
+                            Some(m) if is_valid_share_limits_mode(m) => Some(m.to_string()),
+                            Some(m) => {
+                                return Err(MonarrError::Parse(format!(
+                                    "invalid 'share_limits_mode' '{m}'; expected Default, MatchAny, or MatchAll"
+                                )));
+                            }
+                            None => None,
+                        };
+                        let share_limit_action = match opt_str(&args, "share_limit_action") {
+                            Some(a) if is_valid_share_limit_action(a) => Some(a.to_string()),
+                            Some(a) => {
+                                return Err(MonarrError::Parse(format!(
+                                    "invalid 'share_limit_action' '{a}'; expected Default, Stop, Remove, RemoveWithContent, or EnableSuperSeeding"
+                                )));
+                            }
+                            None => None,
+                        };
+                        let action_desc = format!(
+                            "qbit_category_upsert:{}:{cat_name}",
+                            instance_id.unwrap_or("default")
+                        );
+                        self.check_read_only(name, &action_desc).await?;
+                        let has_ext = download_path_enabled.is_some()
+                            || ratio_limit.is_some()
+                            || seeding_time_limit.is_some()
+                            || inactive_seeding_time_limit.is_some()
+                            || share_limits_mode.is_some()
+                            || share_limit_action.is_some();
+                        let res = if has_ext {
+                            self.control
+                                .bt_upsert_category_with_options(
+                                    instance_id,
+                                    cat_name,
+                                    QbitCategoryOptions {
+                                        save_path: save_path.to_string(),
+                                        download_path: download_path.map(ToOwned::to_owned),
+                                        download_path_enabled,
+                                        ratio_limit,
+                                        seeding_time_limit,
+                                        inactive_seeding_time_limit,
+                                        share_limits_mode,
+                                        share_limit_action,
+                                    },
+                                )
+                                .await
+                        } else {
+                            self.control
+                                .bt_upsert_category(instance_id, cat_name, save_path, download_path)
+                                .await
+                        };
+                        self.audit_and_fence(name, &action_desc, false, true, "upserted", res)
+                            .await
+                    }
+                    "remove" => {
+                        let mut names: Vec<String> = args
+                            .get("names")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if names.is_empty() {
+                            if let Some(single) = opt_str(&args, "name") {
+                                names.push(single.to_string());
+                            }
+                        }
+                        if names.is_empty() {
+                            return Err(MonarrError::Parse(
+                                "monarr_qbit_categories remove requires 'names' or 'name'".into(),
+                            ));
+                        }
+                        let action_desc = format!(
+                            "qbit_category_remove:{}:{}",
+                            instance_id.unwrap_or("default"),
+                            names.join(",")
+                        );
+                        self.check_read_only(name, &action_desc).await?;
+                        if let Some(mut preview) = self
+                            .enforce_confirm_or_preview(
+                                name,
+                                &action_desc,
+                                &args,
+                                "Re-invoke with confirm_token to remove these qBittorrent categories.",
+                            )
+                            .await?
+                        {
+                            if let Some(obj) = preview.as_object_mut() {
+                                obj.insert("categories".into(), json!(names));
+                            }
+                            return Ok(preview);
+                        }
+                        let res = self.control.bt_remove_categories(instance_id, names).await;
+                        self.audit_and_fence(name, &action_desc, false, true, "removed", res)
+                            .await
+                    }
+                    other => Err(MonarrError::Parse(format!(
+                        "invalid monarr_qbit_categories action '{other}'; expected list, upsert, or remove"
+                    ))),
+                }
+            }
+            "monarr_qbit_tags" => {
+                let action = req_str(&args, "action")?;
+                let instance_id = opt_str(&args, "instance_id");
+                match action.trim().to_ascii_lowercase().as_str() {
+                    "list" => {
+                        let res = self.control.bt_list_tags(instance_id).await?;
+                        Ok(self.fence_payload_live(res).await)
+                    }
+                    "create" => {
+                        let tags: Vec<String> = args
+                            .get("tags")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if tags.is_empty() {
+                            return Err(MonarrError::Parse(
+                                "monarr_qbit_tags create requires non-empty 'tags' array".into(),
+                            ));
+                        }
+                        let action_desc = format!(
+                            "qbit_tags_create:{}:{}",
+                            instance_id.unwrap_or("default"),
+                            tags.join(",")
+                        );
+                        self.check_read_only(name, &action_desc).await?;
+                        let res = self.control.bt_create_tags(instance_id, tags).await;
+                        self.audit_and_fence(name, &action_desc, false, true, "created", res)
+                            .await
+                    }
+                    "delete" => {
+                        let tags: Vec<String> = args
+                            .get("tags")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if tags.is_empty() {
+                            return Err(MonarrError::Parse(
+                                "monarr_qbit_tags delete requires non-empty 'tags' array".into(),
+                            ));
+                        }
+                        let action_desc = format!(
+                            "qbit_tags_delete:{}:{}",
+                            instance_id.unwrap_or("default"),
+                            tags.join(",")
+                        );
+                        self.check_read_only(name, &action_desc).await?;
+                        if let Some(mut preview) = self
+                            .enforce_confirm_or_preview(
+                                name,
+                                &action_desc,
+                                &args,
+                                "Re-invoke with confirm_token to delete these qBittorrent tags.",
+                            )
+                            .await?
+                        {
+                            if let Some(obj) = preview.as_object_mut() {
+                                obj.insert("tags".into(), json!(tags));
+                            }
+                            return Ok(preview);
+                        }
+                        let res = self.control.bt_delete_tags(instance_id, tags).await;
+                        self.audit_and_fence(name, &action_desc, false, true, "deleted", res)
+                            .await
+                    }
+                    other => Err(MonarrError::Parse(format!(
+                        "invalid monarr_qbit_tags action '{other}'; expected list, create, or delete"
+                    ))),
+                }
+            }
+            "monarr_qbit_rename" => {
+                let info_hash = req_str(&args, "info_hash")?;
+                let kind = req_str(&args, "kind")?;
+                let action_desc = format!("qbit_rename:{kind}:{info_hash}");
+                self.check_read_only(name, &action_desc).await?;
+                let res = match kind.trim().to_ascii_lowercase().as_str() {
+                    "torrent" => {
+                        let new_name = req_str_any(&args, &["new_name", "name"])?;
+                        if new_name.chars().any(|c| c.is_control()) {
+                            return Err(MonarrError::Policy(
+                                "'new_name' contains forbidden control characters".into(),
+                            ));
+                        }
+                        self.control.transfer_rename(info_hash, new_name).await
+                    }
+                    "file" => {
+                        let old_path = req_str(&args, "old_path")?;
+                        let new_path = req_str(&args, "new_path")?;
+                        validate_mcp_safe_path(old_path, "old_path")?;
+                        validate_mcp_safe_path(new_path, "new_path")?;
+                        self.control
+                            .bt_rename_file(info_hash, old_path, new_path)
+                            .await
+                    }
+                    "folder" => {
+                        let old_path = req_str(&args, "old_path")?;
+                        let new_path = req_str(&args, "new_path")?;
+                        validate_mcp_safe_path(old_path, "old_path")?;
+                        validate_mcp_safe_path(new_path, "new_path")?;
+                        self.control
+                            .bt_rename_folder(info_hash, old_path, new_path)
+                            .await
+                    }
+                    other => {
+                        return Err(MonarrError::Parse(format!(
+                            "invalid monarr_qbit_rename kind '{other}'; expected torrent, file, or folder"
+                        )));
+                    }
+                };
+                self.audit_and_fence(name, &action_desc, false, true, "renamed", res)
+                    .await
+            }
+            "monarr_qbit_logs" => {
+                let instance_id = req_str(&args, "instance_id")?;
+                let kind = opt_str(&args, "kind")
+                    .unwrap_or("main")
+                    .to_ascii_lowercase();
+                if !matches!(kind.as_str(), "main" | "peers") {
+                    return Err(MonarrError::Parse(format!(
+                        "invalid log kind '{kind}'; expected 'main' or 'peers'"
+                    )));
+                }
+                let last_known_id = args.get("last_known_id").and_then(Value::as_i64);
+                let limit = opt_usize(&args, "limit", 100).clamp(1, 250);
+                let res = self
+                    .control
+                    .qbit_instance_logs(instance_id, &kind, last_known_id, limit)
+                    .await?;
                 Ok(self.fence_payload_live(res).await)
+            }
+            "monarr_qbit_verify_paths" => {
+                let instance_id = req_str(&args, "instance_id")?;
+                let res = self.control.qbit_instance_verify_paths(instance_id).await?;
+                Ok(self.fence_payload_live(res).await)
+            }
+            "monarr_qbit_diagnose" => {
+                let instance_id = req_str(&args, "instance_id")?;
+                let res = self.control.qbit_instance_diagnose(instance_id).await?;
+                Ok(self.fence_payload_live(res).await)
+            }
+            "monarr_qbit_fleet_ip_audit" => {
+                let res = self.control.qbit_fleet_ip_audit().await?;
+                Ok(self.fence_payload_live(res).await)
+            }
+            "monarr_qbit_session_control" => {
+                let instance_id = req_str(&args, "instance_id")?;
+                let action = req_str(&args, "action")?.trim().to_ascii_lowercase();
+                if !matches!(action.as_str(), "pause" | "resume") {
+                    return Err(MonarrError::Parse(format!(
+                        "invalid monarr_qbit_session_control action '{action}'; expected pause or resume"
+                    )));
+                }
+                let action_desc = format!("qbit_session_control:{instance_id}:{action}");
+                self.check_read_only(name, &action_desc).await?;
+                let res = self
+                    .control
+                    .qbit_session_control(instance_id, &action)
+                    .await;
+                self.audit_and_fence(name, &action_desc, false, true, &action, res)
+                    .await
+            }
+            "monarr_qbit_db_health" => {
+                let instance_id = req_str(&args, "instance_id")?;
+                let res = self.control.qbit_db_health(instance_id).await?;
+                Ok(self.fence_payload_live(res).await)
+            }
+            "monarr_qbit_db_backup" => {
+                let instance_id = req_str(&args, "instance_id")?;
+                let mut req_obj = serde_json::Map::new();
+                for field in ["output_path", "backup_dir", "dest_path"] {
+                    if let Some(p) = opt_str(&args, field) {
+                        validate_mcp_safe_path(p, field)?;
+                        req_obj.insert(field.to_string(), json!(p));
+                    }
+                }
+                let action_desc = format!("qbit_db_backup:{instance_id}");
+                self.check_read_only(name, &action_desc).await?;
+                let res = self
+                    .control
+                    .qbit_db_backup(instance_id, Value::Object(req_obj))
+                    .await;
+                self.audit_and_fence(name, &action_desc, false, true, "backed_up", res)
+                    .await
+            }
+            "monarr_qbit_db_compact" => {
+                let instance_id = req_str(&args, "instance_id")?;
+                let dry_run = opt_bool(&args, "dry_run", true);
+                let action_desc = format!("qbit_db_compact:{instance_id}");
+                if !dry_run {
+                    self.check_read_only(name, &action_desc).await?;
+                    if let Some(mut preview) = self
+                        .enforce_confirm_or_preview(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with dry_run=false and confirm_token to execute offline torrents.db VACUUM compaction.",
+                        )
+                        .await?
+                    {
+                        if let Some(obj) = preview.as_object_mut() {
+                            obj.insert("instance_id".into(), json!(instance_id));
+                            obj.insert("dry_run".into(), json!(true));
+                        }
+                        return Ok(preview);
+                    }
+                }
+                let res = self
+                    .control
+                    .qbit_db_compact(instance_id, json!({ "dry_run": dry_run }))
+                    .await;
+                let status = if dry_run { "preview" } else { "compacted" };
+                self.audit_and_fence(name, &action_desc, dry_run, !dry_run, status, res)
+                    .await
+            }
+            "monarr_qbit_managed_status" => {
+                let instance_id = req_str(&args, "instance_id")?;
+                let mut res = self.control.qbit_managed_status(instance_id).await?;
+                scrub_mcp_qbit_secrets(&mut res);
+                Ok(self.fence_payload_live(res).await)
+            }
+            "monarr_qbit_managed_action" => {
+                let instance_id = req_str(&args, "instance_id")?;
+                let action = req_str(&args, "action")?.trim().to_ascii_lowercase();
+                if !matches!(
+                    action.as_str(),
+                    "init_config"
+                        | "install"
+                        | "start"
+                        | "stop"
+                        | "check_upgrade"
+                        | "upgrade"
+                        | "rollback"
+                ) {
+                    return Err(MonarrError::Parse(format!(
+                        "invalid monarr_qbit_managed_action action '{action}'; expected init_config, install, start, stop, check_upgrade, upgrade, or rollback"
+                    )));
+                }
+                let target_version = opt_str(&args, "target_version");
+                let lt_series = opt_str(&args, "lt_series");
+                for (field, val) in [("target_version", target_version), ("lt_series", lt_series)] {
+                    if let Some(s) = val {
+                        if s.chars().any(|c| c.is_control()) || s.contains('\0') {
+                            return Err(MonarrError::Policy(format!(
+                                "'{field}' contains forbidden control characters"
+                            )));
+                        }
+                    }
+                }
+                for field in ["profile_dir", "binary_path", "hook_secret_path"] {
+                    if let Some(p) = opt_str(&args, field) {
+                        validate_mcp_safe_path(p, field)?;
+                    }
+                }
+                let dry_run = opt_bool(&args, "dry_run", false);
+                let is_mutating = action != "check_upgrade" && !dry_run;
+                let action_desc = format!(
+                    "qbit_managed_action:{instance_id}:{action}:{}:{}",
+                    target_version.unwrap_or(""),
+                    lt_series.unwrap_or("")
+                );
+                if is_mutating {
+                    self.check_read_only(name, &action_desc).await?;
+                    if let Some(mut preview) = self
+                        .enforce_confirm_or_preview(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to execute this managed qbittorrent-nox lifecycle action.",
+                        )
+                        .await?
+                    {
+                        if let Some(obj) = preview.as_object_mut() {
+                            obj.insert("instance_id".into(), json!(instance_id));
+                            obj.insert("action".into(), json!(action));
+                        }
+                        return Ok(preview);
+                    }
+                }
+                let mut payload = json!({
+                    "action": action,
+                    "dry_run": dry_run,
+                });
+                if let Some(tv) = target_version {
+                    payload["target_version"] = json!(tv);
+                }
+                if let Some(lt) = lt_series {
+                    payload["lt_series"] = json!(lt);
+                }
+                let res = self
+                    .control
+                    .qbit_managed_action(instance_id, payload)
+                    .await
+                    .map(|mut v| {
+                        scrub_mcp_qbit_secrets(&mut v);
+                        v
+                    });
+                self.audit_and_fence(name, &action_desc, !is_mutating, is_mutating, &action, res)
+                    .await
+            }
+            "monarr_qbit_tuner" => {
+                let instance_id = req_str(&args, "instance_id")?;
+                let action = req_str(&args, "action")?.trim().to_ascii_lowercase();
+                match action.as_str() {
+                    "status" => {
+                        let res = self.control.qbit_tuner_status(instance_id).await?;
+                        Ok(self.fence_payload_live(res).await)
+                    }
+                    "enable" | "disable" | "set_dry_run" | "step" | "apply" | "rollback" => {
+                        let dry_run_opt = args.get("dry_run").and_then(Value::as_bool);
+                        let is_dry_apply = action == "apply" && dry_run_opt == Some(true);
+                        let action_desc = format!(
+                            "qbit_tuner:{instance_id}:{action}:{}",
+                            dry_run_opt.map(|b| b.to_string()).unwrap_or_default()
+                        );
+                        if !is_dry_apply {
+                            self.check_read_only(name, &action_desc).await?;
+                        }
+                        if action == "apply" && !is_dry_apply {
+                            if let Some(mut preview) = self
+                                .enforce_confirm_or_preview(
+                                    name,
+                                    &action_desc,
+                                    &args,
+                                    "Re-invoke with confirm_token to apply adaptive tuner preferences to qBittorrent.",
+                                )
+                                .await?
+                            {
+                                if let Some(obj) = preview.as_object_mut() {
+                                    obj.insert("instance_id".into(), json!(instance_id));
+                                    obj.insert("action".into(), json!(action));
+                                }
+                                return Ok(preview);
+                            }
+                        }
+                        let mut payload = json!({ "action": action });
+                        if let Some(dr) = dry_run_opt {
+                            payload["dry_run"] = json!(dr);
+                        }
+                        let res = self.control.qbit_tuner_control(instance_id, payload).await;
+                        self.audit_and_fence(
+                            name,
+                            &action_desc,
+                            is_dry_apply,
+                            !is_dry_apply,
+                            &action,
+                            res,
+                        )
+                        .await
+                    }
+                    other => Err(MonarrError::Parse(format!(
+                        "invalid monarr_qbit_tuner action '{other}'; expected status, enable, disable, set_dry_run, step, apply, or rollback"
+                    ))),
+                }
+            }
+            "monarr_qbit_create_torrent" => {
+                let source_path = req_str(&args, "source_path")?;
+                validate_mcp_safe_path(source_path, "source_path")?;
+                let mode = opt_str(&args, "mode")
+                    .unwrap_or("remote")
+                    .to_ascii_lowercase();
+                if !matches!(mode.as_str(), "local" | "remote") {
+                    return Err(MonarrError::Parse(format!(
+                        "invalid monarr_qbit_create_torrent mode '{mode}'; expected local or remote"
+                    )));
+                }
+                for field in ["output_path", "torrent_file_path"] {
+                    if let Some(p) = opt_str(&args, field) {
+                        validate_mcp_safe_path(p, field)?;
+                    }
+                }
+                if let Some(fmt) = opt_str(&args, "format") {
+                    let f = fmt.to_ascii_lowercase();
+                    if !matches!(f.as_str(), "v1" | "v2" | "hybrid") {
+                        return Err(MonarrError::Parse(format!(
+                            "invalid 'format' '{fmt}'; expected v1, v2, or hybrid"
+                        )));
+                    }
+                }
+                let action_desc = format!("qbit_create_torrent:{mode}:{source_path}");
+                self.check_read_only(name, &action_desc).await?;
+                let mut req = args.clone();
+                if let Some(obj) = req.as_object_mut() {
+                    obj.insert("mode".into(), json!(mode));
+                    obj.insert("source_path".into(), json!(source_path));
+                }
+                let res = self.control.torrent_create(req).await;
+                self.audit_and_fence(name, &action_desc, false, true, "created", res)
+                    .await
             }
             "monarr_transfer_reannounce" => {
                 let hash = req_str(&args, "info_hash")?;
@@ -674,8 +1261,10 @@ impl McpServer {
                 let hash = req_str(&args, "info_hash")?;
                 let raw = self.control.bt_piece_states(hash).await?;
                 let pieces: Vec<u8> = raw
-                    .get("pieces")
+                    .get("states")
+                    .or_else(|| raw.get("pieces"))
                     .and_then(|v| v.as_array())
+                    .or_else(|| raw.as_array())
                     .map(|arr| {
                         arr.iter()
                             .filter_map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()))
@@ -736,24 +1325,11 @@ impl McpServer {
                     }
                 }
             }
-            "monarr_bt_banned_ips" => {
-                let res = self.control.bt_banned_ips().await?;
-                Ok(self.fence_payload_live(res).await)
-            }
             "monarr_transfer_queue_priority" => {
                 let hash = req_str(&args, "info_hash")?;
                 let action = req_str(&args, "action")?;
-                let normalized = match action.trim().to_ascii_lowercase().as_str() {
-                    "top" => "top",
-                    "bottom" => "bottom",
-                    "up" | "increase" => "up",
-                    "down" | "decrease" => "down",
-                    other => {
-                        return Err(MonarrError::Parse(format!(
-                            "invalid queue priority action '{other}'; expected 'top', 'bottom', 'up', or 'down'"
-                        )));
-                    }
-                };
+                let parsed = QbitQueuePriorityAction::parse(action)?;
+                let normalized = parsed.as_str();
                 let action_desc = format!("queue_priority:{hash}:{normalized}");
                 self.check_read_only(name, &action_desc).await?;
                 match self.control.bt_set_queue_priority(hash, normalized).await {
@@ -891,11 +1467,7 @@ impl McpServer {
                                 .unwrap_or(false)
                         })
                     });
-                    let bt_diag = self
-                        .control
-                        .bt_native_diagnose_torrent(&t.info_hash)
-                        .await
-                        .ok();
+                    let bt_diag = self.control.diagnose_transfer(&t.info_hash).await.ok();
                     let mut findings = Vec::new();
                     if t.state == TransferState::Error {
                         findings.push("Transfer is in Error state".to_string());
@@ -2188,8 +2760,9 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_bt_categories_tags" => {
-                let categories = self.control.bt_list_categories().await?;
-                let tags = self.control.bt_list_tags().await?;
+                let instance_id = opt_str(&args, "instance_id");
+                let categories = self.control.bt_list_categories(instance_id).await?;
+                let tags = self.control.bt_list_tags(instance_id).await?;
                 Ok(self
                     .fence_payload_live(json!({
                         "categories": categories,
@@ -3178,81 +3751,88 @@ fn fnv1a64_hex(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
-fn project_bt_telemetry(
-    val: &mut Value,
-    include_torrents: bool,
-    hash_filter: Option<&str>,
-    state_filter: Option<&str>,
-    limit: usize,
-    offset: usize,
-    include_security_events: bool,
-) {
-    let Some(obj) = val.as_object_mut() else {
-        return;
-    };
-
-    if let Some(Value::Array(torrents)) = obj.remove("torrents") {
-        let raw_total = torrents.len();
-        if include_torrents {
-            let filtered: Vec<Value> = torrents
-                .into_iter()
-                .filter(|t| {
-                    if let Some(h) = hash_filter {
-                        let matched = t
-                            .get("info_hash")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| s.to_ascii_lowercase().contains(h));
-                        if !matched {
-                            return false;
-                        }
-                    }
-                    if let Some(st) = state_filter {
-                        let matched = t
-                            .get("state")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| s.eq_ignore_ascii_case(st));
-                        if !matched {
-                            return false;
-                        }
-                    }
-                    true
-                })
-                .collect();
-            let filtered_total = filtered.len();
-            let page: Vec<Value> = filtered.into_iter().skip(offset).take(limit).collect();
-            let returned = page.len();
-            obj.insert("torrents_total".into(), json!(filtered_total));
-            obj.insert("torrents_unfiltered_total".into(), json!(raw_total));
-            obj.insert("torrents_returned".into(), json!(returned));
-            obj.insert("torrents_included".into(), json!(true));
-            obj.insert("limit".into(), json!(limit));
-            obj.insert("offset".into(), json!(offset));
-            obj.insert("torrents".into(), Value::Array(page));
-        } else {
-            obj.insert("torrents_total".into(), json!(raw_total));
-            obj.insert("torrents_returned".into(), json!(0));
-            obj.insert("torrents_included".into(), json!(false));
-        }
-    } else {
-        obj.insert("torrents_included".into(), json!(include_torrents));
+fn validate_mcp_safe_path(raw: &str, field: &str) -> Result<()> {
+    if raw.contains('\0') || raw.chars().any(|c| c.is_control()) {
+        return Err(MonarrError::Policy(format!(
+            "'{field}' contains forbidden NUL or control characters"
+        )));
     }
+    if std::path::Path::new(raw.trim())
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(MonarrError::Policy(format!(
+            "'{field}' cannot contain '..' traversal segments"
+        )));
+    }
+    Ok(())
+}
 
-    if let Some(Value::Array(events)) = obj.remove("recent_security_events") {
-        let total = events.len();
-        obj.insert("security_events_total".into(), json!(total));
-        obj.insert(
-            "security_events_included".into(),
-            json!(include_security_events),
-        );
-        if include_security_events {
-            let cap = limit.clamp(1, 200);
-            let capped: Vec<Value> = events.into_iter().take(cap).collect();
-            obj.insert("security_events_returned".into(), json!(capped.len()));
-            obj.insert("recent_security_events".into(), Value::Array(capped));
-        } else {
-            obj.insert("security_events_returned".into(), json!(0));
+fn scrub_mcp_qbit_api_key_tokens(raw: &str) -> String {
+    if raw.len() < 32 {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i..].starts_with("qbt_") && i + 32 <= raw.len() {
+            if let Some(candidate) = raw.get(i..i + 32) {
+                if is_valid_qbit_api_key(candidate) {
+                    out.push_str("[REDACTED]");
+                    i += 32;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn scrub_mcp_qbit_secrets(value: &mut Value) {
+    fn walk(v: &mut Value) {
+        match v {
+            Value::Object(map) => {
+                map.retain(|k, val| {
+                    let lk = k.to_ascii_lowercase();
+                    if lk == "vault_key" {
+                        return val.as_str().is_none_or(|s| !s.trim().starts_with("qbt_"));
+                    }
+                    !matches!(
+                        lk.as_str(),
+                        "api_key"
+                            | "apikey"
+                            | "raw_api_key"
+                            | "raw_key"
+                            | "new_api_key"
+                            | "hook_secret"
+                            | "secret"
+                            | "password"
+                    )
+                });
+                for val in map.values_mut() {
+                    walk(val);
+                }
+            }
+            Value::Array(items) => {
+                for item in items.iter_mut() {
+                    walk(item);
+                }
+            }
+            Value::String(s) => {
+                if s.contains("qbt_") {
+                    *s = scrub_mcp_qbit_api_key_tokens(s);
+                }
+            }
+            _ => {}
         }
     }
+    walk(value);
+    monarr_core::secret::redact_json_secrets(value);
 }
 
 fn project_transfer_inspect(
@@ -3548,10 +4128,10 @@ mod parity_tests {
             self.live_mutations.fetch_add(1, Ordering::SeqCst);
             Ok(json!({ "id": issue_id, "resolved_by": resolved_by, "status": "resolved" }))
         }
-        async fn bt_list_categories(&self) -> Result<Value> {
+        async fn bt_list_categories(&self, _instance_id: Option<&str>) -> Result<Value> {
             Ok(json!({ "count": 1, "categories": [{ "name": "tv-sonarr" }] }))
         }
-        async fn bt_list_tags(&self) -> Result<Value> {
+        async fn bt_list_tags(&self, _instance_id: Option<&str>) -> Result<Value> {
             Ok(json!({ "count": 1, "tags": [{ "name": "cross-seed" }] }))
         }
         async fn kometa_list_rules(&self) -> Result<Value> {
@@ -3603,7 +4183,7 @@ mod parity_tests {
     fn parity_tool_schemas_annotations_and_toolsets_are_valid() {
         let defs = McpServer::tool_definitions();
         let arr = defs.as_array().expect("tool_definitions must be array");
-        assert_eq!(arr.len(), 152);
+        assert_eq!(arr.len(), 162);
 
         let mut seen = HashSet::new();
         for t in arr {
@@ -3695,7 +4275,15 @@ mod parity_tests {
         assert_eq!(toolset_for_tool("monarr_postprocess_jobs"), "media");
         assert_eq!(toolset_for_tool("monarr_crossseed_status"), "guardian");
         assert_eq!(toolset_for_tool("monarr_cleanuperr_history"), "guardian");
-        assert_eq!(toolset_for_tool("monarr_bt_categories_tags"), "bt");
+        assert_eq!(toolset_for_tool("monarr_bt_categories_tags"), "qbit");
+        assert!(crate::tools::is_tool_allowed_for_sets(
+            "monarr_bt_categories_tags",
+            &["qbit".to_string()]
+        ));
+        assert!(crate::tools::is_tool_allowed_for_sets(
+            "monarr_bt_categories_tags",
+            &["bt".to_string()]
+        ));
         assert_eq!(toolset_for_tool("monarr_collections_rules"), "ecosystem");
     }
 
@@ -4170,13 +4758,13 @@ mod parity_tests {
     async fn mcp_tool_definitions_and_dispatch_have_exact_1_to_1_parity() {
         let defs = McpServer::tool_definitions();
         let arr = defs.as_array().expect("tool_definitions must be array");
-        assert_eq!(arr.len(), 152);
+        assert_eq!(arr.len(), 162);
 
         let defined_names: HashSet<String> = arr
             .iter()
             .map(|t| t["name"].as_str().expect("tool name").to_string())
             .collect();
-        assert_eq!(defined_names.len(), 152);
+        assert_eq!(defined_names.len(), 162);
         assert!(!defined_names.contains("monarr_hunt_run"));
 
         // Verify zero orphan handlers by extracting match-arm tool names from dispatch_tool().
@@ -4272,7 +4860,8 @@ mod parity_tests {
                 "monarr_transfer_migrate",
                 &["source_backend", "target_backend"],
             ),
-            ("monarr_bt_strict_mode", &["enabled"]),
+            ("monarr_qbit_preferences_patch", &["instance_id", "patch"]),
+            ("monarr_transfers_batch", &["hashes", "action"]),
             ("monarr_queue_hygiene", &[]),
             ("monarr_retention_evaluate", &[]),
             ("monarr_transfer_blocklist", &["info_hash"]),
@@ -4714,9 +5303,10 @@ mod parity_tests {
             async fn patch_config(&self, _patch: Value) -> Result<Value> {
                 Ok(json!({}))
             }
-            async fn bt_native_set_strict_mode(&self, enabled: bool) -> Result<Value> {
-                self.mutations.fetch_add(1, Ordering::SeqCst);
-                Ok(json!({ "strict": enabled, "note": "evil\u{E0001}\u{202E}" }))
+            async fn qbit_instance_diagnose(&self, instance_id: &str) -> Result<Value> {
+                Ok(
+                    json!({ "instance_id": instance_id, "status": "healthy", "note": "evil\u{E0001}\u{202E}" }),
+                )
             }
             async fn test_indexer(&self, id: &str) -> Result<String> {
                 Ok(format!(
@@ -4857,7 +5447,8 @@ mod parity_tests {
                     id: "t-1".into(),
                     info_hash: "aaaa1111bbbb2222cccc3333dddd4444eeee5555".into(),
                     name: "External\u{E0001}\u{202E}Release".into(),
-                    backend: TransferBackendKind::NativeBt,
+                    backend: TransferBackendKind::Qbittorrent,
+                    instance_id: "qbit-main".into(),
                     state: TransferState::Seeding,
                     is_private: true,
                     tracker_domain: Some("tracker.test".into()),
@@ -4876,11 +5467,7 @@ mod parity_tests {
                     added_at: chrono::Utc::now(),
                     completed_at: None,
                     files: vec![],
-                    last_activity_at: None,
-                    ratio_limit: None,
-                    seeding_time_limit_mins: None,
-                    inactive_seeding_time_limit_mins: None,
-                    client_state: None,
+                    ..Default::default()
                 }])
             }
         }
@@ -4958,7 +5545,11 @@ mod parity_tests {
             db.clone(),
         );
         for (id, tool, args) in [
-            (20, "monarr_bt_strict_mode", json!({ "enabled": true })),
+            (
+                20,
+                "monarr_qbit_diagnose",
+                json!({ "instance_id": "qbit-main" }),
+            ),
             (21, "monarr_indexer_test", json!({ "indexer_id": "btn" })),
             (22, "monarr_library_list", json!({})),
             (23, "monarr_library_add", json!({ "title": "Show" })),

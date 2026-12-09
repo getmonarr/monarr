@@ -90,10 +90,16 @@ pub fn dot_unstuff_line(line: &[u8]) -> &[u8] {
     }
 }
 
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 /// Strictly sanitize a yEnc `name=` value into a safe single-component basename.
 ///
-/// Rejects empty names, NUL bytes, directory separators (`/` and `\`), `.` and `..`
-/// traversal components, and any non-normal path components.
+/// Rejects empty names, NUL bytes, directory separators (`/` and `\`), Windows drive
+/// prefixes (`C:`), `.` and `..` traversal components, and any non-normal path components,
+/// while permitting legitimate ellipsis filenames such as `Show..S01E01.mkv`.
 pub fn sanitize_filename(raw: &str) -> Result<String> {
     let trimmed = raw.trim_matches(|c| c == '\r' || c == '\n').trim();
     if trimmed.is_empty()
@@ -102,7 +108,7 @@ pub fn sanitize_filename(raw: &str) -> Result<String> {
         || trimmed.contains('\\')
         || trimmed == "."
         || trimmed == ".."
-        || trimmed.contains("..")
+        || has_windows_drive_prefix(trimmed)
     {
         return Err(MonarrError::Parse(format!(
             "unsafe or invalid yEnc filename: {raw:?}"
@@ -755,8 +761,8 @@ mod tests {
             "sub/file.bin",
             "sub\\file.bin",
             "C:\\Windows\\evil.exe",
+            "C:evil.bin",
             "evil\0.bin",
-            "a..b.bin",
         ] {
             assert!(
                 sanitize_filename(bad).is_err(),
@@ -770,6 +776,14 @@ mod tests {
         assert_eq!(
             sanitize_filename("My Movie (2024) [1080p].mkv").unwrap(),
             "My Movie (2024) [1080p].mkv"
+        );
+        assert_eq!(
+            sanitize_filename("Show..S01E01.mkv").unwrap(),
+            "Show..S01E01.mkv"
+        );
+        assert_eq!(
+            sanitize_filename("Title...2024.mkv").unwrap(),
+            "Title...2024.mkv"
         );
     }
 

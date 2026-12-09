@@ -43,7 +43,7 @@ fn main() {
     let dist_dir = ui_dir.join("dist");
 
     for file in [
-        "globe.js",
+        "dist/globe.min.js",
         "world_land.bin",
         "world_borders.bin",
         "world_fiber.bin",
@@ -60,7 +60,7 @@ fn main() {
     let out_path = Path::new(&out_dir);
     let mut meta = String::new();
 
-    let globe_js = fs::read(ui_dir.join("globe.js")).expect("read ui/globe.js");
+    let globe_js = fs::read(dist_dir.join("globe.min.js")).expect("read ui/dist/globe.min.js");
     let globe_v = emit_asset(
         out_path,
         &mut meta,

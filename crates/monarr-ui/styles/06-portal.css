@@ -44,10 +44,6 @@
   padding-bottom: 8px;
   scroll-snap-type: x proximity;
 }
-.portal-rail-card {
-  flex: 0 0 156px;
-  scroll-snap-align: start;
-}
 
 .portal-bottom-nav {
   display: none;

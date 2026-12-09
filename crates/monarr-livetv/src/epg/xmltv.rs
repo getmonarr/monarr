@@ -6,7 +6,9 @@ use monarr_db::livetv::{
     LiveTvEpgChannelRow, LiveTvEpgProgrammeRow, LiveTvEpgSourceRow, EPG_UPSERT_CHUNK_SIZE,
 };
 use monarr_db::Database;
-use monarr_kernel::{send_with_ssrf_redirects, HttpClientPool, MAX_SSRF_REDIRECT_HOPS};
+use monarr_kernel::{
+    send_with_ssrf_redirects_with_policy, HttpClientPool, IpScopePolicy, MAX_SSRF_REDIRECT_HOPS,
+};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::{Reader as XmlReader, XmlVersion};
 use reqwest::Method;
@@ -19,7 +21,85 @@ use tokio::io::AsyncWriteExt;
 
 /// Hard size cap (`256 MiB`) for temporary downloaded XMLTV payloads.
 pub const MAX_EPG_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+/// Hard decompressed byte cap (`512 MiB`) for `.xml.gz` XMLTV streams (gzip-bomb guard).
+pub const MAX_XMLTV_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 const XML_BUF_CAPACITY: usize = 64 * 1024;
+
+/// Streaming `Read` wrapper enforcing a strict upper bound on decompressed bytes.
+struct CappedReader<R> {
+    inner: R,
+    read_so_far: u64,
+    limit: u64,
+}
+
+impl<R> CappedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            read_so_far: 0,
+            limit,
+        }
+    }
+}
+
+impl<R: Read> Read for CappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining_plus_one = self
+            .limit
+            .saturating_add(1)
+            .saturating_sub(self.read_so_far);
+        if remaining_plus_one == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                format!(
+                    "XMLTV decompressed payload exceeds {} byte gzip-bomb cap",
+                    self.limit
+                ),
+            ));
+        }
+        let max_chunk = (buf.len() as u64).min(remaining_plus_one) as usize;
+        let n = self.inner.read(&mut buf[..max_chunk])?;
+        self.read_so_far = self.read_so_far.saturating_add(n as u64);
+        if self.read_so_far > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                format!(
+                    "XMLTV decompressed payload exceeds {} byte gzip-bomb cap",
+                    self.limit
+                ),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+fn sanitize_tmp_source_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        "epg".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn unique_epg_tmp_path(tmp_dir: &Path, source_id: &str) -> PathBuf {
+    let safe = sanitize_tmp_source_id(source_id);
+    tmp_dir.join(format!(
+        "{safe}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ))
+}
 
 #[derive(Debug, Clone)]
 pub struct XmltvIngestOutcome {
@@ -162,11 +242,16 @@ pub async fn sync_xmltv_url(
     let lm_hdr = source.last_modified.clone();
     let extra_headers = headers.clone();
 
-    let mut resp = send_with_ssrf_redirects(
+    let policy = if source.allow_private_ip {
+        IpScopePolicy::AllowPrivateButBlockMetadata
+    } else {
+        IpScopePolicy::PublicOnly
+    };
+    let mut resp = send_with_ssrf_redirects_with_policy(
         http,
         Method::GET,
         download_url,
-        source.allow_private_ip,
+        policy,
         true,
         MAX_SSRF_REDIRECT_HOPS,
         move |mut rb, is_same_origin| {
@@ -222,10 +307,14 @@ pub async fn sync_xmltv_url(
 
     let tmp_dir = data_dir.join("cache").join("epg-tmp");
     tokio::fs::create_dir_all(&tmp_dir).await?;
-    let tmp_path = tmp_dir.join(format!("{}.tmp", source.id));
+    let tmp_path = unique_epg_tmp_path(&tmp_dir, &source.id);
     let _guard = EpgTmpGuard(tmp_path.clone());
 
-    let mut file = tokio::fs::File::create(&tmp_path).await?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_path)
+        .await?;
     let mut written: u64 = 0;
     while let Some(chunk) = resp
         .chunk()
@@ -277,16 +366,34 @@ pub async fn ingest_xmltv_file(
                     allowed.insert(xid.clone());
                 }
             }
-            // Also include slug and bound stream tvg_ids so newly created channels get programmes immediately.
+            // Also include slug so newly created channels get programmes immediately.
             allowed.insert(ch.slug.to_ascii_lowercase());
-            if let Ok(bound) = db.list_livetv_channel_bound_streams(&ch.id).await {
-                for b in bound {
-                    if let Some(tid) = b.stream.tvg_id {
-                        let t = tid.trim().to_ascii_lowercase();
-                        if !t.is_empty() {
-                            allowed.insert(t);
-                        }
-                    }
+        }
+        // Single bulk SQL query for all bound stream tvg_ids (avoids N+1 query per channel).
+        if let Ok(tvg_ids) = db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT DISTINCT LOWER(TRIM(s.tvg_id))
+                         FROM livetv_channel_streams cs
+                         INNER JOIN livetv_streams s ON s.id = cs.stream_id
+                         WHERE s.tvg_id IS NOT NULL AND TRIM(s.tvg_id) != ''",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            })
+            .await
+        {
+            for tid in tvg_ids {
+                if !tid.is_empty() {
+                    allowed.insert(tid);
                 }
             }
         }
@@ -312,7 +419,8 @@ pub async fn ingest_xmltv_file(
 
         if n == 2 && magic == [0x1f, 0x8b] {
             let gz = GzDecoder::new(BufReader::with_capacity(XML_BUF_CAPACITY, file));
-            let reader = BufReader::with_capacity(XML_BUF_CAPACITY, gz);
+            let capped = CappedReader::new(gz, MAX_XMLTV_DECOMPRESSED_BYTES);
+            let reader = BufReader::with_capacity(XML_BUF_CAPACITY, capped);
             stream_parse_xmltv(
                 reader,
                 &epg_source_id,
@@ -680,6 +788,10 @@ fn stream_parse_xmltv<R: BufRead>(
                 }
             }
             Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("gzip-bomb cap") {
+                    return Err(MonarrError::Policy(msg));
+                }
                 return Err(MonarrError::Parse(format!(
                     "XMLTV parse error at byte {}: {e}",
                     xml.buffer_position()
@@ -711,4 +823,43 @@ fn attr_val(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
     attr.normalized_value(XmlVersion::Implicit1_0)
         .map(|s| s.into_owned())
         .unwrap_or_else(|_| String::from_utf8_lossy(attr.value.as_ref()).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::{Cursor, Write};
+
+    #[test]
+    fn capped_xmltv_gz_reader_blocks_gzip_bomb_and_unique_tmp_paths_never_collide() {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(b"<tv>").unwrap();
+        let pad = vec![b' '; 8192];
+        for _ in 0..32 {
+            enc.write_all(&pad).unwrap();
+        }
+        enc.write_all(b"</tv>").unwrap();
+        let gz_bytes = enc.finish().unwrap();
+        assert!(gz_bytes.len() < 4096, "payload should compress tightly");
+
+        let gz = GzDecoder::new(Cursor::new(gz_bytes));
+        let capped = CappedReader::new(gz, 64 * 1024);
+        let reader = BufReader::with_capacity(8192, capped);
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let err = stream_parse_xmltv(reader, "src-bomb", 0, i64::MAX, None, &tx)
+            .expect_err("gzip bomb exceeding decompressed limit must fail closed");
+        assert!(
+            matches!(err, MonarrError::Policy(_)),
+            "expected Policy error for gzip bomb, got {err:?}"
+        );
+
+        let dir = Path::new("/tmp/epg-test");
+        let p1 = unique_epg_tmp_path(dir, "../evil/src");
+        let p2 = unique_epg_tmp_path(dir, "../evil/src");
+        assert_ne!(p1, p2);
+        assert_eq!(p1.parent(), Some(dir));
+        assert!(!p1.file_name().unwrap().to_string_lossy().contains(".."));
+    }
 }

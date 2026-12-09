@@ -1,13 +1,11 @@
 use crate::api::{
     api_delete, api_get, api_post, api_put, arr_field, b_field, copy_to_clipboard, f_field,
-    format_local_time_parts, i_field, s_field, spawn_mutation, url_encode,
+    fmt_fixed1, format_local_time_parts, i_field, s_field, spawn_mutation, url_encode,
 };
-use crate::components::modals::ui_kit as k;
-use crate::components::primitives::RawJsonDetails;
+use crate::components::dom as sk;
+use crate::json_lite::{json, Map, Value};
 use crate::state::AppState;
-use crate::views::schedule::kit as sk;
 use leptos::prelude::*;
-use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use wasm_bindgen_futures::spawn_local;
 
@@ -626,9 +624,9 @@ impl QpItemRow {
                 .unwrap_or_else(|| q.clone());
         }
         if !self.items.is_empty() {
-            return format!("Group {}", self.id);
+            return crate::api::fmt_pre("Group ", &(self.id));
         }
-        format!("Item {}", self.id)
+        crate::api::fmt_pre("Item ", &(self.id))
     }
 
     fn display_name_tracked(&self) -> String {
@@ -642,9 +640,9 @@ impl QpItemRow {
                 .unwrap_or_else(|| q.clone());
         }
         if !self.items.is_empty() {
-            return format!("Group {}", self.id);
+            return crate::api::fmt_pre("Group ", &(self.id));
         }
-        format!("Item {}", self.id)
+        crate::api::fmt_pre("Item ", &(self.id))
     }
 
     fn matches_cutoff(&self, kind: &str, cutoff_id: u32) -> bool {
@@ -760,7 +758,7 @@ fn parse_qp_items(pj: &Value, kind: &str) -> Vec<QpItemRow> {
                 .map(|m| m.title.to_string())
                 .unwrap_or_else(|| k.clone())
         } else {
-            format!("Group {eff_id}")
+            crate::api::fmt_pre("Group ", &(eff_id))
         };
         if single_key.is_some() || !group_keys.is_empty() {
             out.push(QpItemRow {
@@ -838,7 +836,7 @@ fn resolve_cutoff_label(row: &Value, pj: &Value, kind: &str, items: &[QpItemRow]
             for gq in &it.items {
                 if quality_id_for(kind, gq) == cutoff_id {
                     return lookup_quality_by_key(gq)
-                        .map(|m| format!("{} ({})", m.title, it.display_name_untracked()))
+                        .map(|m| crate::api::sbuf!(m.title, " (", it.display_name_untracked(), ")"))
                         .unwrap_or_else(|| it.display_name_untracked());
                 }
             }
@@ -1034,7 +1032,7 @@ impl QpForm {
             s_field(row, &["id"]).to_string()
         });
         self.name.set(if clone_mode {
-            format!("{orig_name} (Copy)")
+            crate::api::fmt_suf(&(orig_name), " (Copy)")
         } else {
             orig_name.to_string()
         });
@@ -1112,7 +1110,7 @@ impl QpForm {
         let kind = self.kind.get_untracked();
         let raw_id = self.id.get_untracked().trim().to_string();
         let eff_id = if raw_id.is_empty() {
-            format!("monarr:{}:{}", kind, name.to_lowercase())
+            crate::api::sbuf!("monarr:", kind, ":", name.to_ascii_lowercase())
         } else {
             raw_id.clone()
         };
@@ -1563,7 +1561,11 @@ impl CfSpecRow {
                 let pat = self.pattern.get_untracked();
                 let p = pat.trim();
                 if p.is_empty() {
-                    return Err(format!("Condition '{name}' needs a regex pattern"));
+                    return Err(crate::api::fmt_wrap(
+                        "Condition '",
+                        &(name),
+                        "' needs a regex pattern",
+                    ));
                 }
                 j_obj(&[("kind", j_s(kind)), ("pattern", j_s(p.to_string()))])
             }
@@ -1600,20 +1602,18 @@ impl CfSpecRow {
                 ])
             }
             "size" => {
-                let min_gb: f64 = self
-                    .min_gb
-                    .get_untracked()
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("Condition '{name}': invalid Min GB"))?;
-                let max_gb: f64 = self
-                    .max_gb
-                    .get_untracked()
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("Condition '{name}': invalid Max GB"))?;
+                let min_gb: f64 = self.min_gb.get_untracked().trim().parse().map_err(|_| {
+                    crate::api::fmt_wrap("Condition '", &(name), "': invalid Min GB")
+                })?;
+                let max_gb: f64 = self.max_gb.get_untracked().trim().parse().map_err(|_| {
+                    crate::api::fmt_wrap("Condition '", &(name), "': invalid Max GB")
+                })?;
                 if min_gb < 0.0 || max_gb < 0.0 || (max_gb > 0.0 && min_gb > max_gb) {
-                    return Err(format!("Condition '{name}': invalid size bounds"));
+                    return Err(crate::api::fmt_wrap(
+                        "Condition '",
+                        &(name),
+                        "': invalid size bounds",
+                    ));
                 }
                 j_obj(&[
                     ("kind", j_s("size".to_string())),
@@ -1626,20 +1626,18 @@ impl CfSpecRow {
                 ("release_type", j_s(self.release_type.get_untracked())),
             ]),
             "year" => {
-                let min: u16 = self
-                    .year_min
-                    .get_untracked()
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("Condition '{name}': invalid min year"))?;
-                let max: u16 = self
-                    .year_max
-                    .get_untracked()
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("Condition '{name}': invalid max year"))?;
+                let min: u16 = self.year_min.get_untracked().trim().parse().map_err(|_| {
+                    crate::api::fmt_wrap("Condition '", &(name), "': invalid min year")
+                })?;
+                let max: u16 = self.year_max.get_untracked().trim().parse().map_err(|_| {
+                    crate::api::fmt_wrap("Condition '", &(name), "': invalid max year")
+                })?;
                 if min > max {
-                    return Err(format!("Condition '{name}': min year > max year"));
+                    return Err(crate::api::fmt_wrap(
+                        "Condition '",
+                        &(name),
+                        "': min year > max year",
+                    ));
                 }
                 j_obj(&[
                     ("kind", j_s("year".to_string())),
@@ -1647,7 +1645,12 @@ impl CfSpecRow {
                     ("max", Value::from(max)),
                 ])
             }
-            other => return Err(format!("Unsupported condition kind: {other}")),
+            other => {
+                return Err(crate::api::fmt_pre(
+                    "Unsupported condition kind: ",
+                    &(other),
+                ))
+            }
         };
         Ok(j_obj(&[
             ("name", j_s(name.to_string())),
@@ -1730,7 +1733,7 @@ impl CfForm {
             self.id.set(s_field(v, &["id"]).to_string());
         }
         self.name.set(if clone_mode {
-            format!("{orig_name} (Copy)")
+            crate::api::fmt_suf(&(orig_name), " (Copy)")
         } else {
             orig_name.to_string()
         });
@@ -1796,7 +1799,7 @@ impl CfForm {
             })
         });
         self.raw_json
-            .set(serde_json::to_string_pretty(&v).unwrap_or_default());
+            .set(crate::json_lite::to_string_pretty(&v).unwrap_or_default());
     }
 }
 
@@ -1838,12 +1841,12 @@ impl QdRowData {
             res: i_field(q, &["resolution"]),
             source: s_field(q, &["source"]).to_string(),
             title: sig_str_owned(title),
-            min_size: RwSignal::new(format!("{:.1}", f_field(v, &["minSize", "min_size"]))),
-            preferred_size: RwSignal::new(format!(
-                "{:.1}",
-                f_field(v, &["preferredSize", "preferred_size"])
-            )),
-            max_size: RwSignal::new(format!("{:.1}", f_field(v, &["maxSize", "max_size"]))),
+            min_size: RwSignal::new(fmt_fixed1(f_field(v, &["minSize", "min_size"]))),
+            preferred_size: RwSignal::new(fmt_fixed1(f_field(
+                v,
+                &["preferredSize", "preferred_size"],
+            ))),
+            max_size: RwSignal::new(fmt_fixed1(f_field(v, &["maxSize", "max_size"]))),
             dirty: sig_bool(false),
         }
     }
@@ -2584,7 +2587,7 @@ fn split_terms(raw: &str) -> Vec<String> {
 
 #[inline(never)]
 fn field_label(label: &'static str) -> AnyView {
-    view! { <label class="field-label">{label}</label> }.into_any()
+    sk::label_for("", label.to_string())
 }
 
 #[inline(never)]
@@ -2598,12 +2601,12 @@ fn ctrl_field(label: &'static str, hint: &'static str, ctrl: AnyView) -> AnyView
 
 #[inline(never)]
 fn sig_input(ty: &'static str, ph: &'static str, sig: RwSignal<String>) -> AnyView {
-    sk::input_sig(ty, "", "", ph, sig)
+    sk::input_sig(ty, "", ph, sig)
 }
 
 #[inline(never)]
 fn sig_select(opts: Vec<(String, String)>, sig: RwSignal<String>) -> AnyView {
-    sk::select_sig("", "", opts, sig)
+    sk::select_sig("", opts, sig)
 }
 
 #[inline(never)]
@@ -2612,17 +2615,7 @@ fn check_cb(
     checked: Box<dyn Fn() -> bool + Send + Sync>,
     on_change: Box<dyn Fn(bool)>,
 ) -> AnyView {
-    view! {
-        <label class="check-row">
-            <input
-                type="checkbox"
-                aria-label=aria
-                prop:checked=checked
-                on:change=move |ev| on_change(event_target_checked(&ev))
-            />
-        </label>
-    }
-    .into_any()
+    sk::checkbox_aria(aria.to_string(), checked, on_change)
 }
 
 #[inline(never)]
@@ -2644,69 +2637,37 @@ fn select_cb(
     value: Box<dyn Fn() -> String + Send + Sync>,
     on_change: Box<dyn Fn(String)>,
 ) -> AnyView {
-    let opt_views: Vec<AnyView> = opts
-        .into_iter()
-        .map(|(v, lbl)| view! { <option value=v>{lbl}</option> }.into_any())
-        .collect();
-    view! {
-        <select prop:value=value on:change=move |ev| on_change(event_target_value(&ev))>
-            {opt_views}
-        </select>
-    }
-    .into_any()
+    sk::select_ex("", "", "", value, on_change, Box::new(move || opts.clone()))
 }
 
 #[inline(never)]
 fn clickable_card(kids: Vec<AnyView>, on_click: Box<dyn Fn()>) -> AnyView {
-    view! {
-        <div class="subbox stack" style="cursor:pointer;" on:click=move |_| on_click()>
-            {kids}
-        </div>
-    }
-    .into_any()
+    sk::el_click("subbox stack ptr", on_click, kids)
 }
 
 #[inline(never)]
 fn stop_prop_flex(kids: Vec<AnyView>) -> AnyView {
-    view! {
-        <div class="flex wrap" on:click=move |ev| ev.stop_propagation()>{kids}</div>
-    }
-    .into_any()
-}
-
-#[inline(never)]
-fn el_style_dyn(
-    cls: &'static str,
-    style: Box<dyn Fn() -> &'static str + Send + Sync>,
-    kids: Vec<AnyView>,
-) -> AnyView {
-    view! { <div class=cls style=style>{kids}</div> }.into_any()
+    sk::div_stop_prop("flex wrap", kids)
 }
 
 #[inline(never)]
 fn div_title(cls: &'static str, title: String, text: String) -> AnyView {
-    view! { <div class=cls title=title>{text}</div> }.into_any()
+    sk::div_t_title(cls, title, text)
 }
 
 #[inline(never)]
 fn details_box(cls: &'static str, summary: &'static str, body: AnyView) -> AnyView {
-    view! {
-        <details class=cls>
-            <summary>{summary}</summary>
-            {body}
-        </details>
-    }
-    .into_any()
+    sk::details_box(cls, "", sk::text(summary), vec![body])
 }
 
 #[inline(never)]
 fn raw_json(value: Value, label: &'static str) -> AnyView {
-    view! { <RawJsonDetails value=value label=label /> }.into_any()
+    sk::raw_json(value, label)
 }
 
 #[inline(never)]
 fn tablist(aria: &'static str, kids: Vec<AnyView>) -> AnyView {
-    view! { <div class="segmented" role="tablist" aria-label=aria>{kids}</div> }.into_any()
+    sk::el_role("segmented", "tablist", aria.to_string(), false, kids)
 }
 
 #[inline(never)]
@@ -2753,7 +2714,7 @@ fn modal_shell(
         <div class=backdrop_cls on:click=move |_| c1()>
             <div class=card_cls role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                 <div class="modal-head">
-                    <div style="min-width:0;">
+                    <div class="mw-0">
                         <h3 class="trunc">{title}</h3>
                         {sub_v}
                     </div>
@@ -2806,8 +2767,7 @@ struct ProfilesCtx {
     delete_err: RwSignal<String>,
 }
 
-#[component]
-pub fn ProfilesWorkspace() -> impl IntoView {
+pub fn profiles_workspace() -> AnyView {
     let app = expect_context::<AppState>();
     let ctx = ProfilesCtx {
         app,
@@ -2890,11 +2850,15 @@ pub fn ProfilesWorkspace() -> impl IntoView {
                 ),
             ];
             for (prefix, keys, dst) in endpoints {
-                if let Ok(v) = api_get(&format!("{prefix}{k}")).await {
+                if let Ok(v) = api_get(&crate::api::sbuf!(prefix, k)).await {
                     dst.set(arr_field(&v, keys).to_vec());
                 }
             }
-            if let Ok(v) = api_get(&format!("/api/v1/profiles/quality-definitions?kind={k}")).await
+            if let Ok(v) = api_get(&crate::api::fmt_pre(
+                "/api/v1/profiles/quality-definitions?kind=",
+                &(k),
+            ))
+            .await
             {
                 let rows: Vec<QdRowData> = arr_field(&v, &["definitions", "items"])
                     .iter()
@@ -2902,10 +2866,10 @@ pub fn ProfilesWorkspace() -> impl IntoView {
                     .collect();
                 ctx.qdefs.set(rows);
             }
-            if let Ok(v) = api_get(&format!("/api/v1/naming/{k}")).await {
+            if let Ok(v) = api_get(&crate::api::fmt_pre("/api/v1/naming/", &(k))).await {
                 ctx.naming_form.apply_value(&v, &k);
                 ctx.naming_raw
-                    .set(serde_json::to_string_pretty(&v).unwrap_or_default());
+                    .set(crate::json_lite::to_string_pretty(&v).unwrap_or_default());
             }
         });
     });
@@ -2993,13 +2957,13 @@ pub fn ProfilesWorkspace() -> impl IntoView {
                     right_actions,
                 ],
             ),
-            k::show_if(
+            sk::show_if_boxed(
                 Box::new(move || {
                     ctx.kind.get() == "subtitles" && app.is_module_compiled("media-subtitles")
                 }),
                 Box::new(move || render_subtitles_profiles_panel(app)),
             ),
-            k::show_if(
+            sk::show_if_boxed(
                 Box::new(move || ctx.kind.get() != "subtitles"),
                 Box::new(move || match ctx.sub_tab.get().as_str() {
                     "cf" => render_custom_formats_tab(ctx),
@@ -3053,7 +3017,7 @@ fn run_trash_sync(ctx: ProfilesCtx, bid: String, dry_run: bool) {
     ctx.trash_syncing.set(bid.clone());
     spawn_local(async move {
         let res = api_post(
-            &format!("/api/v1/policy/bundles/{}/sync", url_encode(&bid)),
+            &crate::api::fmt_wrap("/api/v1/policy/bundles/", &(url_encode(&bid)), "/sync"),
             json!({ "dry_run": dry_run }),
         )
         .await;
@@ -3267,7 +3231,7 @@ fn render_quality_profiles_tab(ctx: ProfilesCtx) -> AnyView {
                     if total_allowed > 5 {
                         pills.push(sk::span_t(
                             "badge mono",
-                            format!("+{} more", total_allowed - 5),
+                            crate::api::fmt_wrap("+", &(total_allowed - 5), " more"),
                         ));
                     }
                     if pills.is_empty() {
@@ -3286,12 +3250,14 @@ fn render_quality_profiles_tab(ctx: ProfilesCtx) -> AnyView {
                     let top_row = sk::el(
                         "row",
                         vec![
-                            sk::el_s(
-                                "",
-                                "min-width:0;flex:1;",
+                            sk::el(
+                                "mw-0 f-1",
                                 vec![
                                     sk::strong_cls("trunc sensitive-text", name),
-                                    sk::div_t("field-hint", format!("Upgrade until: {cutoff_lbl}")),
+                                    sk::div_t(
+                                        "field-hint",
+                                        crate::api::fmt_pre("Upgrade until: ", &(cutoff_lbl)),
+                                    ),
                                 ],
                             ),
                             sk::status_badge(
@@ -3308,9 +3274,12 @@ fn render_quality_profiles_tab(ctx: ProfilesCtx) -> AnyView {
                     let meta_row = sk::el(
                         "flex wrap",
                         vec![
-                            sk::span_t("badge mono", format!("Min CF: {min_cf}")),
-                            sk::span_t("badge mono", format!("Cutoff CF: {cut_cf}")),
-                            sk::span_t("badge info mono", format!("{scored_count} scored CFs")),
+                            sk::span_t("badge mono", crate::api::fmt_pre("Min CF: ", &(min_cf))),
+                            sk::span_t("badge mono", crate::api::fmt_pre("Cutoff CF: ", &(cut_cf))),
+                            sk::span_t(
+                                "badge info mono",
+                                crate::api::fmt_suf(&(scored_count), " scored CFs"),
+                            ),
                         ],
                     );
 
@@ -3366,17 +3335,17 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
             if f.id.get().trim().is_empty() {
                 "Add Quality Profile".to_string()
             } else {
-                format!("Edit Quality Profile — {n}")
+                crate::api::fmt_pre("Edit Quality Profile — ", &(n))
             }
         },
         move || {
-            format!(
-                "{} profile · Priority ordering & Custom Format scoring",
-                if f.kind.get() == "movie" {
+            crate::api::fmt_suf(
+                &(if f.kind.get() == "movie" {
                     "Radarr Movie"
                 } else {
                     "Sonarr TV"
-                }
+                }),
+                " profile · Priority ordering & Custom Format scoring",
             )
         },
         move || {
@@ -3397,7 +3366,7 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                         .map(|it| {
                             (
                                 it.id.to_string(),
-                                format!("{} (disabled)", it.display_name_tracked()),
+                                crate::api::fmt_suf(&(it.display_name_tracked()), " (disabled)"),
                             )
                         })
                         .collect();
@@ -3405,7 +3374,7 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                 if !opts.iter().any(|(id, _)| id == &cur_cut.to_string()) && cur_cut > 0 {
                     let lbl = lookup_quality_by_id(&kind_s, cur_cut)
                         .map(|m| m.title.to_string())
-                        .unwrap_or_else(|| format!("Selected ({cur_cut})"));
+                        .unwrap_or_else(|| crate::api::fmt_wrap("Selected (", &(cur_cut), ")"));
                     opts.push((cur_cut.to_string(), lbl));
                 }
                 select_cb(
@@ -3580,26 +3549,21 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                         },
                     ));
 
-                    q_rows.push(el_style_dyn(
-                        "subbox row",
+                    q_rows.push(sk::el_cls_dyn_boxed(
                         Box::new(move || {
                             if item_cls.matches_cutoff(&kind_row, f.cutoff_id.get()) {
-                                "border-color:var(--accent-border);background:var(--accent-bg);padding:8px 10px;"
+                                "subbox row card-accent"
                             } else {
-                                "padding:8px 10px;"
+                                "subbox row p-8-10"
                             }
                         }),
                         vec![
-                            sk::el_s("flex wrap", "flex:1;min-width:0;", left_bits),
+                            sk::el("flex wrap f-1 mw-0", left_bits),
                             sk::el("flex wrap", right_bits),
                         ],
                     ));
                 }
-                sk::el_s(
-                    "stack",
-                    "max-height:var(--scroll-sm);overflow-y:auto;gap:6px;",
-                    q_rows,
-                )
+                sk::el("stack scroll-sm ofy-auto g-6", q_rows)
             });
 
             let group_controls = sk::el(
@@ -3621,7 +3585,7 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                                 move || {
                                     let n =
                                         f.items.get().iter().filter(|it| it.selected.get()).count();
-                                    format!("Create Group ({n})")
+                                    crate::api::fmt_wrap("Create Group (", &(n), ")")
                                 },
                                 move || {
                                     let k = f.kind.get_untracked();
@@ -3661,7 +3625,7 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                                             .max(999)
                                             + 1;
                                         let gname = if draft.trim().is_empty() {
-                                            format!("Quality Group {next_gid}")
+                                            crate::api::fmt_pre("Quality Group ", &(next_gid))
                                         } else {
                                             draft.trim().to_string()
                                         };
@@ -3731,7 +3695,10 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                         vec![
                             sk::strong_t("Qualities & Groups (Top = Highest Priority)".to_string()),
                             sk::dyn_v(move || {
-                                sk::span_t("field-hint", format!("{} entries", f.items.get().len()))
+                                sk::span_t(
+                                    "field-hint",
+                                    crate::api::fmt_suf(&(f.items.get().len()), " entries"),
+                                )
                             }),
                         ],
                     ),
@@ -3762,23 +3729,32 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                         Some(sk::el(
                             "subbox row",
                             vec![
-                                sk::el_s(
-                                    "",
-                                    "min-width:0;flex:1;",
+                                sk::el(
+                                    "mw-0 f-1",
                                     vec![sk::el(
                                         "flex wrap",
                                         vec![
                                             sk::strong_cls("trunc sensitive-text", cname),
-                                            sk::span_t("badge mono", format!("{spec_cnt} specs")),
+                                            sk::span_t(
+                                                "badge mono",
+                                                crate::api::fmt_suf(&(spec_cnt), " specs"),
+                                            ),
                                             sk::dyn_v(move || {
                                                 let n: i32 =
                                                     score_sig.get().trim().parse().unwrap_or(0);
                                                 if n > 0 {
-                                                    sk::span_t("badge ok mono", format!("{n:+}"))
+                                                    sk::span_t(
+                                                        "badge ok mono",
+                                                        crate::api::fmt_one(
+                                                            &(crate::api::SignedVal(&(n))),
+                                                        ),
+                                                    )
                                                 } else if n < 0 {
                                                     sk::span_t(
                                                         "badge danger mono",
-                                                        format!("{n:+}"),
+                                                        crate::api::fmt_one(
+                                                            &(crate::api::SignedVal(&(n))),
+                                                        ),
                                                     )
                                                 } else {
                                                     sk::empty()
@@ -3787,7 +3763,7 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                                         ],
                                     )],
                                 ),
-                                sk::input_sig("number", "", "width:110px;", "", score_sig),
+                                sk::input_sig("number", "w-110", "", score_sig),
                             ],
                         ))
                     })
@@ -3796,11 +3772,7 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                 if rows.is_empty() {
                     sk::div_t("field-hint", "No matching custom formats.".to_string())
                 } else {
-                    sk::el_s(
-                        "stack",
-                        "max-height:var(--scroll-sm);overflow-y:auto;gap:6px;",
-                        rows,
-                    )
+                    sk::el("stack scroll-sm ofy-auto g-6", rows)
                 }
             });
 
@@ -3816,8 +3788,7 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                                 vec![
                                     sk::input_sig(
                                         "search",
-                                        "input-sm",
-                                        "width:190px;",
+                                        "input-sm w-190",
                                         "Filter custom formats...",
                                         f.cf_search,
                                     ),
@@ -3880,8 +3851,7 @@ fn render_custom_formats_tab(ctx: ProfilesCtx) -> AnyView {
         vec![
             sk::input_sig(
                 "search",
-                "input-sm",
-                "width:220px;",
+                "input-sm w-220",
                 "Search custom formats...",
                 ctx.cf_search,
             ),
@@ -3937,8 +3907,7 @@ fn render_custom_formats_tab(ctx: ProfilesCtx) -> AnyView {
                         let sn = s_field(sp, &["name"]);
                         let neg = b_field(sp, &["negate"]);
                         let req = b_field(sp, &["required"]);
-                        let lbl = format!(
-                            "{}{}{}",
+                        let lbl = crate::api::sbuf!(
                             if neg { "NOT " } else { "" },
                             sn,
                             if req { " *" } else { "" }
@@ -3965,9 +3934,15 @@ fn render_custom_formats_tab(ctx: ProfilesCtx) -> AnyView {
                     } else {
                         "badge mono"
                     };
-                    badges.push(sk::span_t(cls, format!("{sc:+}")));
+                    badges.push(sk::span_t(
+                        cls,
+                        crate::api::fmt_one(&(crate::api::SignedVal(&(sc)))),
+                    ));
                 }
-                badges.push(sk::span_t("badge mono", format!("{} specs", specs.len())));
+                badges.push(sk::span_t(
+                    "badge mono",
+                    crate::api::fmt_suf(&(specs.len()), " specs"),
+                ));
                 if rename_inc {
                     badges.push(sk::span_t("badge accent", "Rename".to_string()));
                 }
@@ -3977,9 +3952,8 @@ fn render_custom_formats_tab(ctx: ProfilesCtx) -> AnyView {
                         sk::el(
                             "row",
                             vec![
-                                sk::el_s(
-                                    "",
-                                    "min-width:0;flex:1;",
+                                sk::el(
+                                    "mw-0 f-1",
                                     vec![sk::strong_cls("trunc sensitive-text", name)],
                                 ),
                                 sk::el("flex wrap", badges),
@@ -4087,7 +4061,7 @@ fn render_cf_editor_modal(ctx: ProfilesCtx) -> AnyView {
             if f.id.get().trim().is_empty() {
                 "Add Custom Format".to_string()
             } else {
-                format!("Edit Custom Format — {n}")
+                crate::api::fmt_pre("Edit Custom Format — ", &(n))
             }
         },
         || {
@@ -4159,12 +4133,12 @@ fn render_cf_editor_modal(ctx: ProfilesCtx) -> AnyView {
                             sk::btn("btn sm primary", "Apply JSON to Builder", move || {
                                 let raw = f.raw_json.get_untracked();
                                 let k = f.kind.get_untracked();
-                                match serde_json::from_str::<Value>(&raw) {
+                                match crate::json_lite::from_str(&raw) {
                                     Ok(v) => {
                                         f.apply_value(&v, &k, false, true);
                                         ctx.app.toast("ok", "Applied JSON to builder");
                                     }
-                                    Err(e) => ctx.app.toast("danger", format!("Invalid JSON: {e}")),
+                                    Err(e) => ctx.app.toast("danger", crate::api::fmt_pre("Invalid JSON: ", &(e))),
                                 }
                             }),
                         ],
@@ -4252,7 +4226,11 @@ fn render_cf_editor_modal(ctx: ProfilesCtx) -> AnyView {
                             "row",
                             vec![
                                 sk::dyn_v(move || {
-                                    sk::strong_t(format!("Conditions ({})", f.specs.get().len()))
+                                    sk::strong_t(crate::api::fmt_wrap(
+                                        "Conditions (",
+                                        &(f.specs.get().len()),
+                                        ")",
+                                    ))
                                 }),
                                 sk::btn("btn xs primary", "+ Add Condition", move || {
                                     f.specs.update(|list| list.push(CfSpecRow::new_default()));
@@ -4275,7 +4253,7 @@ fn render_cf_editor_modal(ctx: ProfilesCtx) -> AnyView {
                     sk::btn("btn", "Cancel", move || f.open.set(false)),
                     sk::btn("btn primary", "Save Custom Format", move || {
                         let body = if f.json_mode.get_untracked() {
-                            match serde_json::from_str::<Value>(&f.raw_json.get_untracked()) {
+                            match crate::json_lite::from_str(&f.raw_json.get_untracked()) {
                                 Ok(mut v) => {
                                     if let Some(o) = v.as_object_mut() {
                                         o.entry("kind".to_string())
@@ -4283,7 +4261,7 @@ fn render_cf_editor_modal(ctx: ProfilesCtx) -> AnyView {
                                     }
                                     Ok(v)
                                 }
-                                Err(e) => Err(format!("Invalid JSON: {e}")),
+                                Err(e) => Err(crate::api::fmt_pre("Invalid JSON: ", &(e))),
                             }
                         } else {
                             f.to_payload()
@@ -4339,10 +4317,11 @@ fn render_cf_import_modal(ctx: ProfilesCtx) -> AnyView {
                     sk::btn("btn primary", "Import JSON", move || {
                         let raw = ctx.cf_import_txt.get_untracked();
                         let kind = ctx.kind.get_untracked();
-                        let parsed = match serde_json::from_str::<Value>(&raw) {
+                        let parsed = match crate::json_lite::from_str(&raw) {
                             Ok(v) => v,
                             Err(e) => {
-                                ctx.app.toast("danger", format!("Invalid JSON: {e}"));
+                                ctx.app
+                                    .toast("danger", crate::api::fmt_pre("Invalid JSON: ", &(e)));
                                 return;
                             }
                         };
@@ -4372,12 +4351,16 @@ fn render_cf_import_modal(ctx: ProfilesCtx) -> AnyView {
                                 }
                             }
                             if let Some(err) = first_err {
-                                ctx.app
-                                    .toast("danger", format!("Imported {ok_n}; error: {err}"));
+                                ctx.app.toast(
+                                    "danger",
+                                    crate::api::sbuf!("Imported ", ok_n, "; error: ", err),
+                                );
                             } else {
                                 ctx.cf_import_open.set(false);
-                                ctx.app
-                                    .toast("ok", format!("Imported {ok_n} custom format(s)"));
+                                ctx.app.toast(
+                                    "ok",
+                                    crate::api::fmt_wrap("Imported ", &(ok_n), " custom format(s)"),
+                                );
                             }
                             ctx.local_tick.update(|n| *n += 1);
                         });
@@ -4429,7 +4412,7 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                         move || {
                             let n = ctx.qdefs.get().iter().filter(|r| r.dirty.get()).count();
                             if n > 0 {
-                                format!("Save Definitions ({n})")
+                                crate::api::fmt_wrap("Save Definitions (", &(n), ")")
                             } else {
                                 "Save Definitions".to_string()
                             }
@@ -4451,7 +4434,10 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                                 else {
                                     ctx.app.toast(
                                         "warn",
-                                        format!("Invalid Min size for {}", r.quality_name),
+                                        crate::api::fmt_pre(
+                                            "Invalid Min size for ",
+                                            &(r.quality_name),
+                                        ),
                                     );
                                     return;
                                 };
@@ -4460,7 +4446,10 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                                 else {
                                     ctx.app.toast(
                                         "warn",
-                                        format!("Invalid Preferred size for {}", r.quality_name),
+                                        crate::api::fmt_pre(
+                                            "Invalid Preferred size for ",
+                                            &(r.quality_name),
+                                        ),
                                     );
                                     return;
                                 };
@@ -4468,7 +4457,10 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                                 else {
                                     ctx.app.toast(
                                         "warn",
-                                        format!("Invalid Max size for {}", r.quality_name),
+                                        crate::api::fmt_pre(
+                                            "Invalid Max size for ",
+                                            &(r.quality_name),
+                                        ),
                                     );
                                     return;
                                 };
@@ -4479,7 +4471,10 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                                 {
                                     ctx.app.toast(
                                         "warn",
-                                        format!("Invalid size bounds for {}", r.quality_name),
+                                        crate::api::fmt_pre(
+                                            "Invalid size bounds for ",
+                                            &(r.quality_name),
+                                        ),
                                     );
                                     return;
                                 }
@@ -4507,12 +4502,18 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                                     }
                                 }
                                 if let Some(err) = first_err {
-                                    ctx.app
-                                        .toast("danger", format!("Saved {saved}; error: {err}"));
+                                    ctx.app.toast(
+                                        "danger",
+                                        crate::api::sbuf!("Saved ", saved, "; error: ", err),
+                                    );
                                 } else {
                                     ctx.app.toast(
                                         "ok",
-                                        format!("Saved {saved} quality definition(s)"),
+                                        crate::api::fmt_wrap(
+                                            "Saved ",
+                                            &(saved),
+                                            " quality definition(s)",
+                                        ),
                                     );
                                 }
                                 ctx.local_tick.update(|n| *n += 1);
@@ -4530,7 +4531,7 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                     .into_iter()
                     .map(|d| {
                         let res_hint = if d.res > 0 {
-                            format!("{}p · {}", d.res, d.source)
+                            crate::api::sbuf!(d.res, "p · ", d.source)
                         } else {
                             d.source
                         };
@@ -4564,9 +4565,8 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                     })
                     .collect();
 
-                sk::el_s(
-                    "",
-                    "max-height:var(--scroll-md);overflow-y:auto;",
+                sk::el(
+                    "scroll-md ofy-auto",
                     vec![sk::table_view(
                         &[
                             "Quality",
@@ -4609,13 +4609,16 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                         .map(|r| {
                             let id = s_field(&r, &["id"]).to_string();
                             let name = s_field(&r, &["name"]).to_string();
-                            let pj = r.get("profile_json").filter(|v| v.is_object()).unwrap_or(&r);
-                            let enabled = r
-                                .get("enabled")
-                                .and_then(Value::as_bool)
-                                .unwrap_or_else(|| {
-                                    pj.get("enabled").and_then(Value::as_bool).unwrap_or(true)
-                                });
+                            let pj = r
+                                .get("profile_json")
+                                .filter(|v| v.is_object())
+                                .unwrap_or(&r);
+                            let enabled =
+                                r.get("enabled")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or_else(|| {
+                                        pj.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+                                    });
                             let req_n = arr_field(pj, &["required"]).len();
                             let ign_n = arr_field(pj, &["ignored"]).len();
                             let tags_n = arr_field(pj, &["tags"]).len();
@@ -4626,9 +4629,8 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                             sk::el(
                                 "subbox row",
                                 vec![
-                                    sk::el_s(
-                                        "",
-                                        "min-width:0;flex:1;",
+                                    sk::el(
+                                        "mw-0 f-1",
                                         vec![
                                             sk::el(
                                                 "flex wrap",
@@ -4646,7 +4648,14 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                                             ),
                                             sk::div_t(
                                                 "field-hint mono",
-                                                format!("Must contain: {req_n} · Ignored: {ign_n} · Tags: {tags_n}"),
+                                                crate::api::sbuf!(
+                                                    "Must contain: ",
+                                                    req_n,
+                                                    " · Ignored: ",
+                                                    ign_n,
+                                                    " · Tags: ",
+                                                    tags_n
+                                                ),
                                             ),
                                         ],
                                     ),
@@ -4720,24 +4729,32 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                             sk::el(
                                 "subbox row",
                                 vec![
-                                    sk::el_s(
-                                        "",
-                                        "min-width:0;flex:1;",
+                                    sk::el(
+                                        "mw-0 f-1",
                                         vec![
                                             sk::el(
                                                 "flex wrap",
                                                 vec![
                                                     sk::strong_t(name),
-                                                    sk::span_t("badge mono", format!("#{order}")),
+                                                    sk::span_t(
+                                                        "badge mono",
+                                                        crate::api::fmt_pre("#", &(order)),
+                                                    ),
                                                     sk::span_t(
                                                         "badge accent",
-                                                        format!("Prefer {pref}"),
+                                                        crate::api::fmt_pre("Prefer ", &(pref)),
                                                     ),
                                                 ],
                                             ),
                                             sk::div_t(
                                                 "field-hint mono",
-                                                format!("Torrent: {t_mins}m · Usenet: {u_mins}m"),
+                                                crate::api::sbuf!(
+                                                    "Torrent: ",
+                                                    t_mins,
+                                                    "m · Usenet: ",
+                                                    u_mins,
+                                                    "m"
+                                                ),
                                             ),
                                         ],
                                     ),
@@ -4783,7 +4800,7 @@ fn render_release_editor_modal(ctx: ProfilesCtx) -> AnyView {
             if f.id.get().trim().is_empty() {
                 "Add Release Profile".to_string()
             } else {
-                format!("Edit Release Profile — {n}")
+                crate::api::fmt_pre("Edit Release Profile — ", &(n))
             }
         },
         String::new,
@@ -4921,7 +4938,7 @@ fn render_release_editor_modal(ctx: ProfilesCtx) -> AnyView {
                         let ep = if is_new {
                             "/api/v1/profiles/release".to_string()
                         } else {
-                            format!("/api/v1/profiles/release/{}", url_encode(&id))
+                            crate::api::fmt_pre("/api/v1/profiles/release/", &(url_encode(&id)))
                         };
                         save_modal_req(ctx, f.open, !is_new, ep, body, "Release profile saved");
                     }),
@@ -4942,7 +4959,7 @@ fn render_delay_editor_modal(ctx: ProfilesCtx) -> AnyView {
             if f.id.get().trim().is_empty() {
                 "Add Delay Profile".to_string()
             } else {
-                format!("Edit Delay Profile — {n}")
+                crate::api::fmt_pre("Edit Delay Profile — ", &(n))
             }
         },
         String::new,
@@ -5077,7 +5094,7 @@ fn render_delay_editor_modal(ctx: ProfilesCtx) -> AnyView {
                         let ep = if is_new {
                             "/api/v1/profiles/delay".to_string()
                         } else {
-                            format!("/api/v1/profiles/delay/{}", url_encode(&id))
+                            crate::api::fmt_pre("/api/v1/profiles/delay/", &(url_encode(&id)))
                         };
                         save_modal_req(ctx, f.open, !is_new, ep, body, "Delay profile saved");
                     }),
@@ -5098,9 +5115,8 @@ fn naming_field_box(
     sk::el(
         "field",
         vec![
-            sk::el_s(
-                "row",
-                "gap:6px;",
+            sk::el(
+                "row g-6",
                 vec![
                     field_label(label),
                     sk::dyn_v(move || {
@@ -5159,7 +5175,12 @@ fn render_naming_tab(ctx: ProfilesCtx) -> AnyView {
                     let k = ctx.kind.get_untracked();
                     let body = nf.to_preview_json(&k);
                     spawn_local(async move {
-                        match api_post(&format!("/api/v1/naming/{k}/preview"), body).await {
+                        match api_post(
+                            &crate::api::fmt_wrap("/api/v1/naming/", &(k), "/preview"),
+                            body,
+                        )
+                        .await
+                        {
                             Ok(v) => ctx.naming_preview.set(v),
                             Err(e) => ctx.app.toast("danger", e.to_string()),
                         }
@@ -5169,9 +5190,9 @@ fn render_naming_tab(ctx: ProfilesCtx) -> AnyView {
                     let k = ctx.kind.get_untracked();
                     let body = nf.to_canonical_json(&k);
                     ctx.naming_raw
-                        .set(serde_json::to_string_pretty(&body).unwrap_or_default());
+                        .set(crate::json_lite::to_string_pretty(&body).unwrap_or_default());
                     spawn_local(async move {
-                        match api_put(&format!("/api/v1/naming/{k}"), body).await {
+                        match api_put(&crate::api::fmt_pre("/api/v1/naming/", &(k)), body).await {
                             Ok(_) => ctx.app.toast("ok", "Media naming saved"),
                             Err(e) => ctx.app.toast("danger", e.to_string()),
                         }
@@ -5365,9 +5386,8 @@ fn render_naming_tab(ctx: ProfilesCtx) -> AnyView {
         let raw_details = details_box(
             "debug-raw",
             "Advanced Raw JSON",
-            sk::el_s(
-                "stack",
-                "margin-top:8px;",
+            sk::el(
+                "stack mt-8",
                 vec![
                     sk::textarea_sig("8", "mono", "{}", ctx.naming_raw),
                     sk::el(
@@ -5376,22 +5396,28 @@ fn render_naming_tab(ctx: ProfilesCtx) -> AnyView {
                             sk::btn("btn xs", "Load Into Form", move || {
                                 let raw = ctx.naming_raw.get_untracked();
                                 let k = ctx.kind.get_untracked();
-                                match serde_json::from_str::<Value>(&raw) {
+                                match crate::json_lite::from_str(&raw) {
                                     Ok(v) => {
                                         nf.apply_value(&v, &k);
                                         ctx.app.toast("ok", "Applied JSON to naming form");
                                     }
-                                    Err(e) => ctx.app.toast("danger", format!("Invalid JSON: {e}")),
+                                    Err(e) => ctx.app.toast(
+                                        "danger",
+                                        crate::api::fmt_pre("Invalid JSON: ", &(e)),
+                                    ),
                                 }
                             }),
                             sk::btn("btn xs primary", "Save Raw JSON", move || {
                                 let raw = ctx.naming_raw.get_untracked();
                                 let k = ctx.kind.get_untracked();
-                                match serde_json::from_str::<Value>(&raw) {
+                                match crate::json_lite::from_str(&raw) {
                                     Ok(body) => {
                                         spawn_local(async move {
-                                            match api_put(&format!("/api/v1/naming/{k}"), body)
-                                                .await
+                                            match api_put(
+                                                &crate::api::fmt_pre("/api/v1/naming/", &(k)),
+                                                body,
+                                            )
+                                            .await
                                             {
                                                 Ok(v) => {
                                                     nf.apply_value(&v, &k);
@@ -5401,7 +5427,10 @@ fn render_naming_tab(ctx: ProfilesCtx) -> AnyView {
                                             }
                                         });
                                     }
-                                    Err(e) => ctx.app.toast("danger", format!("Invalid JSON: {e}")),
+                                    Err(e) => ctx.app.toast(
+                                        "danger",
+                                        crate::api::fmt_pre("Invalid JSON: ", &(e)),
+                                    ),
                                 }
                             }),
                         ],
@@ -5471,7 +5500,7 @@ fn render_import_lists_tab(ctx: ProfilesCtx) -> AnyView {
                     let synced_lbl = if synced_raw.is_empty() {
                         "Never synced".to_string()
                     } else {
-                        format!("Synced {rel_age}")
+                        crate::api::fmt_pre("Synced ", &(rel_age))
                     };
 
                     let id_sync = id.clone();
@@ -5483,9 +5512,8 @@ fn render_import_lists_tab(ctx: ProfilesCtx) -> AnyView {
                     let mut children = vec![sk::el(
                         "row",
                         vec![
-                            sk::el_s(
-                                "",
-                                "min-width:0;flex:1;",
+                            sk::el(
+                                "mw-0 f-1",
                                 vec![
                                     sk::el(
                                         "flex wrap",
@@ -5498,7 +5526,7 @@ fn render_import_lists_tab(ctx: ProfilesCtx) -> AnyView {
                                     div_title(
                                         "field-hint trunc sensitive-text",
                                         tip,
-                                        format!("{qp} · {root} · {synced_lbl}"),
+                                        crate::api::sbuf!(qp, " · ", root, " · ", synced_lbl),
                                     ),
                                 ],
                             ),
@@ -5535,7 +5563,11 @@ fn render_import_lists_tab(ctx: ProfilesCtx) -> AnyView {
                                 let lid = id_sync.clone();
                                 spawn_local(async move {
                                     match api_post(
-                                        &format!("/api/v1/import-lists/{}/sync", url_encode(&lid)),
+                                        &crate::api::fmt_wrap(
+                                            "/api/v1/import-lists/",
+                                            &(url_encode(&lid)),
+                                            "/sync",
+                                        ),
                                         json!({}),
                                     )
                                     .await
@@ -5546,8 +5578,12 @@ fn render_import_lists_tab(ctx: ProfilesCtx) -> AnyView {
                                             let added = i_field(&v, &["added_count"]);
                                             ctx.app.toast(
                                                 "ok",
-                                                format!(
-                                                    "List synced: {fetched} fetched, {added} added"
+                                                crate::api::sbuf!(
+                                                    "List synced: ",
+                                                    fetched,
+                                                    " fetched, ",
+                                                    added,
+                                                    " added"
                                                 ),
                                             );
                                             ctx.local_tick.update(|n| *n += 1);
@@ -5588,11 +5624,23 @@ fn render_import_lists_tab(ctx: ProfilesCtx) -> AnyView {
                 vec![
                     sk::span_t(
                         "sensitive-text",
-                        format!(
-                            "Last sync '{lname}': {fetched} fetched · {added} added · {skip} existing · {excl} excluded"
+                        crate::api::sbuf!(
+                            "Last sync '",
+                            lname,
+                            "': ",
+                            fetched,
+                            " fetched · ",
+                            added,
+                            " added · ",
+                            skip,
+                            " existing · ",
+                            excl,
+                            " excluded"
                         ),
                     ),
-                    sk::btn("btn xs", "Dismiss", move || ctx.list_sync_report.set(Value::Null)),
+                    sk::btn("btn xs", "Dismiss", move || {
+                        ctx.list_sync_report.set(Value::Null)
+                    }),
                 ],
             )
         };
@@ -5612,7 +5660,7 @@ fn render_import_list_editor_modal(ctx: ProfilesCtx) -> AnyView {
             if f.id.get().trim().is_empty() {
                 "Add Import List".to_string()
             } else {
-                format!("Edit Import List — {n}")
+                crate::api::fmt_pre("Edit Import List — ", &(n))
             }
         },
         String::new,
@@ -5769,7 +5817,10 @@ fn render_import_list_editor_modal(ctx: ProfilesCtx) -> AnyView {
                                 let ep = if is_new {
                                     "/api/v1/import-lists".to_string()
                                 } else {
-                                    format!("/api/v1/import-lists/{}", url_encode(&existing_id))
+                                    crate::api::fmt_pre(
+                                        "/api/v1/import-lists/",
+                                        &(url_encode(&existing_id)),
+                                    )
                                 };
                                 save_modal_req(ctx, f.open, !is_new, ep, body, "Import list saved");
                             }
@@ -5823,9 +5874,8 @@ fn render_trash_sync_modal(ctx: ProfilesCtx) -> AnyView {
                             sk::el(
                                 "subbox row",
                                 vec![
-                                    sk::el_s(
-                                        "",
-                                        "min-width:0;flex:1;",
+                                    sk::el(
+                                        "mw-0 f-1",
                                         vec![
                                             sk::el(
                                                 "flex wrap",
@@ -5835,16 +5885,25 @@ fn render_trash_sync_modal(ctx: ProfilesCtx) -> AnyView {
                                                     sk::span_t("badge mono", tkind),
                                                     sk::span_t(
                                                         "badge mono",
-                                                        format!("{cf_cnt} CFs"),
+                                                        crate::api::fmt_suf(&(cf_cnt), " CFs"),
                                                     ),
                                                 ],
                                             ),
                                             sk::div_t(
                                                 "field-hint mono",
                                                 if synced_rev.is_empty() {
-                                                    format!("Revision {rev} · Not yet synced")
+                                                    crate::api::fmt_wrap(
+                                                        "Revision ",
+                                                        &(rev),
+                                                        " · Not yet synced",
+                                                    )
                                                 } else {
-                                                    format!("Target {rev} · Synced {synced_rev}")
+                                                    crate::api::sbuf!(
+                                                        "Target ",
+                                                        rev,
+                                                        " · Synced ",
+                                                        synced_rev
+                                                    )
                                                 },
                                             ),
                                         ],
@@ -5892,13 +5951,13 @@ fn render_trash_sync_modal(ctx: ProfilesCtx) -> AnyView {
                     let dry = b_field(&res_val, &["dry_run"]);
                     let applied = b_field(&res_val, &["applied"]);
                     let banner_txt = if !summary.is_empty() {
-                        format!("{pname}: {summary}")
+                        crate::api::sbuf!(pname, ": ", summary)
                     } else if applied {
-                        format!("{pname}: policy applied")
+                        crate::api::fmt_suf(&(pname), ": policy applied")
                     } else if dry {
-                        format!("{pname}: dry-run preview complete")
+                        crate::api::fmt_suf(&(pname), ": dry-run preview complete")
                     } else {
-                        format!("{pname}: sync completed")
+                        crate::api::fmt_suf(&(pname), ": sync completed")
                     };
                     sk::el(
                         "subbox stack",
@@ -5944,8 +6003,10 @@ fn render_yaml_import_modal(ctx: ProfilesCtx) -> AnyView {
                 }
                 let cfgs = arr_field(&res_val, &["imported_configs"]).len();
                 let warns = arr_field(&res_val, &["warnings"]);
-                let mut kids = vec![sk::strong_t(format!(
-                    "Parsed {cfgs} policy configuration(s)"
+                let mut kids = vec![sk::strong_t(crate::api::fmt_wrap(
+                    "Parsed ",
+                    &(cfgs),
+                    " policy configuration(s)",
                 ))];
                 if !warns.is_empty() {
                     let w_txt: String = warns
@@ -6002,7 +6063,13 @@ fn render_delete_confirm_modal(ctx: ProfilesCtx) -> AnyView {
             "banner warn",
             vec![sk::span_t(
                 "sensitive-text",
-                format!("Permanent removal of {kind_label} '{}'.", target.label),
+                crate::api::sbuf!(
+                    "Permanent removal of ",
+                    kind_label,
+                    " '",
+                    target.label,
+                    "'."
+                ),
             )],
         )];
 
@@ -6054,26 +6121,33 @@ fn render_delete_confirm_modal(ctx: ProfilesCtx) -> AnyView {
                         let ep = match cur.kind {
                             DeleteKind::QualityProfile => {
                                 if reassign.trim().is_empty() {
-                                    format!("/api/v1/profiles/quality/{}", url_encode(&cur.id))
+                                    crate::api::fmt_pre(
+                                        "/api/v1/profiles/quality/",
+                                        &(url_encode(&cur.id)),
+                                    )
                                 } else {
-                                    format!(
-                                        "/api/v1/profiles/quality/{}?reassign_to={}",
+                                    crate::api::sbuf!(
+                                        "/api/v1/profiles/quality/",
                                         url_encode(&cur.id),
+                                        "?reassign_to=",
                                         url_encode(reassign.trim())
                                     )
                                 }
                             }
-                            DeleteKind::CustomFormat => {
-                                format!("/api/v1/profiles/custom-formats/{}", url_encode(&cur.id))
-                            }
-                            DeleteKind::ReleaseProfile => {
-                                format!("/api/v1/profiles/release/{}", url_encode(&cur.id))
-                            }
-                            DeleteKind::DelayProfile => {
-                                format!("/api/v1/profiles/delay/{}", url_encode(&cur.id))
-                            }
+                            DeleteKind::CustomFormat => crate::api::fmt_pre(
+                                "/api/v1/profiles/custom-formats/",
+                                &(url_encode(&cur.id)),
+                            ),
+                            DeleteKind::ReleaseProfile => crate::api::fmt_pre(
+                                "/api/v1/profiles/release/",
+                                &(url_encode(&cur.id)),
+                            ),
+                            DeleteKind::DelayProfile => crate::api::fmt_pre(
+                                "/api/v1/profiles/delay/",
+                                &(url_encode(&cur.id)),
+                            ),
                             DeleteKind::ImportList => {
-                                format!("/api/v1/import-lists/{}", url_encode(&cur.id))
+                                crate::api::fmt_pre("/api/v1/import-lists/", &(url_encode(&cur.id)))
                             }
                         };
                         ctx.delete_busy.set(true);
@@ -6084,7 +6158,10 @@ fn render_delete_confirm_modal(ctx: ProfilesCtx) -> AnyView {
                             match res {
                                 Ok(_) => {
                                     ctx.delete_target.set(None);
-                                    ctx.app.toast("ok", format!("{kind_label} deleted"));
+                                    ctx.app.toast(
+                                        "ok",
+                                        crate::api::fmt_suf(&(kind_label), " deleted"),
+                                    );
                                     ctx.local_tick.update(|n| *n += 1);
                                 }
                                 Err(e) => ctx.delete_err.set(e.to_string()),
@@ -6098,7 +6175,7 @@ fn render_delete_confirm_modal(ctx: ProfilesCtx) -> AnyView {
         modal_shell(
             "backdrop confirm-layer",
             "modal-card narrow",
-            format!("Delete {kind_label}"),
+            crate::api::fmt_pre("Delete ", &(kind_label)),
             String::new(),
             Box::new(move || ctx.delete_target.set(None)),
             sk::el("stack", kids),
@@ -6152,14 +6229,20 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
             if running {
                 match api_get("/api/v1/subtitles/profiles").await {
                     Ok(v) => profiles.set(arr_field(&v, &["profiles", "items"]).to_vec()),
-                    Err(e) => app.toast("danger", format!("Subtitle profiles load failed: {e}")),
+                    Err(e) => app.toast(
+                        "danger",
+                        crate::api::fmt_pre("Subtitle profiles load failed: ", &(e)),
+                    ),
                 }
             } else {
                 profiles.set(Vec::new());
             }
             match api_get("/api/v1/subtitles/providers").await {
                 Ok(v) => providers.set(arr_field(&v, &["providers", "items"]).to_vec()),
-                Err(e) => app.toast("danger", format!("Subtitle providers load failed: {e}")),
+                Err(e) => app.toast(
+                    "danger",
+                    crate::api::fmt_pre("Subtitle providers load failed: ", &(e)),
+                ),
             }
         });
     });
@@ -6226,7 +6309,7 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
             Some(id) => spawn_mutation(
                 app,
                 "PUT",
-                format!("/api/v1/subtitles/profiles/{}", url_encode(&id)),
+                crate::api::fmt_pre("/api/v1/subtitles/profiles/", &(url_encode(&id))),
                 Some(body),
                 "Subtitle profile saved",
                 Some(local_tick),
@@ -6242,11 +6325,11 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
         }
     };
 
-    let editor = k::div(
+    let editor = sk::el(
         "subbox stack",
         vec![
-            k::dyn_v(Box::new(move || {
-                k::div_text(
+            sk::dyn_v_boxed(Box::new(move || {
+                sk::div_t(
                     "field-label",
                     if edit_base.get().is_some() {
                         "Edit Subtitle Profile".to_string()
@@ -6255,74 +6338,92 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                     },
                 )
             })),
-            k::div(
+            sk::el(
                 "two-col",
                 vec![
-                    k::input("Name", "text", "English + Spanish", p_name),
-                    k::input("Languages (CSV ISO-639)", "text", "en, es, fr", p_langs),
+                    sk::field_input_ty("Name", "text", "English + Spanish", p_name),
+                    sk::field_input_ty("Languages (CSV ISO-639)", "text", "en, es, fr", p_langs),
                 ],
             ),
-            k::div(
+            sk::el(
                 "two-col",
                 vec![
-                    k::input("Cutoff Language (optional)", "text", "en", p_cutoff),
-                    k::div(
+                    sk::field_input_ty("Cutoff Language (optional)", "text", "en", p_cutoff),
+                    sk::el(
                         "two-col",
                         vec![
-                            k::input("Min EP %", "number", "70", p_min_ep),
-                            k::input("Min MV %", "number", "75", p_min_mv),
+                            sk::field_input_ty("Min EP %", "number", "70", p_min_ep),
+                            sk::field_input_ty("Min MV %", "number", "75", p_min_mv),
                         ],
                     ),
                 ],
             ),
-            k::div(
+            sk::el(
                 "flex wrap",
                 vec![
-                    k::check("Default", p_default),
-                    k::check("Forced only", p_forced),
-                    k::check("Include HI", p_hi),
-                    k::check("Upgrades", p_upgrade),
-                    k::check("Auto-Sync", p_sync),
+                    sk::checkbox_row("check-row", "Default", p_default),
+                    sk::checkbox_row("check-row", "Forced only", p_forced),
+                    sk::checkbox_row("check-row", "Include HI", p_hi),
+                    sk::checkbox_row("check-row", "Upgrades", p_upgrade),
+                    sk::checkbox_row("check-row", "Auto-Sync", p_sync),
                 ],
             ),
-            k::div(
+            sk::el(
                 "flex",
                 vec![
-                    k::btn_dis(
+                    sk::btn_dis_fn(
                         "btn sm primary",
                         "Save Profile",
                         Box::new(move || !app.is_module_running("media-subtitles")),
                         "",
                         Box::new(save_profile),
                     ),
-                    k::show_if(
+                    sk::show_if_boxed(
                         Box::new(move || edit_base.get().is_some()),
-                        Box::new(move || k::btn("btn sm", "Cancel", Box::new(reset_form))),
+                        Box::new(move || {
+                            sk::btn_boxed(
+                                "btn sm",
+                                "Cancel".to_string(),
+                                false,
+                                Box::new(reset_form),
+                            )
+                        }),
                     ),
                 ],
             ),
         ],
     );
 
-    let profiles_card = k::div(
+    let profiles_card = sk::el(
         "card",
         vec![
-            k::div(
+            sk::el(
                 "card-head",
                 vec![
-                    k::dyn_v(Box::new(move || {
-                        k::div_text(
+                    sk::dyn_v_boxed(Box::new(move || {
+                        sk::div_t(
                             "card-title",
-                            format!("Subtitle Language Profiles ({})", profiles.get().len()),
+                            crate::api::fmt_wrap(
+                                "Subtitle Language Profiles (",
+                                &(profiles.get().len()),
+                                ")",
+                            ),
                         )
                     })),
-                    k::show_if(
+                    sk::show_if_boxed(
                         Box::new(move || edit_base.get().is_some()),
-                        Box::new(move || k::btn("btn xs", "+ New Profile", Box::new(reset_form))),
+                        Box::new(move || {
+                            sk::btn_boxed(
+                                "btn xs",
+                                "+ New Profile".to_string(),
+                                false,
+                                Box::new(reset_form),
+                            )
+                        }),
                     ),
                 ],
             ),
-            k::dyn_v(Box::new(move || {
+            sk::dyn_v_boxed(Box::new(move || {
                 let list = profiles.get();
                 if list.is_empty() {
                     return sk::empty_state("No subtitle language profiles yet", "");
@@ -6339,25 +6440,28 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                             .filter(|s| !s.is_empty())
                             .collect::<Vec<_>>()
                             .join(", ");
-                        let score_hint = format!(
-                            "Min score EP {}% / MV {}%",
+                        let score_hint = crate::api::sbuf!(
+                            "Min score EP ",
                             i_field(&p, &["min_score_episode"]),
-                            i_field(&p, &["min_score_movie"])
+                            "% / MV ",
+                            i_field(&p, &["min_score_movie"]),
+                            "%"
                         );
                         let p_for_edit = p;
                         let id_del = id;
                         let langs_e = langs_str.clone();
-                        let mut tags = vec![k::strong(name)];
+                        let mut tags = vec![sk::strong_t(name)];
                         if is_def {
-                            tags.push(k::span("badge accent", "Default".to_string()));
+                            tags.push(sk::span_t("badge accent", "Default".to_string()));
                         }
-                        tags.push(k::span("badge mono", langs_str));
-                        let acts = k::div(
+                        tags.push(sk::span_t("badge mono", langs_str));
+                        let acts = sk::el(
                             "flex",
                             vec![
-                                k::btn(
+                                sk::btn_boxed(
                                     "btn xs",
-                                    "Edit",
+                                    "Edit".to_string(),
+                                    false,
                                     Box::new(move || {
                                         let pf = &p_for_edit;
                                         edit_base.set(Some(pf.clone()));
@@ -6378,7 +6482,7 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                         p_sync.set(b_field(pf, &["auto_sync_enabled"]));
                                     }),
                                 ),
-                                k::btn_dis(
+                                sk::btn_dis_fn(
                                     "btn xs danger",
                                     "Delete",
                                     Box::new(move || !app.is_module_running("media-subtitles")),
@@ -6387,9 +6491,9 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                         spawn_mutation(
                                             app,
                                             "DELETE",
-                                            format!(
-                                                "/api/v1/subtitles/profiles/{}",
-                                                url_encode(&id_del)
+                                            crate::api::fmt_pre(
+                                                "/api/v1/subtitles/profiles/",
+                                                &(url_encode(&id_del)),
                                             ),
                                             None,
                                             "Subtitle profile deleted",
@@ -6399,14 +6503,14 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                 ),
                             ],
                         );
-                        k::div(
+                        sk::el(
                             "subbox row",
                             vec![
-                                k::div(
+                                sk::el(
                                     "",
                                     vec![
-                                        k::div("flex wrap", tags),
-                                        k::div_text("field-hint mono", score_hint),
+                                        sk::el("flex wrap", tags),
+                                        sk::div_t("field-hint mono", score_hint),
                                     ],
                                 ),
                                 acts,
@@ -6414,17 +6518,17 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                         )
                     })
                     .collect();
-                k::div("stack", rows)
+                sk::el("stack", rows)
             })),
             editor,
         ],
     );
 
-    let providers_card = k::div(
+    let providers_card = sk::el(
         "card",
         vec![
-            k::div_text("card-title", "Subtitle Providers".to_string()),
-            k::dyn_v(Box::new(move || {
+            sk::div_t("card-title", "Subtitle Providers".to_string()),
+            sk::dyn_v_boxed(Box::new(move || {
                 let mut items: Vec<AnyView> = providers
                     .get()
                     .into_iter()
@@ -6437,14 +6541,18 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                         let pid_tog = pid.clone();
                         let pid_tst = pid.clone();
                         let pid_cfg = pid.clone();
-                        let mut acts = vec![k::btn(
+                        let mut acts = vec![sk::btn_boxed(
                             "btn xs",
-                            if enabled { "Disable" } else { "Enable" },
+                            if enabled { "Disable" } else { "Enable" }.to_string(),
+                            false,
                             Box::new(move || {
                                 spawn_mutation(
                                     app,
                                     "PATCH",
-                                    format!("/api/v1/subtitles/providers/{}", url_encode(&pid_tog)),
+                                    crate::api::fmt_pre(
+                                        "/api/v1/subtitles/providers/",
+                                        &(url_encode(&pid_tog)),
+                                    ),
                                     Some(json!({ "enabled": !enabled })),
                                     if enabled {
                                         "Provider disabled"
@@ -6456,9 +6564,10 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                             }),
                         )];
                         if needs_creds {
-                            acts.push(k::btn(
+                            acts.push(sk::btn_boxed(
                                 "btn xs",
-                                "Configure",
+                                "Configure".to_string(),
+                                false,
                                 Box::new(move || {
                                     prov_key.set(String::new());
                                     prov_user.set(String::new());
@@ -6467,7 +6576,7 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                 }),
                             ));
                         }
-                        acts.push(k::btn_dis(
+                        acts.push(sk::btn_dis_fn(
                             "btn xs primary",
                             "Test",
                             Box::new(move || !app.is_module_running("media-subtitles")),
@@ -6476,9 +6585,10 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                 let p = pid_tst.clone();
                                 spawn_local(async move {
                                     match api_post(
-                                        &format!(
-                                            "/api/v1/subtitles/providers/{}/test",
-                                            url_encode(&p)
+                                        &crate::api::fmt_wrap(
+                                            "/api/v1/subtitles/providers/",
+                                            &(url_encode(&p)),
+                                            "/test",
                                         ),
                                         json!({}),
                                     )
@@ -6486,10 +6596,13 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                     {
                                         Ok(v) if b_field(&v, &["ok"]) => app.toast(
                                             "ok",
-                                            format!(
-                                                "{p} OK ({} results in {} ms)",
+                                            crate::api::sbuf!(
+                                                p,
+                                                " OK (",
                                                 i_field(&v, &["results_count"]),
-                                                i_field(&v, &["latency_ms"])
+                                                " results in ",
+                                                i_field(&v, &["latency_ms"]),
+                                                " ms)"
                                             ),
                                         ),
                                         Ok(v) => {
@@ -6497,9 +6610,9 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                             app.toast(
                                                 "danger",
                                                 if err.is_empty() {
-                                                    format!("{p} probe failed")
+                                                    crate::api::fmt_suf(&(p), " probe failed")
                                                 } else {
-                                                    format!("{p}: {err}")
+                                                    crate::api::sbuf!(p, ": ", err)
                                                 },
                                             );
                                         }
@@ -6508,17 +6621,17 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                 });
                             }),
                         ));
-                        let left = k::div(
+                        let left = sk::el(
                             "",
                             vec![
-                                k::div(
+                                sk::el(
                                     "flex wrap",
-                                    vec![k::strong(pname), k::span("badge mono", pid)],
+                                    vec![sk::strong_t(pname), sk::span_t("badge mono", pid)],
                                 ),
-                                k::div(
+                                sk::el(
                                     "flex wrap",
                                     vec![
-                                        k::span(
+                                        sk::span_t(
                                             if enabled { "badge ok" } else { "badge info" },
                                             if enabled {
                                                 "Enabled".to_string()
@@ -6526,7 +6639,7 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                                 "Disabled".to_string()
                                             },
                                         ),
-                                        k::span(
+                                        sk::span_t(
                                             if configured { "badge ok" } else { "badge warn" },
                                             if configured {
                                                 "Configured".to_string()
@@ -6538,7 +6651,7 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                 ),
                             ],
                         );
-                        k::div("subbox row", vec![left, k::div("flex wrap", acts)])
+                        sk::el("subbox row", vec![left, sk::el("flex wrap", acts)])
                     })
                     .collect();
 
@@ -6546,30 +6659,50 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                     let is_os = pid == "opensubtitles";
                     let pid_save = pid.clone();
                     let mut fields = vec![
-                        k::div(
+                        sk::el(
                             "card-head",
                             vec![
-                                k::div_text(
+                                sk::div_t(
                                     "field-label",
-                                    format!("Configure {pid} Credentials (Vault write-only)"),
+                                    crate::api::fmt_wrap(
+                                        "Configure ",
+                                        &(pid),
+                                        " Credentials (Vault write-only)",
+                                    ),
                                 ),
-                                k::btn("btn xs", "Close", Box::new(move || cfg_prov.set(None))),
+                                sk::btn_boxed(
+                                    "btn xs",
+                                    "Close".to_string(),
+                                    false,
+                                    Box::new(move || cfg_prov.set(None)),
+                                ),
                             ],
                         ),
-                        k::input("", "password", "API Key (leave blank to keep)", prov_key),
+                        sk::field_input_ty(
+                            "",
+                            "password",
+                            "API Key (leave blank to keep)",
+                            prov_key,
+                        ),
                     ];
                     if is_os {
-                        fields.push(k::div(
+                        fields.push(sk::el(
                             "two-col",
                             vec![
-                                k::input("", "text", "OpenSubtitles Username", prov_user),
-                                k::input("", "password", "OpenSubtitles Password", prov_pass),
+                                sk::field_input_ty("", "text", "OpenSubtitles Username", prov_user),
+                                sk::field_input_ty(
+                                    "",
+                                    "password",
+                                    "OpenSubtitles Password",
+                                    prov_pass,
+                                ),
                             ],
                         ));
                     }
-                    fields.push(k::btn(
+                    fields.push(sk::btn_boxed(
                         "btn sm primary",
-                        "Save Credentials",
+                        "Save Credentials".to_string(),
+                        false,
                         Box::new(move || {
                             let mut body = json!({ "enabled": cur_enabled });
                             if let Some(o) = body.as_object_mut() {
@@ -6595,29 +6728,32 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                             spawn_mutation(
                                 app,
                                 "PATCH",
-                                format!("/api/v1/subtitles/providers/{}", url_encode(&pid_save)),
+                                crate::api::fmt_pre(
+                                    "/api/v1/subtitles/providers/",
+                                    &(url_encode(&pid_save)),
+                                ),
                                 Some(body),
                                 "Provider credentials saved",
                                 Some(local_tick),
                             );
                         }),
                     ));
-                    items.push(k::div("subbox stack", fields));
+                    items.push(sk::el("subbox stack", fields));
                 }
-                k::div("stack", items)
+                sk::el("stack", items)
             })),
         ],
     );
 
-    k::div(
+    sk::el(
         "stack",
         vec![
-            k::show_if(
+            sk::show_if_boxed(
                 Box::new(move || !app.is_module_running("media-subtitles")),
                 Box::new(|| {
-                    k::div(
+                    sk::el(
                         "banner warn",
-                        vec![k::span(
+                        vec![sk::span_t(
                             "",
                             "Subtitles module is disabled. Enable media-subtitles in Settings -> Setup."
                                 .to_string(),
@@ -6625,7 +6761,7 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                     )
                 }),
             ),
-            k::div("two-col", vec![profiles_card, providers_card]),
+            sk::el("two-col", vec![profiles_card, providers_card]),
         ],
     )
 }

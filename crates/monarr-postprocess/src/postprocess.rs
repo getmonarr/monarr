@@ -26,10 +26,35 @@ use monarr_kernel::{AdmissionKind, ContainerMemoryBudget, SharedAdmissionControl
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
+
+static SYNC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn create_unique_sync_temp_path(sidecar_path: &Path) -> Result<PathBuf> {
+    let parent = sidecar_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| MonarrError::Parse("sidecar path missing parent directory".into()))?;
+    let stem = sidecar_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("subtitle");
+    let pid = std::process::id();
+    let seq = SYNC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nonce = uuid::Uuid::new_v4().simple();
+    let tmp_path = parent.join(format!(".{stem}.sync.{pid}.{seq}.{nonce}.tmp.srt"));
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_path)?;
+    Ok(tmp_path)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -543,7 +568,7 @@ impl SubtitleSyncEngine {
         is_alass: bool,
     ) -> Result<i64> {
         let _permit = self.admission.acquire_subtitle_transcode().await?;
-        let tmp_out = sidecar_path.with_extension("sync.tmp.srt");
+        let tmp_out = create_unique_sync_temp_path(sidecar_path)?;
 
         let mut cmd = Command::new(bin);
         if is_alass {
@@ -2630,5 +2655,24 @@ Copy that, standing by.
         assert!(pst.backoff_until.is_none());
 
         srv.abort();
+    }
+
+    #[test]
+    fn sync_temp_path_is_unique_and_created_exclusively() {
+        let dir = tempfile::tempdir().unwrap();
+        let sc = dir.path().join("Movie.2025.en.srt");
+        let t1 = create_unique_sync_temp_path(&sc).unwrap();
+        let t2 = create_unique_sync_temp_path(&sc).unwrap();
+        assert_ne!(t1, t2);
+        assert!(t1.exists());
+        assert!(t2.exists());
+        assert!(t1
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".tmp.srt"));
+        assert_eq!(t1.parent(), Some(dir.path()));
+        let _ = std::fs::remove_file(t1);
+        let _ = std::fs::remove_file(t2);
     }
 }

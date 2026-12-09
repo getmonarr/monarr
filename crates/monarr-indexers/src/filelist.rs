@@ -118,13 +118,16 @@ impl FileListAdapter {
             });
         }
 
-        let json: Value = resp.json().await.map_err(|e| MonarrError::Indexer {
-            indexer: "filelist".to_string(),
-            message: scrub_secrets(
-                &format!("FileList verification JSON parse failed: {e}"),
-                &[user, key],
-            ),
-        })?;
+        let json: Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: "filelist".to_string(),
+                    message: scrub_secrets(
+                        &format!("FileList verification JSON parse failed: {e}"),
+                        &[user, key],
+                    ),
+                })?;
 
         if let Some(err_msg) = json.get("error").and_then(|v| v.as_str()) {
             return Err(MonarrError::Indexer {
@@ -336,10 +339,13 @@ impl IndexerClient for FileListAdapter {
             });
         }
 
-        let json: Value = resp.json().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: scrub_secrets(&format!("FileList JSON parse failed: {e}"), &secrets),
-        })?;
+        let json: Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: scrub_secrets(&format!("FileList JSON parse failed: {e}"), &secrets),
+                })?;
 
         Self::parse_filelist_json(&self.cfg.id, &self.cfg.name, &json, &secrets)
     }

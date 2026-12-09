@@ -113,13 +113,16 @@ impl HdbitsAdapter {
             });
         }
 
-        let json: Value = resp.json().await.map_err(|e| MonarrError::Indexer {
-            indexer: "hdbits".to_string(),
-            message: scrub_secrets(
-                &format!("HDBits verification JSON parse failed: {e}"),
-                &[user, key],
-            ),
-        })?;
+        let json: Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: "hdbits".to_string(),
+                    message: scrub_secrets(
+                        &format!("HDBits verification JSON parse failed: {e}"),
+                        &[user, key],
+                    ),
+                })?;
 
         let status = json.get("status").and_then(|v| v.as_i64()).unwrap_or(-1);
         if status != 0 {
@@ -358,13 +361,16 @@ impl IndexerClient for HdbitsAdapter {
             });
         }
 
-        let json: Value = resp.json().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: scrub_secrets(
-                &format!("HDBits JSON parse failed: {e}"),
-                &[username, passkey],
-            ),
-        })?;
+        let json: Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: scrub_secrets(
+                        &format!("HDBits JSON parse failed: {e}"),
+                        &[username, passkey],
+                    ),
+                })?;
 
         Self::parse_hdbits_json(&self.cfg.id, &self.cfg.name, base, passkey, &json)
     }

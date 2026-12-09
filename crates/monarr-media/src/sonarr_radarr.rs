@@ -2350,8 +2350,7 @@ impl MediaManager {
             .await;
         let custom_formats = self.load_custom_formats_for(item.kind).await;
         let mediainfo = if item.kind == MediaKind::Tv {
-            let ffprobe_bin = self.media_cfg().ffprobe_bin;
-            crate::tv_automation::probe_mediainfo_file(source_path, &ffprobe_bin, None)
+            self.probe_mediainfo_with_manager_admission(source_path)
                 .await
                 .ok()
         } else {
@@ -2523,17 +2522,45 @@ impl MediaManager {
                     .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
             });
             if nlink <= 1 && !hnr_locked {
-                if old_f.path.exists() {
-                    let _ = tokio::fs::remove_file(&old_f.path).await;
+                let unlinked = match tokio::fs::remove_file(&old_f.path).await {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(e) => {
+                        tracing::warn!(
+                            media_file_id = %old_f.id,
+                            path = %old_f.path.display(),
+                            error = %e,
+                            "failed removing upgraded old media file; marking superseded instead"
+                        );
+                        false
+                    }
+                };
+                if unlinked {
+                    let old_path_clone = old_f.path.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        cleanup_sidecars_for_media_file_sync(&old_path_clone)
+                    })
+                    .await;
+                    if let Err(e) = self.db.delete_media_file(&old_f.id).await {
+                        tracing::warn!(
+                            media_file_id = %old_f.id,
+                            error = %e,
+                            "failed deleting media_file DB row after unlinking upgraded file"
+                        );
+                    }
+                } else if let Err(e) = self.db.mark_media_file_superseded(&old_f.id).await {
+                    tracing::warn!(
+                        media_file_id = %old_f.id,
+                        error = %e,
+                        "failed marking unremoved upgraded file as superseded"
+                    );
                 }
-                let old_path_clone = old_f.path.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    cleanup_sidecars_for_media_file_sync(&old_path_clone)
-                })
-                .await;
-                let _ = self.db.delete_media_file(&old_f.id).await;
-            } else {
-                let _ = self.db.mark_media_file_superseded(&old_f.id).await;
+            } else if let Err(e) = self.db.mark_media_file_superseded(&old_f.id).await {
+                tracing::warn!(
+                    media_file_id = %old_f.id,
+                    error = %e,
+                    "failed marking protected/hardlinked upgraded file as superseded"
+                );
             }
         }
 

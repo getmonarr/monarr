@@ -68,10 +68,12 @@ impl IndexerClient for TorrentRssAdapter {
                 message: format!("HTTP {} from {}", resp.status(), redact_url_secrets(url)),
             });
         }
-        let body = resp.text().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: e.to_string(),
-        })?;
+        let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+            .await
+            .map_err(|e| MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: e.to_string(),
+            })?;
 
         let mut items = Self::parse_rss_or_atom(&self.cfg.id, &self.cfg.name, &body)?;
         if let Some(filter_text) = query
@@ -115,10 +117,12 @@ impl IndexerClient for TorrentRssAdapter {
                 message: format!("HTTP {} from {}", resp.status(), redact_url_secrets(url)),
             });
         }
-        let body = resp.text().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: e.to_string(),
-        })?;
+        let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+            .await
+            .map_err(|e| MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: e.to_string(),
+            })?;
         let items = Self::parse_rss_or_atom(&self.cfg.id, &self.cfg.name, &body)?;
         Ok(format!("torrent_rss ok ({} items)", items.len()))
     }
@@ -230,10 +234,12 @@ impl IndexerClient for NyaaAdapter {
                 message: format!("HTTP {} from {}", resp.status(), redact_url_secrets(&url)),
             });
         }
-        let body = resp.text().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: e.to_string(),
-        })?;
+        let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+            .await
+            .map_err(|e| MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: e.to_string(),
+            })?;
         let default_cats = if self.cfg.categories.is_empty() {
             vec![5070]
         } else {

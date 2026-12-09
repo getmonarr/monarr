@@ -117,12 +117,12 @@ enum Commands {
         #[command(subcommand)]
         action: MetadataCommands,
     },
-    /// Inspect or update per-tracker BitTorrent backend routes (e.g. qbittorrent vs native_bt)
+    /// Inspect or update per-tracker BitTorrent backend routes (e.g. qbittorrent vs transmission)
     BtRoute {
         /// Tracker domain pattern to route (e.g. passthepopcorn.me)
         #[arg(long)]
         tracker: Option<String>,
-        /// Target backend (qbittorrent | native_bt | transmission | usenet)
+        /// Target backend (qbittorrent | transmission | usenet)
         #[arg(long)]
         backend: Option<String>,
         /// Remove an existing tracker route
@@ -134,11 +134,11 @@ enum Commands {
     },
     /// Losslessly migrate transfers between backends (dry-run by default; pass --execute to apply)
     BtMigrate {
-        /// Source backend (qbittorrent | native_bt | transmission)
-        #[arg(long, default_value = "qbittorrent")]
+        /// Source backend (qbittorrent | transmission)
+        #[arg(long, default_value = "transmission")]
         from: String,
-        /// Target backend (qbittorrent | native_bt | transmission)
-        #[arg(long, default_value = "native_bt")]
+        /// Target backend (qbittorrent | transmission)
+        #[arg(long, default_value = "qbittorrent")]
         to: String,
         /// Filter by tracker domain substring (e.g. passthepopcorn.me)
         #[arg(long)]
@@ -210,6 +210,32 @@ enum Commands {
     Guardian {
         #[command(subcommand)]
         action: GuardianCommands,
+    },
+    /// Send a signed HMAC-SHA256 qBittorrent AutoRun completion webhook (secret loaded strictly from 0600 file)
+    QbitHook {
+        /// qBittorrent instance id configured in Monarr
+        #[arg(long)]
+        instance: String,
+        /// AutoRun event kind: finished | added
+        #[arg(long)]
+        event: String,
+        /// Torrent identifier / infohash (%K from qBittorrent AutoRun)
+        #[arg(long = "id")]
+        torrent_id: String,
+        /// Optional torrent category (%L)
+        #[arg(long)]
+        category: Option<String>,
+        /// Path to the 0600 HMAC secret file (never pass secrets as CLI flags)
+        #[arg(long)]
+        secret_file: Option<PathBuf>,
+        /// Monarr base URL (default: http://127.0.0.1:7878)
+        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        url: String,
+    },
+    /// Manage pinned bare-metal qBittorrent v5.3.1 provisioning, lifecycle, upgrades, and torrents.db backups
+    Qbit {
+        #[command(subcommand)]
+        action: QbitCommands,
     },
     /// Internal isolated overlay renderer worker (reads JSON from stdin, writes JSON to stdout)
     #[command(hide = true)]
@@ -390,12 +416,170 @@ enum GuardianCommands {
 }
 
 #[derive(Subcommand)]
+enum QbitCommands {
+    /// Generate hardened qBittorrent v5.3.1 (MigrationVersion=12) config & 0600 hook secret (never prints secrets)
+    InitConfig {
+        #[arg(long, default_value = "qbittorrent")]
+        instance: String,
+        #[arg(long)]
+        profile_dir: Option<PathBuf>,
+        #[arg(long)]
+        webui_address: Option<String>,
+        #[arg(long)]
+        webui_port: Option<u16>,
+        #[arg(long)]
+        torrenting_port: Option<u16>,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long)]
+        save_path: Option<String>,
+        #[arg(long)]
+        hook_enabled: bool,
+        #[arg(long)]
+        hook_secret_file: Option<PathBuf>,
+        #[arg(long)]
+        monarr_bin: Option<String>,
+        #[arg(long, alias = "force")]
+        overwrite: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Download and SHA-256-verify the pinned qbittorrent-nox v5.3.1 static binary
+    Install {
+        #[arg(long, default_value = "qbittorrent")]
+        instance: String,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        #[arg(long)]
+        lt_series: Option<String>,
+        #[arg(long)]
+        arch: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Start or adopt a detached bare-metal qbittorrent-nox process (survives monarr restarts)
+    Start {
+        #[arg(long, default_value = "qbittorrent")]
+        instance: String,
+        #[arg(long)]
+        profile_dir: Option<PathBuf>,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        #[arg(long)]
+        webui_port: Option<u16>,
+        #[arg(long)]
+        torrenting_port: Option<u16>,
+    },
+    /// Send a single graceful SIGTERM to a managed qbittorrent-nox PID (never sends a 2nd SIGTERM)
+    Stop {
+        #[arg(long, default_value = "qbittorrent")]
+        instance: String,
+        #[arg(long)]
+        profile_dir: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Print managed process status, upgrade guard decision, torrents.db health, and hook secret status
+    Status {
+        #[arg(long, default_value = "qbittorrent")]
+        instance: String,
+        #[arg(long)]
+        profile_dir: Option<PathBuf>,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        #[arg(long)]
+        hook_secret_file: Option<PathBuf>,
+    },
+    /// Evaluate fail-closed BTN/PTP whitelist and pinned-manifest upgrade guard for a target version
+    CheckUpgrade {
+        #[arg(long, default_value = "qbittorrent")]
+        instance: String,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        #[arg(long, default_value = "5.3.1")]
+        target_version: String,
+        #[arg(long = "tracker")]
+        trackers: Vec<String>,
+    },
+    /// Whitelist-gated binary upgrade keeping <binary>.prev for instant rollback (dry-run unless --apply)
+    Upgrade {
+        #[arg(long, default_value = "qbittorrent")]
+        instance: String,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        #[arg(long, default_value = "5.3.1")]
+        target_version: String,
+        #[arg(long)]
+        lt_series: Option<String>,
+        #[arg(long)]
+        arch: Option<String>,
+        #[arg(long = "tracker")]
+        trackers: Vec<String>,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Restore <binary>.prev atomically over <binary>
+    Rollback {
+        #[arg(long, default_value = "qbittorrent")]
+        instance: String,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Create a live consistent 0600 hot backup of torrents.db using VACUUM INTO + PRAGMA quick_check
+    Backup {
+        #[arg(long, default_value = "qbittorrent")]
+        instance: String,
+        #[arg(long)]
+        profile_dir: Option<PathBuf>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Offline VACUUM + wal_checkpoint(TRUNCATE) on torrents.db (refuses if running or <2x free space; dry-run unless --apply)
+    Compact {
+        #[arg(long, default_value = "qbittorrent")]
+        instance: String,
+        #[arg(long)]
+        profile_dir: Option<PathBuf>,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Verify installed qbittorrent-nox SHA-256 digest, --version, torrents.db schema, and 0600 hook secret
+    Verify {
+        #[arg(long, default_value = "qbittorrent")]
+        instance: String,
+        #[arg(long)]
+        profile_dir: Option<PathBuf>,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        #[arg(long)]
+        lt_series: Option<String>,
+        #[arg(long)]
+        arch: Option<String>,
+        #[arg(long)]
+        sha256: Option<String>,
+        #[arg(long)]
+        hook_secret_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum DbCommands {
     /// Run PRAGMA quick_check (or full PRAGMA integrity_check with --full)
     Check {
         /// Run full B-tree / index PRAGMA integrity_check instead of quick_check
         #[arg(long)]
         full: bool,
+        /// Open strictly read-only without startup quick_check (for inspecting a damaged DB)
+        #[arg(long)]
+        allow_corrupt_readonly: bool,
     },
     /// Flush WAL frames cleanly into the main database file (PRAGMA wal_checkpoint(TRUNCATE))
     Checkpoint,
@@ -403,6 +587,17 @@ enum DbCommands {
     Backup {
         /// Destination file path for the snapshot DB
         output: PathBuf,
+    },
+    /// Salvage a damaged SQLite database read-only into a fresh compacted recovery copy
+    Recover {
+        /// Destination file path for the recovered DB (defaults to <db_path>.recovered.db)
+        output: Option<PathBuf>,
+        /// Optional named output path alternative (`--output <PATH>`)
+        #[arg(long = "output", short = 'o', conflicts_with = "output")]
+        output_flag: Option<PathBuf>,
+        /// Overwrite an existing destination file (never permits overwriting the source DB)
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -1176,7 +1371,7 @@ async fn async_main() -> Result<()> {
                         .secrets_set(
                             &key,
                             serde_json::json!({
-                                "value": secret_val,
+                                "value": secret_val.as_str(),
                                 "label": label,
                                 "verify": verify,
                             }),
@@ -1213,23 +1408,23 @@ async fn async_main() -> Result<()> {
                         }
                         let raw = monarr_core::Zeroizing::new(std::fs::read(&path)?);
                         let b64 = monarr_core::encode_torrent_bytes_base64(&raw)?;
-                        serde_json::json!({
-                            "torrent_base64": b64.as_str(),
-                            "key": key,
-                            "label": label,
-                            "overwrite": true,
-                        })
+                        build_extract_passkey_payload(
+                            "torrent_base64",
+                            serde_json::Value::String(b64.to_string()),
+                            key,
+                            label,
+                            overwrite,
+                        )
                     } else if announce_url_stdin {
-                        let url_val = monarr_core::Zeroizing::new(read_secret_input(
+                        let url_val =
+                            read_secret_input("announce_url", !std::io::stdin().is_terminal())?;
+                        build_extract_passkey_payload(
                             "announce_url",
-                            !std::io::stdin().is_terminal(),
-                        )?);
-                        serde_json::json!({
-                            "announce_url": url_val.as_str(),
-                            "key": key,
-                            "label": label,
-                            "overwrite": true,
-                        })
+                            serde_json::Value::String(url_val.as_str().to_string()),
+                            key,
+                            label,
+                            overwrite,
+                        )
                     } else if from_transfers {
                         serde_json::json!({
                             "from_transfers": true,
@@ -1278,9 +1473,16 @@ async fn async_main() -> Result<()> {
         Commands::Db { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let db_path = cfg.resolved_db_path();
-            let db = monarr_db::Database::open(&db_path)?;
             match action {
-                DbCommands::Check { full } => {
+                DbCommands::Check {
+                    full,
+                    allow_corrupt_readonly,
+                } => {
+                    let db = if allow_corrupt_readonly {
+                        monarr_db::Database::open_readonly_for_recovery(&db_path)?
+                    } else {
+                        monarr_db::Database::open(&db_path)?
+                    };
                     let rows = if full {
                         db.integrity_check().await?
                     } else {
@@ -1292,6 +1494,7 @@ async fn async_main() -> Result<()> {
                         serde_json::to_string_pretty(&serde_json::json!({
                             "db_path": db_path,
                             "mode": if full { "integrity_check" } else { "quick_check" },
+                            "read_only_recovery": allow_corrupt_readonly,
                             "ok": ok,
                             "results": rows,
                         }))?
@@ -1301,6 +1504,7 @@ async fn async_main() -> Result<()> {
                     }
                 }
                 DbCommands::Checkpoint => {
+                    let db = monarr_db::Database::open(&db_path)?;
                     let (busy, log, checkpointed) = db.checkpoint_truncate().await?;
                     println!(
                         "{}",
@@ -1313,6 +1517,7 @@ async fn async_main() -> Result<()> {
                     );
                 }
                 DbCommands::Backup { output } => {
+                    let db = monarr_db::Database::open(&db_path)?;
                     db.backup_into(&output).await?;
                     println!(
                         "{}",
@@ -1322,6 +1527,17 @@ async fn async_main() -> Result<()> {
                             "ok": true,
                         }))?
                     );
+                }
+                DbCommands::Recover {
+                    output,
+                    output_flag,
+                    force,
+                } => {
+                    let dest = output
+                        .or(output_flag)
+                        .unwrap_or_else(|| default_recovered_db_path(&db_path));
+                    let report = recover_sqlite_database(&db_path, &dest, force).await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
                 }
             }
             Ok(())
@@ -1616,16 +1832,412 @@ async fn async_main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
+        Commands::QbitHook {
+            instance,
+            event,
+            torrent_id,
+            category,
+            secret_file,
+            url,
+        } => {
+            #[cfg(feature = "bt-external")]
+            {
+                let out = run_qbit_hook_cli(
+                    &cli.config,
+                    &instance,
+                    &event,
+                    &torrent_id,
+                    category,
+                    secret_file,
+                    &url,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                Ok(())
+            }
+            #[cfg(not(feature = "bt-external"))]
+            {
+                let _ = (instance, event, torrent_id, category, secret_file, url);
+                anyhow::bail!("'bt-external' Cargo feature is not compiled in this binary");
+            }
+        }
+        Commands::Qbit { action } => {
+            #[cfg(feature = "bt-external")]
+            {
+                let out = run_qbit_cli(&cli.config, action).await?;
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                Ok(())
+            }
+            #[cfg(not(feature = "bt-external"))]
+            {
+                let _ = action;
+                anyhow::bail!("'bt-external' Cargo feature is not compiled in this binary");
+            }
+        }
     }
 }
 
-fn read_secret_input(key: &str, from_stdin: bool) -> Result<String> {
+fn build_extract_passkey_payload(
+    source_field: &str,
+    source_value: serde_json::Value,
+    key: Option<String>,
+    label: Option<String>,
+    overwrite: bool,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert(source_field.to_string(), source_value);
+    obj.insert("key".to_string(), serde_json::json!(key));
+    obj.insert("label".to_string(), serde_json::json!(label));
+    obj.insert("overwrite".to_string(), serde_json::Value::Bool(overwrite));
+    serde_json::Value::Object(obj)
+}
+
+fn default_recovered_db_path(db_path: &std::path::Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(".recovered.db");
+    PathBuf::from(os)
+}
+
+fn sqlite_quote_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+async fn recover_sqlite_database(
+    source: &std::path::Path,
+    dest: &std::path::Path,
+    force: bool,
+) -> Result<serde_json::Value> {
+    use monarr_db::rusqlite::{Connection, OpenFlags};
+
+    let src_meta = std::fs::metadata(source)
+        .map_err(|e| anyhow::anyhow!("cannot read source database '{}': {e}", source.display()))?;
+    if !src_meta.is_file() {
+        anyhow::bail!(
+            "source database '{}' is not a regular file",
+            source.display()
+        );
+    }
+    let src_canon = std::fs::canonicalize(source)?;
+
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing symlink recovery destination '{}'", dest.display());
+            }
+            if meta.is_dir() {
+                anyhow::bail!("recovery destination '{}' is a directory", dest.display());
+            }
+            if std::fs::canonicalize(dest).is_ok_and(|dest_canon| dest_canon == src_canon) {
+                anyhow::bail!(
+                    "refusing to overwrite source database '{}' in place; specify a separate output path",
+                    source.display()
+                );
+            }
+            if !force {
+                anyhow::bail!(
+                    "recovery destination '{}' already exists (pass --force to overwrite)",
+                    dest.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    if dest.file_name().is_none() {
+        anyhow::bail!(
+            "recovery destination '{}' must include a file name",
+            dest.display()
+        );
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    if std::fs::canonicalize(parent)
+        .ok()
+        .zip(dest.file_name())
+        .is_some_and(|(parent_canon, fname)| parent_canon.join(fname) == src_canon)
+    {
+        anyhow::bail!(
+            "refusing to overwrite source database '{}' in place; specify a separate output path",
+            source.display()
+        );
+    }
+
+    // Open read-only via monarr-db's recovery mode first to record baseline diagnostics without writing.
+    let source_quick_check = {
+        let ro_db = monarr_db::Database::open_readonly_for_recovery(source)?;
+        ro_db
+            .quick_check()
+            .await
+            .unwrap_or_else(|e| vec![e.to_string()])
+    };
+
+    let src_owned = source.to_path_buf();
+    let dest_owned = dest.to_path_buf();
+    let parent_owned = parent.to_path_buf();
+    let (strategy, tables_recovered, rows_recovered, warnings) = tokio::task::spawn_blocking(
+        move || -> Result<(&'static str, usize, u64, Vec<String>)> {
+            let stage_dir =
+                parent_owned.join(format!(".monarr-recover-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&stage_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700));
+            }
+            struct StageGuard(PathBuf);
+            impl Drop for StageGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _guard = StageGuard(stage_dir.clone());
+            let tmp_out = stage_dir.join("recovered.db");
+            let tmp_out_str = tmp_out.to_string_lossy().to_string();
+
+            let src_conn = Connection::open_with_flags(
+                &src_owned,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let _ = src_conn.execute_batch("PRAGMA busy_timeout = 5000;");
+
+            let mut warnings = Vec::new();
+            let mut tables_recovered: usize = 0;
+            let mut rows_recovered: u64 = 0;
+
+            let strategy: &'static str = match src_conn.execute("VACUUM INTO ?1", [&tmp_out_str]) {
+                Ok(_) => {
+                    if let Ok(dst_ro) = Connection::open_with_flags(
+                        &tmp_out,
+                        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    ) {
+                        if let Ok(mut stmt) = dst_ro.prepare(
+                            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                        ) {
+                            let names: Vec<String> = stmt
+                                .query_map([], |r| r.get::<_, String>(0))
+                                .ok()
+                                .into_iter()
+                                .flatten()
+                                .flatten()
+                                .collect();
+                            tables_recovered = names.len();
+                            for t in names {
+                                let sql = format!("SELECT COUNT(*) FROM {}", sqlite_quote_ident(&t));
+                                if let Ok(cnt) = dst_ro.query_row(&sql, [], |r| r.get::<_, i64>(0)) {
+                                    rows_recovered = rows_recovered.saturating_add(cnt.max(0) as u64);
+                                }
+                            }
+                        }
+                    }
+                    "vacuum_into"
+                }
+                Err(vac_err) => {
+                    warnings.push(format!(
+                        "VACUUM INTO failed ({vac_err}); falling back to read-only table salvage"
+                    ));
+                    let _ = std::fs::remove_file(&tmp_out);
+
+                    let mut dst = Connection::open(&tmp_out)?;
+                    dst.execute_batch(
+                        "PRAGMA foreign_keys = OFF; PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;",
+                    )?;
+
+                    let schema_rows: Vec<(String, String, String)> = {
+                        let mut stmt = src_conn.prepare(
+                            "SELECT type, name, sql FROM sqlite_master \
+                             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' \
+                             ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'trigger' THEN 2 WHEN 'view' THEN 3 ELSE 4 END, rowid",
+                        )?;
+                        let iter = stmt.query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        })?;
+                        let mut out = Vec::new();
+                        for item in iter {
+                            match item {
+                                Ok(v) => out.push(v),
+                                Err(e) => warnings.push(format!("sqlite_master scan error: {e}")),
+                            }
+                        }
+                        out
+                    };
+
+                    let mut table_names = Vec::new();
+                    let mut deferred_ddl = Vec::new();
+                    for (kind, name, sql) in schema_rows {
+                        if kind == "table" {
+                            match dst.execute_batch(&sql) {
+                                Ok(()) => table_names.push(name),
+                                Err(e) => warnings.push(format!("create table '{name}' failed: {e}")),
+                            }
+                        } else {
+                            deferred_ddl.push((kind, name, sql));
+                        }
+                    }
+
+                    for tbl in &table_names {
+                        let qtbl = sqlite_quote_ident(tbl);
+                        let pragma_sql = format!("PRAGMA table_info({qtbl})");
+                        let cols: Vec<String> = match dst.prepare(&pragma_sql) {
+                            Ok(mut stmt) => stmt
+                                .query_map([], |r| r.get::<_, String>(1))
+                                .ok()
+                                .into_iter()
+                                .flatten()
+                                .flatten()
+                                .collect(),
+                            Err(e) => {
+                                warnings.push(format!("table_info for '{tbl}' failed: {e}"));
+                                continue;
+                            }
+                        };
+                        if cols.is_empty() {
+                            continue;
+                        }
+                        let col_list = cols
+                            .iter()
+                            .map(|c| sqlite_quote_ident(c))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let placeholders = (1..=cols.len())
+                            .map(|i| format!("?{i}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let select_sql = format!("SELECT {col_list} FROM {qtbl}");
+                        let insert_sql =
+                            format!("INSERT OR IGNORE INTO {qtbl} ({col_list}) VALUES ({placeholders})");
+
+                        let mut sel = match src_conn.prepare(&select_sql) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                warnings.push(format!("select prepare for '{tbl}' failed: {e}"));
+                                continue;
+                            }
+                        };
+                        let mut rows = match sel.query([]) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                warnings.push(format!("select query for '{tbl}' failed: {e}"));
+                                continue;
+                            }
+                        };
+
+                        let tx = dst.transaction()?;
+                        let mut copied_this_table: u64 = 0;
+                        {
+                            let mut ins = tx.prepare(&insert_sql)?;
+                            loop {
+                                match rows.next() {
+                                    Ok(Some(row)) => {
+                                        let mut vals = Vec::with_capacity(cols.len());
+                                        let mut row_ok = true;
+                                        for idx in 0..cols.len() {
+                                            match row.get::<_, monarr_db::rusqlite::types::Value>(idx)
+                                            {
+                                                Ok(v) => vals.push(v),
+                                                Err(e) => {
+                                                    warnings.push(format!(
+                                                        "row read error in '{tbl}': {e}"
+                                                    ));
+                                                    row_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if row_ok {
+                                            if let Err(e) = ins.execute(
+                                                monarr_db::rusqlite::params_from_iter(vals),
+                                            ) {
+                                                warnings.push(format!(
+                                                    "row insert error in '{tbl}': {e}"
+                                                ));
+                                            } else {
+                                                copied_this_table += 1;
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        warnings.push(format!(
+                                            "stopped scanning '{tbl}' after {copied_this_table} row(s): {e}"
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        tx.commit()?;
+                        tables_recovered += 1;
+                        rows_recovered = rows_recovered.saturating_add(copied_this_table);
+                    }
+
+                    for (kind, name, sql) in deferred_ddl {
+                        if let Err(e) = dst.execute_batch(&sql) {
+                            warnings.push(format!("recreate {kind} '{name}' failed: {e}"));
+                        }
+                    }
+                    let _ = dst.execute_batch("PRAGMA optimize;");
+                    drop(dst);
+                    "table_salvage"
+                }
+            };
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&tmp_out, std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::fs::rename(&tmp_out, &dest_owned)?;
+            Ok((strategy, tables_recovered, rows_recovered, warnings))
+        },
+    )
+    .await??;
+
+    let verified_db = monarr_db::Database::open(dest)?;
+    let recovered_quick_check = verified_db.quick_check().await?;
+    drop(verified_db);
+    let verified_ok =
+        recovered_quick_check.len() == 1 && recovered_quick_check[0].eq_ignore_ascii_case("ok");
+    if !verified_ok {
+        anyhow::bail!(
+            "recovered database '{}' failed verification quick_check: {:?}",
+            dest.display(),
+            recovered_quick_check
+        );
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "source_db": source,
+        "recovered_db": dest,
+        "strategy": strategy,
+        "source_quick_check": source_quick_check,
+        "recovered_quick_check": recovered_quick_check,
+        "tables_recovered": tables_recovered,
+        "rows_recovered": rows_recovered,
+        "warnings": warnings,
+        "next_steps": format!(
+            "Stop Monarr, archive the damaged database, move '{}' into '{}', and restart Monarr.",
+            dest.display(),
+            source.display()
+        ),
+    }))
+}
+
+fn read_secret_input(key: &str, from_stdin: bool) -> Result<monarr_core::Zeroizing<String>> {
     use std::io::{IsTerminal as _, Read as _, Write as _};
 
     if from_stdin {
-        let mut buf = String::new();
+        let mut buf = monarr_core::Zeroizing::new(String::new());
         std::io::stdin().read_to_string(&mut buf)?;
-        let trimmed = buf.trim().to_string();
+        let trimmed = monarr_core::Zeroizing::new(buf.trim().to_string());
         if trimmed.is_empty() {
             anyhow::bail!("stdin provided an empty secret value for '{key}'");
         }
@@ -1666,9 +2278,9 @@ fn read_secret_input(key: &str, from_stdin: bool) -> Result<String> {
     eprint!("Enter secret value for '{key}' (input hidden): ");
     let _ = std::io::stderr().flush();
 
-    let mut line = String::new();
+    let mut line = monarr_core::Zeroizing::new(String::new());
     std::io::stdin().read_line(&mut line)?;
-    let trimmed = line.trim().to_string();
+    let trimmed = monarr_core::Zeroizing::new(line.trim().to_string());
     if trimmed.is_empty() {
         anyhow::bail!("empty secret value entered for '{key}'");
     }
@@ -1691,12 +2303,14 @@ async fn import_btn_from_prowlarr(
 
     let base = prowlarr.url.trim_end_matches('/');
     let endpoint = format!("{base}/api/v1/indexer");
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent("Monarr/0.1.0")
-        .build()?;
+    let validated_endpoint = monarr_kernel::validate_http_url_with_policy(
+        &endpoint,
+        monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
+    )?;
+    let http = monarr_kernel::HttpClientPool::try_shared()?.no_redirect_lan_safe();
     let resp = http
-        .get(&endpoint)
+        .get(validated_endpoint)
+        .timeout(Duration::from_secs(15))
         .header("X-Api-Key", prowlarr.api_key.expose_secret())
         .send()
         .await
@@ -1714,7 +2328,7 @@ async fn import_btn_from_prowlarr(
         );
     }
     let items: Vec<serde_json::Value> = resp.json().await?;
-    let mut matched: Option<(String, String)> = None;
+    let mut matched: Option<(String, monarr_core::Zeroizing<String>)> = None;
     for item in items {
         let name = item
             .get("name")
@@ -1745,7 +2359,7 @@ async fn import_btn_from_prowlarr(
                             .and_then(|v| v.as_str())
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned)
+                            .map(|s| monarr_core::Zeroizing::new(s.to_owned()))
                     } else {
                         None
                     }
@@ -1760,12 +2374,12 @@ async fn import_btn_from_prowlarr(
     let Some((prowlarr_name, raw_key)) = matched else {
         anyhow::bail!("BroadcastheNet indexer or non-empty apiKey field was not found in Prowlarr");
     };
-    if is_masked_secret_placeholder(&raw_key) {
+    if is_masked_secret_placeholder(raw_key.as_str()) {
         anyhow::bail!(
             "Prowlarr ({prowlarr_name}) returned a masked placeholder instead of the raw BTN key (`privacy: apiKey` redaction); enter `btn.api_key` directly via the Web UI Secrets Vault (/#config -> Set Secret -> Save & Test) or `monarr secrets set btn.api_key --verify`"
         );
     }
-    let hint = monarr_core::mask_secret_hint(&raw_key);
+    let hint = monarr_core::mask_secret_hint(raw_key.as_str());
     if dry_run {
         return Ok(serde_json::json!({
             "status": "dry_run",
@@ -1780,7 +2394,7 @@ async fn import_btn_from_prowlarr(
         .secrets_set(
             "btn.api_key",
             serde_json::json!({
-                "value": raw_key,
+                "value": raw_key.as_str(),
                 "verify": verify,
             }),
         )
@@ -1863,9 +2477,634 @@ async fn shutdown_signal() {
     }
 }
 
+#[cfg(feature = "bt-external")]
+struct ResolvedCliQbit {
+    canonical_id: String,
+    qbit_cfg: monarr_core::config::QbittorrentConfig,
+    profile_dir: PathBuf,
+    binary_path: PathBuf,
+    hook_secret_path: PathBuf,
+}
+
+#[cfg(feature = "bt-external")]
+fn resolve_cli_qbit(
+    config_path: &std::path::Path,
+    instance: &str,
+    profile_override: Option<PathBuf>,
+    binary_override: Option<PathBuf>,
+    secret_override: Option<PathBuf>,
+) -> Result<ResolvedCliQbit> {
+    let inst = instance.trim();
+    if inst.is_empty() {
+        anyhow::bail!("--instance cannot be empty");
+    }
+    let mut cfg = MonarrConfig::load_or_default(config_path)?;
+    cfg.rebase_default_data_paths();
+    let qbit_cfg = cfg
+        .clients
+        .all_qbittorrent_configs()
+        .into_iter()
+        .find(|q| q.effective_instance_id().eq_ignore_ascii_case(inst))
+        .unwrap_or_else(|| monarr_core::config::QbittorrentConfig {
+            id: Some(inst.to_string()),
+            url: "http://127.0.0.1:8080".to_string(),
+            username: "admin".to_string(),
+            mode: monarr_core::QbittorrentMode::Managed,
+            ..Default::default()
+        });
+    let canonical_id = qbit_cfg.effective_instance_id();
+    let profile_dir = match profile_override {
+        Some(p) => p,
+        None => MonarrRuntime::resolve_qbit_profile_dir(&cfg, &qbit_cfg)?,
+    };
+    let binary_path = match binary_override {
+        Some(b) => b,
+        None => MonarrRuntime::resolve_qbit_binary_path(&cfg, &qbit_cfg)?,
+    };
+    let hook_secret_path = match secret_override {
+        Some(s) => s,
+        None => MonarrRuntime::resolve_qbit_hook_secret_path(&cfg, &qbit_cfg)?,
+    };
+    Ok(ResolvedCliQbit {
+        canonical_id,
+        qbit_cfg,
+        profile_dir,
+        binary_path,
+        hook_secret_path,
+    })
+}
+
+#[cfg(feature = "bt-external")]
+async fn run_qbit_hook_cli(
+    config_path: &std::path::Path,
+    instance: &str,
+    event: &str,
+    torrent_id: &str,
+    category: Option<String>,
+    secret_file: Option<PathBuf>,
+    base_url: &str,
+) -> Result<serde_json::Value> {
+    let ev = event.trim().to_ascii_lowercase();
+    if !matches!(ev.as_str(), "finished" | "added") {
+        anyhow::bail!("invalid --event '{event}'; expected 'finished' or 'added'");
+    }
+    let tid = torrent_id.trim();
+    if tid.is_empty() || tid.chars().any(char::is_control) {
+        anyhow::bail!("--id (torrent_id) cannot be empty or contain control characters");
+    }
+    let parsed_base = url::Url::parse(base_url.trim())?;
+    if !matches!(parsed_base.scheme(), "http" | "https") {
+        anyhow::bail!("unsupported --url scheme '{}'", parsed_base.scheme());
+    }
+
+    let (canonical_id, resolved_secret_path) = if let Some(sf) = secret_file {
+        let inst = instance.trim();
+        if inst.is_empty() {
+            anyhow::bail!("--instance cannot be empty");
+        }
+        (inst.to_string(), sf)
+    } else {
+        // NOTE: Do NOT open monarr.db here because locking_mode=EXCLUSIVE would contend with `monarr serve`.
+        let r = resolve_cli_qbit(config_path, instance, None, None, None)?;
+        (r.canonical_id, r.hook_secret_path)
+    };
+
+    let secret = monarr_clients::qbit_hook::read_hook_secret_file(&resolved_secret_path)?;
+    let payload = monarr_clients::qbit_hook::QbitHookPayload {
+        instance_id: canonical_id.clone(),
+        event: ev,
+        torrent_id: tid.to_string(),
+        category: category
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty()),
+        emitted_at: Some(chrono::Utc::now()),
+        ..Default::default()
+    };
+    let body = serde_json::to_vec(&payload)?;
+    let ts = chrono::Utc::now().timestamp();
+    let sig =
+        monarr_clients::qbit_hook::sign_hook_payload(secret.expose_secret().as_bytes(), ts, &body);
+
+    let encoded_inst: String =
+        url::form_urlencoded::byte_serialize(canonical_id.as_bytes()).collect();
+    let endpoint = format!(
+        "{}/api/v1/qbit/instances/{encoded_inst}/hook",
+        base_url.trim().trim_end_matches('/')
+    );
+    let validated_endpoint = monarr_kernel::validate_http_url_with_policy(
+        &endpoint,
+        monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
+    )?;
+    let client = monarr_kernel::HttpClientPool::try_shared()?.no_redirect_lan_safe();
+    let resp = client
+        .post(validated_endpoint)
+        .timeout(Duration::from_secs(5))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            monarr_clients::qbit_hook::HOOK_HEADER_TIMESTAMP,
+            ts.to_string(),
+        )
+        .header(monarr_clients::qbit_hook::HOOK_HEADER_SIGNATURE, sig)
+        .body(body)
+        .send()
+        .await?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!("qbit-hook POST {endpoint} failed with HTTP {status}: {text}");
+    }
+    Ok(serde_json::from_str(&text)
+        .unwrap_or_else(|_| serde_json::json!({ "accepted": true, "status": status.as_u16() })))
+}
+
+#[cfg(feature = "bt-external")]
+async fn run_qbit_cli(
+    config_path: &std::path::Path,
+    action: QbitCommands,
+) -> Result<serde_json::Value> {
+    use monarr_clients::{qbit_db_guard, qbit_hook, qbit_provision, qbit_supervisor};
+
+    let parse_host_port = |raw_url: &str| -> (String, u16) {
+        if let Ok(u) = url::Url::parse(raw_url.trim()) {
+            (
+                u.host_str().unwrap_or("127.0.0.1").to_string(),
+                u.port_or_known_default().unwrap_or(8080),
+            )
+        } else {
+            ("127.0.0.1".to_string(), 8080)
+        }
+    };
+
+    match action {
+        QbitCommands::InitConfig {
+            instance,
+            profile_dir,
+            webui_address,
+            webui_port,
+            torrenting_port,
+            username,
+            save_path,
+            hook_enabled,
+            hook_secret_file,
+            monarr_bin,
+            overwrite,
+            dry_run,
+        } => {
+            let r = resolve_cli_qbit(config_path, &instance, profile_dir, None, hook_secret_file)?;
+            let (def_addr, def_port) = parse_host_port(&r.qbit_cfg.url);
+            let effective_hook = hook_enabled || r.qbit_cfg.hook_enabled;
+            let platform = qbit_provision::QbitConfigPlatform::current();
+            let preview_cfg = r
+                .profile_dir
+                .join("qBittorrent")
+                .join("config")
+                .join(platform.config_filename());
+            let vault_key = r
+                .qbit_cfg
+                .vault_api_key_keys()
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| format!("clients.qbittorrent.{}.api_key", r.canonical_id));
+            if dry_run {
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "dry_run": true,
+                    "instance_id": r.canonical_id,
+                    "profile_dir": r.profile_dir,
+                    "config_path": preview_cfg,
+                    "migration_version": qbit_provision::QBIT_MIGRATION_VERSION,
+                    "hook_enabled": effective_hook,
+                    "hook_secret_path": r.hook_secret_path,
+                    "vault_key": vault_key,
+                    "overwrite": overwrite,
+                }));
+            }
+            let bin_str = monarr_bin
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .map(|p| p.to_string_lossy().to_string())
+                })
+                .unwrap_or_else(|| "monarr".to_string());
+            let opts = qbit_provision::QbitProvisionOptions {
+                instance_id: r.canonical_id.clone(),
+                webui_address: webui_address.unwrap_or(def_addr),
+                webui_port: webui_port.unwrap_or(def_port),
+                torrenting_port,
+                username: username.unwrap_or_else(|| {
+                    if r.qbit_cfg.username.trim().is_empty() {
+                        "admin".to_string()
+                    } else {
+                        r.qbit_cfg.username.clone()
+                    }
+                }),
+                save_path,
+                hook_enabled: effective_hook,
+                monarr_binary_path: bin_str,
+                platform,
+                ..Default::default()
+            };
+            let (profile, _rendered) =
+                qbit_provision::provision_profile_dir(&r.profile_dir, &opts, overwrite)?;
+            let hook_secret_written = if !r.hook_secret_path.exists() || overwrite {
+                let sec = qbit_hook::generate_hook_secret()?;
+                qbit_hook::write_hook_secret_file(&r.hook_secret_path, &sec)?;
+                true
+            } else {
+                false
+            };
+            // SECURITY: Never print generated API key or hook HMAC secret to stdout.
+            Ok(serde_json::json!({
+                "ok": true,
+                "dry_run": false,
+                "instance_id": r.canonical_id,
+                "profile": profile,
+                "api_key_generated": true,
+                "vault_key": vault_key,
+                "hook_secret_path": r.hook_secret_path,
+                "hook_secret_written": hook_secret_written,
+            }))
+        }
+        QbitCommands::Install {
+            instance,
+            binary,
+            lt_series,
+            arch,
+            dry_run,
+        } => {
+            let r = resolve_cli_qbit(config_path, &instance, None, binary, None)?;
+            let target_arch = arch.as_deref().unwrap_or(std::env::consts::ARCH);
+            let target_lt = lt_series.as_deref().or(r.qbit_cfg.lt_series.as_deref());
+            let artifact = qbit_supervisor::lookup_pinned_artifact(target_arch, target_lt)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no pinned qBittorrent v5.3.1 binary artifact for arch='{target_arch}', lt_series={target_lt:?}"
+                    )
+                })?;
+            if dry_run {
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "dry_run": true,
+                    "instance_id": r.canonical_id,
+                    "binary_path": r.binary_path,
+                    "artifact": artifact,
+                }));
+            }
+            let _ = monarr_kernel::validate_http_url_with_policy(
+                &artifact.url,
+                monarr_kernel::IpScopePolicy::PublicOnly,
+            )?;
+            let client = monarr_kernel::HttpClientPool::try_shared()?.standard();
+            let install = qbit_supervisor::download_and_verify_binary(
+                client,
+                &artifact.url,
+                &r.binary_path,
+                &artifact.sha256,
+                Some(artifact.size_bytes),
+            )
+            .await?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "dry_run": false,
+                "instance_id": r.canonical_id,
+                "artifact": artifact,
+                "install": install,
+            }))
+        }
+        QbitCommands::Start {
+            instance,
+            profile_dir,
+            binary,
+            webui_port,
+            torrenting_port,
+        } => {
+            let r = resolve_cli_qbit(config_path, &instance, profile_dir, binary, None)?;
+            let (_, def_port) = parse_host_port(&r.qbit_cfg.url);
+            let rec = qbit_supervisor::start_or_adopt_managed(
+                &r.binary_path,
+                &r.profile_dir,
+                webui_port.unwrap_or(def_port),
+                torrenting_port,
+            )?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "instance_id": r.canonical_id,
+                "process": rec,
+            }))
+        }
+        QbitCommands::Stop {
+            instance,
+            profile_dir,
+            dry_run,
+        } => {
+            let r = resolve_cli_qbit(config_path, &instance, profile_dir, None, None)?;
+            let tracker = qbit_supervisor::SingleSigtermTracker::new();
+            if dry_run {
+                let st = qbit_supervisor::inspect_managed_status(
+                    &r.canonical_id,
+                    Some(&r.binary_path),
+                    Some(&r.profile_dir),
+                    Some(&tracker),
+                );
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "dry_run": true,
+                    "instance_id": r.canonical_id,
+                    "running": st.running,
+                    "pid": st.pid,
+                    "single_sigterm_only": true,
+                }));
+            }
+            let outcome = match qbit_supervisor::read_pid_record(&r.profile_dir) {
+                Some(rec) => tracker.send_graceful_sigterm(rec.pid, &rec.cmdline_marker)?,
+                None => qbit_supervisor::QbitStopOutcome::NotRunning { pid: 0 },
+            };
+            Ok(serde_json::json!({
+                "ok": true,
+                "dry_run": false,
+                "instance_id": r.canonical_id,
+                "stop": outcome,
+            }))
+        }
+        QbitCommands::Status {
+            instance,
+            profile_dir,
+            binary,
+            hook_secret_file,
+        } => {
+            let r = resolve_cli_qbit(
+                config_path,
+                &instance,
+                profile_dir,
+                binary,
+                hook_secret_file,
+            )?;
+            let managed = qbit_supervisor::inspect_managed_status(
+                &r.canonical_id,
+                Some(&r.binary_path),
+                Some(&r.profile_dir),
+                None,
+            );
+            let version = if managed.binary_exists {
+                qbit_supervisor::probe_binary_version(&r.binary_path).ok()
+            } else {
+                None
+            };
+            let db_path = qbit_db_guard::resolve_torrents_db_path(&r.profile_dir);
+            let db_health = qbit_db_guard::inspect_torrents_db(&db_path).ok();
+            let upgrade_guard = qbit_supervisor::evaluate_upgrade_guard(
+                qbit_supervisor::PINNED_QBIT_VERSION,
+                &[],
+                qbit_supervisor::PINNED_APPROVED_VERSIONS,
+                Some(&r.binary_path),
+            );
+            let hook_secret_ok = qbit_hook::read_hook_secret_file(&r.hook_secret_path).is_ok();
+            Ok(serde_json::json!({
+                "instance_id": r.canonical_id,
+                "mode": r.qbit_cfg.mode,
+                "managed": managed,
+                "version": version,
+                "upgrade_guard": upgrade_guard,
+                "db_health": db_health,
+                "hook_secret_path": r.hook_secret_path,
+                "hook_secret_0600_ok": hook_secret_ok,
+            }))
+        }
+        QbitCommands::CheckUpgrade {
+            instance,
+            binary,
+            target_version,
+            trackers,
+        } => {
+            let r = resolve_cli_qbit(config_path, &instance, None, binary, None)?;
+            let decision = qbit_supervisor::evaluate_upgrade_guard(
+                &target_version,
+                &trackers,
+                qbit_supervisor::PINNED_APPROVED_VERSIONS,
+                Some(&r.binary_path),
+            );
+            Ok(serde_json::json!({
+                "instance_id": r.canonical_id,
+                "pinned_version": qbit_supervisor::PINNED_QBIT_VERSION,
+                "upgrade_guard": decision,
+            }))
+        }
+        QbitCommands::Upgrade {
+            instance,
+            binary,
+            target_version,
+            lt_series,
+            arch,
+            trackers,
+            apply,
+            dry_run,
+        } => {
+            let r = resolve_cli_qbit(config_path, &instance, None, binary, None)?;
+            let effective_dry_run = dry_run || !apply;
+            let decision = qbit_supervisor::evaluate_upgrade_guard(
+                &target_version,
+                &trackers,
+                qbit_supervisor::PINNED_APPROVED_VERSIONS,
+                Some(&r.binary_path),
+            );
+            if !decision.allowed {
+                if effective_dry_run {
+                    return Ok(serde_json::json!({
+                        "ok": false,
+                        "dry_run": true,
+                        "instance_id": r.canonical_id,
+                        "upgrade_guard": decision,
+                    }));
+                }
+                anyhow::bail!(
+                    "upgrade to '{target_version}' blocked by whitelist guard: {}",
+                    decision.blocking_reasons.join("; ")
+                );
+            }
+            let target_arch = arch.as_deref().unwrap_or(std::env::consts::ARCH);
+            let target_lt = lt_series.as_deref().or(r.qbit_cfg.lt_series.as_deref());
+            let artifact = qbit_supervisor::lookup_pinned_artifact(target_arch, target_lt)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no pinned qBittorrent binary artifact for arch='{target_arch}', lt_series={target_lt:?}"
+                    )
+                })?;
+            if effective_dry_run {
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "dry_run": true,
+                    "instance_id": r.canonical_id,
+                    "binary_path": r.binary_path,
+                    "rollback_path": qbit_supervisor::rollback_path_for(&r.binary_path),
+                    "upgrade_guard": decision,
+                    "artifact": artifact,
+                }));
+            }
+            let _ = monarr_kernel::validate_http_url_with_policy(
+                &artifact.url,
+                monarr_kernel::IpScopePolicy::PublicOnly,
+            )?;
+            let client = monarr_kernel::HttpClientPool::try_shared()?.standard();
+            let install = qbit_supervisor::download_and_verify_binary(
+                client,
+                &artifact.url,
+                &r.binary_path,
+                &artifact.sha256,
+                Some(artifact.size_bytes),
+            )
+            .await?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "dry_run": false,
+                "instance_id": r.canonical_id,
+                "upgrade_guard": decision,
+                "artifact": artifact,
+                "install": install,
+            }))
+        }
+        QbitCommands::Rollback {
+            instance,
+            binary,
+            dry_run,
+        } => {
+            let r = resolve_cli_qbit(config_path, &instance, None, binary, None)?;
+            let prev = qbit_supervisor::rollback_path_for(&r.binary_path);
+            if dry_run {
+                return Ok(serde_json::json!({
+                    "ok": prev.is_file(),
+                    "dry_run": true,
+                    "instance_id": r.canonical_id,
+                    "binary_path": r.binary_path,
+                    "rollback_path": prev,
+                    "rollback_available": prev.is_file(),
+                }));
+            }
+            let restored = qbit_supervisor::rollback_to_previous_binary(&r.binary_path)?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "dry_run": false,
+                "instance_id": r.canonical_id,
+                "binary_path": restored,
+            }))
+        }
+        QbitCommands::Backup {
+            instance,
+            profile_dir,
+            output,
+        } => {
+            let r = resolve_cli_qbit(config_path, &instance, profile_dir, None, None)?;
+            let db_path = qbit_db_guard::resolve_torrents_db_path(&r.profile_dir);
+            let dest = output.unwrap_or_else(|| {
+                let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+                r.profile_dir
+                    .join("backups")
+                    .join(format!("torrents-backup-{stamp}.db"))
+            });
+            let report = qbit_db_guard::backup_torrents_db(&db_path, &dest)?;
+            Ok(serde_json::to_value(report)?)
+        }
+        QbitCommands::Compact {
+            instance,
+            profile_dir,
+            binary,
+            apply,
+            dry_run,
+        } => {
+            let r = resolve_cli_qbit(config_path, &instance, profile_dir, binary, None)?;
+            let effective_dry_run = dry_run || !apply;
+            let managed = qbit_supervisor::inspect_managed_status(
+                &r.canonical_id,
+                Some(&r.binary_path),
+                Some(&r.profile_dir),
+                None,
+            );
+            let db_path = qbit_db_guard::resolve_torrents_db_path(&r.profile_dir);
+            let report = qbit_db_guard::compact_torrents_db_offline(
+                &db_path,
+                managed.running,
+                effective_dry_run,
+            )?;
+            Ok(serde_json::to_value(report)?)
+        }
+        QbitCommands::Verify {
+            instance,
+            profile_dir,
+            binary,
+            lt_series,
+            arch,
+            sha256,
+            hook_secret_file,
+        } => {
+            let r = resolve_cli_qbit(
+                config_path,
+                &instance,
+                profile_dir,
+                binary,
+                hook_secret_file,
+            )?;
+            let expected_sha = if let Some(s) = sha256 {
+                s
+            } else {
+                let target_arch = arch.as_deref().unwrap_or(std::env::consts::ARCH);
+                let target_lt = lt_series.as_deref().or(r.qbit_cfg.lt_series.as_deref());
+                qbit_supervisor::lookup_pinned_artifact(target_arch, target_lt)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no pinned qBittorrent v5.3.1 manifest entry for arch='{target_arch}', lt_series={target_lt:?}; pass --sha256 explicitly"
+                        )
+                    })?
+                    .sha256
+            };
+            let verified_sha = if r.binary_path.is_file() {
+                Some(qbit_supervisor::verify_file_sha256(
+                    &r.binary_path,
+                    &expected_sha,
+                )?)
+            } else {
+                None
+            };
+            let version = if r.binary_path.is_file() {
+                qbit_supervisor::probe_binary_version(&r.binary_path).ok()
+            } else {
+                None
+            };
+            let db_path = qbit_db_guard::resolve_torrents_db_path(&r.profile_dir);
+            let db_health = qbit_db_guard::inspect_torrents_db(&db_path)?;
+            let hook_secret_status = if r.hook_secret_path.exists() {
+                match qbit_hook::read_hook_secret_file(&r.hook_secret_path) {
+                    Ok(_) => serde_json::json!({ "present": true, "ok": true }),
+                    Err(e) => {
+                        serde_json::json!({ "present": true, "ok": false, "error": e.to_string() })
+                    }
+                }
+            } else {
+                serde_json::json!({ "present": false, "ok": true })
+            };
+            let hook_ok = hook_secret_status["ok"].as_bool().unwrap_or(false);
+            Ok(serde_json::json!({
+                "ok": verified_sha.is_some() && hook_ok && (!db_health.exists || db_health.schema_version_ok),
+                "instance_id": r.canonical_id,
+                "binary_path": r.binary_path,
+                "binary_exists": r.binary_path.is_file(),
+                "expected_sha256": expected_sha,
+                "verified_sha256": verified_sha,
+                "version": version,
+                "db_health": db_health,
+                "hook_secret_path": r.hook_secret_path,
+                "hook_secret": hook_secret_status,
+            }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_masked_secret_placeholder;
+    use super::{
+        build_extract_passkey_payload, is_masked_secret_placeholder, recover_sqlite_database, Cli,
+        Commands, DbCommands, QbitCommands,
+    };
+    use clap::Parser;
+    use std::path::PathBuf;
 
     #[test]
     fn rejects_masked_prowlarr_placeholders_and_accepts_real_keys() {
@@ -1877,5 +3116,258 @@ mod tests {
         assert!(!is_masked_secret_placeholder(
             "0123456789abcdef0123456789abcdef"
         ));
+    }
+
+    #[test]
+    fn qbit_hook_cli_parses_file_secret_and_rejects_inline_secret_flag() {
+        let cli = Cli::try_parse_from([
+            "monarr",
+            "qbit-hook",
+            "--instance",
+            "primary",
+            "--event",
+            "finished",
+            "--id",
+            "deadbeef",
+            "--category",
+            "tv-btn",
+            "--secret-file",
+            "/tmp/hook.secret",
+            "--url",
+            "http://127.0.0.1:7878",
+        ])
+        .expect("valid qbit-hook args");
+        match cli.command {
+            Commands::QbitHook {
+                instance,
+                event,
+                torrent_id,
+                category,
+                secret_file,
+                url,
+            } => {
+                assert_eq!(instance, "primary");
+                assert_eq!(event, "finished");
+                assert_eq!(torrent_id, "deadbeef");
+                assert_eq!(category.as_deref(), Some("tv-btn"));
+                assert_eq!(
+                    secret_file.as_deref(),
+                    Some(std::path::Path::new("/tmp/hook.secret"))
+                );
+                assert_eq!(url, "http://127.0.0.1:7878");
+            }
+            _ => panic!("expected QbitHook command"),
+        }
+
+        // Security invariant: inline --secret flag MUST NOT exist.
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "qbit-hook",
+            "--instance",
+            "primary",
+            "--event",
+            "finished",
+            "--id",
+            "deadbeef",
+            "--secret",
+            "should-never-exist",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn qbit_cli_parses_all_lifecycle_subcommands() {
+        for sub in [
+            "init-config",
+            "install",
+            "start",
+            "stop",
+            "status",
+            "check-upgrade",
+            "upgrade",
+            "rollback",
+            "backup",
+            "compact",
+            "verify",
+        ] {
+            let parsed = Cli::try_parse_from(["monarr", "qbit", sub])
+                .unwrap_or_else(|e| panic!("failed to parse `monarr qbit {sub}`: {e}"));
+            assert!(matches!(
+                parsed.command,
+                Commands::Qbit {
+                    action: QbitCommands::InitConfig { .. }
+                        | QbitCommands::Install { .. }
+                        | QbitCommands::Start { .. }
+                        | QbitCommands::Stop { .. }
+                        | QbitCommands::Status { .. }
+                        | QbitCommands::CheckUpgrade { .. }
+                        | QbitCommands::Upgrade { .. }
+                        | QbitCommands::Rollback { .. }
+                        | QbitCommands::Backup { .. }
+                        | QbitCommands::Compact { .. }
+                        | QbitCommands::Verify { .. }
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn db_cli_parses_check_allow_corrupt_readonly_and_recover() {
+        let chk = Cli::try_parse_from([
+            "monarr",
+            "db",
+            "check",
+            "--full",
+            "--allow-corrupt-readonly",
+        ])
+        .expect("parse `monarr db check --full --allow-corrupt-readonly`");
+        match chk.command {
+            Commands::Db {
+                action:
+                    DbCommands::Check {
+                        full,
+                        allow_corrupt_readonly,
+                    },
+            } => {
+                assert!(full);
+                assert!(allow_corrupt_readonly);
+            }
+            _ => panic!("expected DbCommands::Check"),
+        }
+
+        let rec_default =
+            Cli::try_parse_from(["monarr", "db", "recover"]).expect("parse `monarr db recover`");
+        assert!(matches!(
+            rec_default.command,
+            Commands::Db {
+                action: DbCommands::Recover {
+                    output: None,
+                    output_flag: None,
+                    force: false,
+                }
+            }
+        ));
+
+        let rec_out = Cli::try_parse_from([
+            "monarr",
+            "db",
+            "recover",
+            "--output",
+            "/tmp/out.db",
+            "--force",
+        ])
+        .expect("parse `monarr db recover --output /tmp/out.db --force`");
+        match rec_out.command {
+            Commands::Db {
+                action:
+                    DbCommands::Recover {
+                        output,
+                        output_flag,
+                        force,
+                    },
+            } => {
+                assert!(output.is_none());
+                assert_eq!(
+                    output_flag.as_deref(),
+                    Some(std::path::Path::new("/tmp/out.db"))
+                );
+                assert!(force);
+            }
+            _ => panic!("expected DbCommands::Recover"),
+        }
+    }
+
+    #[test]
+    fn extract_passkey_payload_honors_overwrite_flag() {
+        let no_overwrite = build_extract_passkey_payload(
+            "torrent_base64",
+            serde_json::json!("AAAA"),
+            Some("tracker.btn.passkey".into()),
+            None,
+            false,
+        );
+        assert_eq!(no_overwrite["overwrite"], false);
+
+        let with_overwrite = build_extract_passkey_payload(
+            "announce_url",
+            serde_json::json!("https://tracker.example/announce?passkey=abc"),
+            None,
+            Some("Demo".into()),
+            true,
+        );
+        assert_eq!(with_overwrite["overwrite"], true);
+    }
+
+    #[tokio::test]
+    async fn recover_sqlite_database_salvages_corrupt_index_read_only() {
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("monarr-db-recover-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = CleanupDir(dir.clone());
+
+        let db_path = dir.join("monarr.db");
+        let recovered_path = dir.join("monarr.recovered.db");
+        let (root_page, page_size): (i64, usize) = {
+            let db = monarr_db::Database::open(&db_path).expect("create db");
+            db.set_kv("recover.sentinel", &serde_json::json!("preserved-42"))
+                .await
+                .unwrap();
+            let rp_ps = db
+                .with_conn(|conn| {
+                    let rp: i64 = conn
+                        .query_row(
+                            "SELECT rootpage FROM sqlite_master WHERE type = 'index' AND name = 'idx_mcp_audit_created'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
+                    let ps: i64 = conn
+                        .query_row("PRAGMA page_size;", [], |r| r.get(0))
+                        .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
+                    Ok((rp, usize::try_from(ps).unwrap_or(4096)))
+                })
+                .await
+                .unwrap();
+            db.checkpoint_truncate().await.unwrap();
+            drop(db);
+            rp_ps
+        };
+
+        // Flip B-tree header bytes on `idx_mcp_audit_created` so normal Database::open fails closed
+        // while `kv_settings` remains intact for read-only salvage.
+        let mut raw = std::fs::read(&db_path).unwrap();
+        let page_offset = usize::try_from(root_page - 1).unwrap() * page_size;
+        assert!(page_offset + 16 <= raw.len());
+        raw[page_offset] = 0xFF;
+        raw[page_offset + 1] = 0xFF;
+        raw[page_offset + 5] = 0xFF;
+        std::fs::write(&db_path, &raw).unwrap();
+        assert!(
+            monarr_db::Database::open(&db_path).is_err(),
+            "corrupted DB should fail closed on normal open"
+        );
+
+        let report = recover_sqlite_database(&db_path, &recovered_path, false)
+            .await
+            .expect("recovery should salvage readable tables");
+        assert_eq!(report["ok"], true);
+        assert!(report["tables_recovered"].as_u64().unwrap_or(0) >= 1);
+
+        let reopened =
+            monarr_db::Database::open(&recovered_path).expect("recovered DB should open cleanly");
+        assert_eq!(
+            reopened.get_kv("recover.sentinel").await.unwrap(),
+            Some(serde_json::json!("preserved-42"))
+        );
+
+        // Refuses overwriting source DB in place.
+        assert!(recover_sqlite_database(&db_path, &db_path, true)
+            .await
+            .is_err());
     }
 }

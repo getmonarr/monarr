@@ -1,30 +1,63 @@
 use monarr_core::{MonarrError, Result, SecretString};
+use monarr_kernel::{
+    read_bounded_json, redact_error, validate_http_url_with_policy, HttpClientPool, IpScopePolicy,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_PLEX_TV_BASE: &str = "https://plex.tv";
+const MAX_PLEX_AUTH_JSON_BYTES: usize = 4 * 1024 * 1024;
+const PIN_CODE_CACHE_CAP: usize = 256;
+const PIN_CODE_TTL: Duration = Duration::from_secs(15 * 60);
 
-static PIN_CODES: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+static PIN_CODES: OnceLock<Mutex<HashMap<u64, (String, Instant)>>> = OnceLock::new();
+
+fn remember_pin_code_at(
+    map: &mut HashMap<u64, (String, Instant)>,
+    pin_id: u64,
+    code: &str,
+    now: Instant,
+) {
+    // Evict expired entries first so active OAuth polls are preserved.
+    map.retain(|_, (_, inserted)| now.saturating_duration_since(*inserted) < PIN_CODE_TTL);
+    // If still at capacity (and inserting a new pin_id), evict only the oldest entry.
+    while map.len() >= PIN_CODE_CACHE_CAP && !map.contains_key(&pin_id) {
+        let Some(oldest_id) = map
+            .iter()
+            .min_by_key(|(_, (_, inserted))| *inserted)
+            .map(|(id, _)| *id)
+        else {
+            break;
+        };
+        map.remove(&oldest_id);
+    }
+    map.insert(pin_id, (code.to_string(), now));
+}
 
 fn remember_pin_code(pin_id: u64, code: &str) {
     let map = PIN_CODES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= 256 {
-        guard.clear();
-    }
-    guard.insert(pin_id, code.to_string());
+    remember_pin_code_at(&mut guard, pin_id, code, Instant::now());
 }
 
 fn lookup_pin_code(pin_id: u64) -> Option<String> {
     let map = PIN_CODES.get_or_init(|| Mutex::new(HashMap::new()));
-    map.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&pin_id)
-        .cloned()
+    let now = Instant::now();
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get(&pin_id) {
+        Some((code, inserted)) if now.saturating_duration_since(*inserted) < PIN_CODE_TTL => {
+            Some(code.clone())
+        }
+        Some(_) => {
+            guard.remove(&pin_id);
+            None
+        }
+        None => None,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,11 +130,9 @@ impl PlexAuthClient {
             .trim()
             .trim_end_matches('/')
             .to_string();
-        let http = Client::builder()
-            .user_agent("Monarr/0.1.0")
-            .timeout(Duration::from_secs(12))
-            .build()
-            .map_err(|e| MonarrError::Network(e.to_string()))?;
+        validate_http_url_with_policy(&base, IpScopePolicy::AllowPrivateButBlockMetadata)
+            .map_err(|e| MonarrError::Config(format!("invalid plex.tv base_url: {e}")))?;
+        let http = HttpClientPool::shared().no_redirect_lan_safe().clone();
         Ok(Self {
             base_url: base,
             http,
@@ -113,23 +144,26 @@ impl PlexAuthClient {
         let resp = self
             .http
             .post(&url)
+            .timeout(Duration::from_secs(12))
             .header("Accept", "application/json")
             .header("X-Plex-Product", "Monarr")
             .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
             .header("X-Plex-Client-Identifier", client_id)
             .send()
             .await
-            .map_err(|e| MonarrError::Network(format!("plex.tv create_pin failed: {e}")))?;
+            .map_err(|e| {
+                MonarrError::Network(format!(
+                    "plex.tv create_pin failed: {}",
+                    redact_error(&e.without_url())
+                ))
+            })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Network(format!(
                 "plex.tv create_pin HTTP {}",
                 resp.status().as_u16()
             )));
         }
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("plex.tv pin JSON error: {e}")))?;
+        let val: Value = read_bounded_json(resp, MAX_PLEX_AUTH_JSON_BYTES).await?;
         let id = val
             .get("id")
             .and_then(Value::as_u64)
@@ -179,22 +213,25 @@ impl PlexAuthClient {
         let resp = self
             .http
             .get(&url)
+            .timeout(Duration::from_secs(12))
             .header("Accept", "application/json")
             .header("X-Plex-Product", "Monarr")
             .header("X-Plex-Client-Identifier", client_id)
             .send()
             .await
-            .map_err(|e| MonarrError::Network(format!("plex.tv check_pin failed: {e}")))?;
+            .map_err(|e| {
+                MonarrError::Network(format!(
+                    "plex.tv check_pin failed: {}",
+                    redact_error(&e.without_url())
+                ))
+            })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Network(format!(
                 "plex.tv check_pin HTTP {}",
                 resp.status().as_u16()
             )));
         }
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("plex.tv pin poll JSON error: {e}")))?;
+        let val: Value = read_bounded_json(resp, MAX_PLEX_AUTH_JSON_BYTES).await?;
         let expires_at = val
             .get("expiresAt")
             .and_then(Value::as_str)
@@ -236,23 +273,26 @@ impl PlexAuthClient {
         let resp = self
             .http
             .get(&url)
+            .timeout(Duration::from_secs(12))
             .header("Accept", "application/json")
             .header("X-Plex-Product", "Monarr")
             .header("X-Plex-Client-Identifier", client_id)
             .header("X-Plex-Token", auth_token.expose_secret())
             .send()
             .await
-            .map_err(|e| MonarrError::Network(format!("plex.tv resources failed: {e}")))?;
+            .map_err(|e| {
+                MonarrError::Network(format!(
+                    "plex.tv resources failed: {}",
+                    redact_error(&e.without_url())
+                ))
+            })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Network(format!(
                 "plex.tv resources HTTP {}",
                 resp.status().as_u16()
             )));
         }
-        let rows: Vec<Value> = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("plex.tv resources JSON error: {e}")))?;
+        let rows: Vec<Value> = read_bounded_json(resp, MAX_PLEX_AUTH_JSON_BYTES).await?;
 
         let mut servers = Vec::new();
         for r in rows {
@@ -316,6 +356,7 @@ impl PlexAuthClient {
         let resp = self
             .http
             .get(&url)
+            .timeout(Duration::from_secs(12))
             .header("Accept", "application/json")
             .header("X-Plex-Product", "Monarr")
             .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
@@ -323,7 +364,12 @@ impl PlexAuthClient {
             .header("X-Plex-Token", auth_token.expose_secret())
             .send()
             .await
-            .map_err(|e| MonarrError::Network(format!("plex.tv get_user failed: {e}")))?;
+            .map_err(|e| {
+                MonarrError::Network(format!(
+                    "plex.tv get_user failed: {}",
+                    redact_error(&e.without_url())
+                ))
+            })?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Err(MonarrError::Policy("plex.tv token rejected (401)".into()));
         }
@@ -333,10 +379,7 @@ impl PlexAuthClient {
                 resp.status().as_u16()
             )));
         }
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("plex.tv user JSON error: {e}")))?;
+        let val: Value = read_bounded_json(resp, MAX_PLEX_AUTH_JSON_BYTES).await?;
         let id = val
             .get("id")
             .and_then(Value::as_u64)
@@ -401,6 +444,7 @@ impl PlexAuthClient {
         let resp = self
             .http
             .get(&url)
+            .timeout(Duration::from_secs(12))
             .header("Accept", "application/json")
             .header("X-Plex-Product", "Monarr")
             .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
@@ -408,7 +452,12 @@ impl PlexAuthClient {
             .header("X-Plex-Token", auth_token.expose_secret())
             .send()
             .await
-            .map_err(|e| MonarrError::Network(format!("plex.tv friends failed: {e}")))?;
+            .map_err(|e| {
+                MonarrError::Network(format!(
+                    "plex.tv friends failed: {}",
+                    redact_error(&e.without_url())
+                ))
+            })?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Err(MonarrError::Policy("plex.tv token rejected (401)".into()));
         }
@@ -418,10 +467,7 @@ impl PlexAuthClient {
                 resp.status().as_u16()
             )));
         }
-        let rows: Vec<Value> = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("plex.tv friends JSON error: {e}")))?;
+        let rows: Vec<Value> = read_bounded_json(resp, MAX_PLEX_AUTH_JSON_BYTES).await?;
         let mut friends = Vec::with_capacity(rows.len());
         for r in rows {
             let Some(id) = r.get("id").and_then(Value::as_u64) else {
@@ -594,5 +640,41 @@ mod tests {
         let friends = auth.list_shared_friends("cid", &tok).await.unwrap();
         assert_eq!(friends.len(), 1);
         assert_eq!(friends[0].username, "bob");
+    }
+
+    #[tokio::test]
+    async fn check_pin_redacts_pin_code_on_error_and_cache_evicts_oldest_only() {
+        let sentinel_code = "PLEX_PIN_CODE_SENTINEL_7766";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let auth = PlexAuthClient::new(Some(&format!("http://{closed_addr}"))).unwrap();
+        let err = auth
+            .check_pin_with_code("cid", 42, Some(sentinel_code))
+            .await
+            .expect_err("closed port must fail");
+        assert!(
+            !err.to_string().contains(sentinel_code),
+            "PIN code leaked into check_pin error: {err}"
+        );
+
+        let mut map = HashMap::new();
+        let t0 = Instant::now();
+        for i in 0..(PIN_CODE_CACHE_CAP as u64) {
+            remember_pin_code_at(&mut map, i, &format!("c{i}"), t0 + Duration::from_millis(i));
+        }
+        assert_eq!(map.len(), PIN_CODE_CACHE_CAP);
+        // Inserting one more evicts ONLY pin 0 (the oldest), keeping pins 1..255 intact.
+        remember_pin_code_at(
+            &mut map,
+            9999,
+            "cnew",
+            t0 + Duration::from_millis(PIN_CODE_CACHE_CAP as u64 + 1),
+        );
+        assert_eq!(map.len(), PIN_CODE_CACHE_CAP);
+        assert!(!map.contains_key(&0));
+        assert!(map.contains_key(&1));
+        assert!(map.contains_key(&9999));
     }
 }

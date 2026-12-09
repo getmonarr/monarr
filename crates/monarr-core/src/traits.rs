@@ -3,6 +3,7 @@ use crate::arr::{
     ReleaseGateStatus, SafetyVerdict,
 };
 use crate::error::{MonarrError, Result};
+use crate::qbit::{QbitBatchTransferAction, QbitCategory, QbitQueuePriorityAction};
 use crate::secret::SecretString;
 use crate::types::{
     AddTransferRequest, CatalogItem, ClientVersionInfo, DeletePolicy, GlobalSpeedLimits,
@@ -31,12 +32,17 @@ pub trait Module: Send + Sync {
     }
 }
 
-/// Unified download/transfer abstraction implemented by native BitTorrent,
-/// external client adapters (qBittorrent/Transmission), Usenet, and TransferRouter.
+/// Unified download/transfer abstraction implemented by external BitTorrent
+/// client adapters (qBittorrent/Transmission), Usenet, and TransferRouter.
 #[async_trait]
 pub trait TransferBackend: Send + Sync {
     fn kind(&self) -> TransferBackendKind;
     fn name(&self) -> &str;
+
+    /// Stable instance identifier (defaults to `self.name()`).
+    fn instance_id(&self) -> &str {
+        self.name()
+    }
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>>;
     async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>>;
@@ -89,23 +95,7 @@ pub trait TransferBackend: Send + Sync {
             .ok_or_else(|| MonarrError::NotFound(format!("transfer '{info_hash}' not found")))?;
         Ok(TransferDetailView {
             info,
-            trackers: Vec::new(),
-            peers: Vec::new(),
-            download_limit_bps: 0,
-            upload_limit_bps: 0,
-            ratio_limit: None,
-            seeding_time_limit_mins: None,
-            force_start: false,
-            sequential_download: false,
-            first_last_piece_prio: false,
-            super_seeding: false,
-            auto_tmm: false,
-            inactive_seeding_time_limit_mins: None,
-            inactive_seeding_secs: 0,
-            last_activity_at: None,
-            queue_position: None,
-            content_path: None,
-            info_hash_v2: None,
+            ..Default::default()
         })
     }
 
@@ -194,6 +184,129 @@ pub trait TransferBackend: Send + Sync {
     /// Collect live peer telemetry batches across active torrents for the Swarm Globe.
     async fn list_all_peers(&self) -> Result<Vec<TorrentPeerBatch>> {
         Ok(Vec::new())
+    }
+
+    /// Return piece availability states (`0` = not downloaded, `1` = downloading, `2` = downloaded).
+    async fn piece_states(&self, _info_hash: &str) -> Result<Vec<u8>> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "piece_states not supported".into(),
+        })
+    }
+
+    /// Return configured BEP-19 webseed URLs for a torrent.
+    async fn webseeds(&self, _info_hash: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// Rename the display name of a transfer.
+    async fn rename_transfer(&self, _info_hash: &str, _new_name: &str) -> Result<()> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "rename_transfer not supported".into(),
+        })
+    }
+
+    /// Rename an individual file inside a torrent.
+    async fn rename_file(&self, _info_hash: &str, _old_path: &str, _new_path: &str) -> Result<()> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "rename_file not supported".into(),
+        })
+    }
+
+    /// Rename a folder inside a multi-file torrent.
+    async fn rename_folder(
+        &self,
+        _info_hash: &str,
+        _old_path: &str,
+        _new_path: &str,
+    ) -> Result<()> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "rename_folder not supported".into(),
+        })
+    }
+
+    /// Adjust queue priority (`top`, `bottom`, `increase`, `decrease`) for one or more hashes.
+    async fn set_queue_priority(
+        &self,
+        _hashes: &[String],
+        _op: QbitQueuePriorityAction,
+    ) -> Result<()> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "set_queue_priority not supported".into(),
+        })
+    }
+
+    /// List categories configured on this client.
+    async fn list_categories(&self) -> Result<Vec<QbitCategory>> {
+        Ok(Vec::new())
+    }
+
+    /// Create or edit a category (with optional incomplete `download_path`).
+    async fn upsert_category(
+        &self,
+        _name: &str,
+        _save_path: &str,
+        _download_path: Option<&str>,
+    ) -> Result<()> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "upsert_category not supported".into(),
+        })
+    }
+
+    /// Remove one or more categories.
+    async fn remove_categories(&self, _names: &[String]) -> Result<()> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "remove_categories not supported".into(),
+        })
+    }
+
+    /// List tags configured on this client.
+    async fn list_tags(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// Create one or more tags.
+    async fn create_tags(&self, _tags: &[String]) -> Result<()> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "create_tags not supported".into(),
+        })
+    }
+
+    /// Delete one or more tags.
+    async fn delete_tags(&self, _tags: &[String]) -> Result<()> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "delete_tags not supported".into(),
+        })
+    }
+
+    /// Execute a native multi-hash batch control action on this backend.
+    async fn batch_control(
+        &self,
+        _hashes: &[String],
+        _action: &QbitBatchTransferAction,
+    ) -> Result<()> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "batch_control not supported".into(),
+        })
+    }
+
+    /// Translate a path reported by this client to Monarr's local filesystem path.
+    fn translate_remote_to_local(&self, remote: &Path) -> Result<PathBuf> {
+        Ok(remote.to_path_buf())
+    }
+
+    /// Translate a local Monarr path to the remote path expected by this client.
+    fn translate_local_to_remote(&self, local: &Path) -> Result<PathBuf> {
+        Ok(local.to_path_buf())
     }
 }
 

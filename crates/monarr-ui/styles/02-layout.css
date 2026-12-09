@@ -168,37 +168,9 @@ body {
   min-width: 0;
 }
 
-.rail-badge {
-  font-size: 0.6875rem;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  color: var(--ink-2);
-  flex-shrink: 0;
-}
-.rail-badge.info {
-  background: var(--info-bg);
-  border-color: var(--info-border);
-  color: var(--info-fg);
-}
-.rail-badge.warn {
-  background: var(--warn-bg);
-  border-color: var(--warn-border);
-  color: var(--warn-fg);
-}
-.rail-badge.danger {
-  background: var(--danger-bg);
-  border-color: var(--danger-border);
-  color: var(--danger-fg);
-}
-
 .app-shell.rail-collapsed .brand-meta,
 .app-shell.rail-collapsed .rail-group-label,
 .app-shell.rail-collapsed .rail-label,
-.app-shell.rail-collapsed .rail-badge,
 .app-shell.rail-collapsed .rail-footer-text {
   display: none;
 }
@@ -221,9 +193,10 @@ body {
 
 .ws-status {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   padding: 6px 8px;
   border-radius: var(--radius-sm);
   background: var(--bg-inset);
@@ -272,8 +245,9 @@ body {
   display: flex;
   align-items: center;
   gap: 10px;
-  flex: 1;
+  flex: 1 1 0;
   min-width: 0;
+  overflow: hidden;
 }
 
 .topbar-title-group {
@@ -281,6 +255,7 @@ body {
   align-items: baseline;
   gap: 8px;
   min-width: 0;
+  flex: 0 1 auto;
 }
 .topbar-title {
   font-size: var(--text-md);
@@ -290,13 +265,6 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.topbar-sub {
-  font-size: var(--text-xs);
-  color: var(--ink-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .topbar-right {
@@ -308,9 +276,11 @@ body {
 
 .cmd-trigger {
   height: 2rem;
-  min-width: 13.125rem;
+  width: 15rem;
+  min-width: 0;
+  flex: 0 1 auto;
   max-width: 17.5rem;
-  flex-shrink: 0;
+  overflow: hidden;
   padding: 0 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
@@ -319,8 +289,21 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   font-size: 0.78125rem;
+}
+.cmd-trigger > .flex {
+  min-width: 0;
+  overflow: hidden;
+}
+.cmd-trigger > .flex > svg,
+.cmd-trigger kbd {
+  flex-shrink: 0;
+}
+.cmd-trigger-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .cmd-trigger:hover {
   border-color: var(--accent-border);

@@ -686,9 +686,14 @@ async fn api_tv_season_monitored(
     }
 }
 
-async fn api_movies_discover(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+async fn api_movies_discover(
+    State(st): State<WebAppState>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+) -> Response {
+    let principal = maybe_principal.and_then(|Extension(p)| p);
+    if let Err(r) = crate::auth::require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
     }
     json_control_result(st.control.movie_discover_recommendations().await)
 }
@@ -1993,6 +1998,7 @@ struct WebhookAuthQuery {
 enum WebhookAuthVerdict {
     Authorized,
     DelegateSecretCheck(String),
+    Forbidden,
     Unauthorized,
 }
 
@@ -2018,10 +2024,16 @@ fn extract_webhook_supplied_token<'a>(
 
 async fn check_crossseed_webhook_auth(
     st: &WebAppState,
+    principal: Option<&crate::auth::AuthPrincipal>,
     headers: &HeaderMap,
     query_apikey: Option<&str>,
 ) -> WebhookAuthVerdict {
-    if check_auth(&st.cfg, headers) && st.cfg.auth_token.is_some() {
+    let has_auth_token = st
+        .cfg
+        .auth_token
+        .as_ref()
+        .is_some_and(|t| !t.expose_secret().trim().is_empty());
+    if has_auth_token && check_auth(&st.cfg, headers) {
         return WebhookAuthVerdict::Authorized;
     }
     let supplied = extract_webhook_supplied_token(headers, query_apikey);
@@ -2039,13 +2051,16 @@ async fn check_crossseed_webhook_auth(
         .ok()
         .and_then(|c| c.get("crossseed")?.get("webhook_secret").cloned())
         .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
-    if !has_secret && st.cfg.auth_token.is_none() && check_auth(&st.cfg, headers) {
-        return WebhookAuthVerdict::Authorized;
-    }
     if has_secret {
         if let Some(tok) = supplied {
             return WebhookAuthVerdict::DelegateSecretCheck(tok.to_string());
         }
+    }
+    if let Some(p) = principal {
+        if p.is_admin {
+            return WebhookAuthVerdict::Authorized;
+        }
+        return WebhookAuthVerdict::Forbidden;
     }
     WebhookAuthVerdict::Unauthorized
 }
@@ -2065,37 +2080,59 @@ fn map_webhook_result(res: monarr_core::Result<Value>) -> Response {
 
 async fn api_crossseed_webhook(
     State(st): State<WebAppState>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Query(q): Query<WebhookAuthQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    let payload = match check_crossseed_webhook_auth(&st, &headers, q.apikey.as_deref()).await {
-        WebhookAuthVerdict::Authorized => body,
-        WebhookAuthVerdict::DelegateSecretCheck(tok) => {
-            json!({ "_auth_token": tok, "payload": body })
-        }
-        WebhookAuthVerdict::Unauthorized => {
-            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-        }
-    };
+    let principal = maybe_principal.and_then(|Extension(p)| p);
+    let payload =
+        match check_crossseed_webhook_auth(&st, principal.as_ref(), &headers, q.apikey.as_deref())
+            .await
+        {
+            WebhookAuthVerdict::Authorized => body,
+            WebhookAuthVerdict::DelegateSecretCheck(tok) => {
+                json!({ "_auth_token": tok, "payload": body })
+            }
+            WebhookAuthVerdict::Forbidden => {
+                return json_err(
+                    StatusCode::FORBIDDEN,
+                    "forbidden: admin role or valid webhook secret required",
+                );
+            }
+            WebhookAuthVerdict::Unauthorized => {
+                return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+            }
+        };
     map_webhook_result(st.control.crossseed_webhook(payload).await)
 }
 
 async fn api_crossseed_announce(
     State(st): State<WebAppState>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Query(q): Query<WebhookAuthQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    let payload = match check_crossseed_webhook_auth(&st, &headers, q.apikey.as_deref()).await {
-        WebhookAuthVerdict::Authorized => body,
-        WebhookAuthVerdict::DelegateSecretCheck(tok) => {
-            json!({ "_auth_token": tok, "payload": body })
-        }
-        WebhookAuthVerdict::Unauthorized => {
-            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-        }
-    };
+    let principal = maybe_principal.and_then(|Extension(p)| p);
+    let payload =
+        match check_crossseed_webhook_auth(&st, principal.as_ref(), &headers, q.apikey.as_deref())
+            .await
+        {
+            WebhookAuthVerdict::Authorized => body,
+            WebhookAuthVerdict::DelegateSecretCheck(tok) => {
+                json!({ "_auth_token": tok, "payload": body })
+            }
+            WebhookAuthVerdict::Forbidden => {
+                return json_err(
+                    StatusCode::FORBIDDEN,
+                    "forbidden: admin role or valid webhook secret required",
+                );
+            }
+            WebhookAuthVerdict::Unauthorized => {
+                return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+            }
+        };
     map_webhook_result(st.control.crossseed_announce(payload).await)
 }
 
@@ -3644,12 +3681,14 @@ fn is_truthy_param(val: Option<&str>) -> bool {
 
 async fn api_kometa_poster_get(
     State(st): State<WebAppState>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<PosterQuery>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    let principal = maybe_principal.and_then(|Extension(p)| p);
+    if let Err(r) = crate::auth::require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
     }
     if is_truthy_param(q.original.as_deref()) {
         if let Ok(v) = st

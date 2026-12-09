@@ -1,3 +1,4 @@
+pub use crate::ingest::validate_contained_local_source_path;
 use crate::ingest::{
     deterministic_stream_id, load_source_secret, parse_filter_groups, SourceSecretPayload,
     SourceSyncSummary,
@@ -6,7 +7,9 @@ use chrono::Utc;
 use monarr_core::{MonarrError, Result, SecretVault};
 use monarr_db::livetv::{encrypt_livetv_stream_url, LiveTvSourceRow, LiveTvStreamRow};
 use monarr_db::Database;
-use monarr_kernel::{send_with_ssrf_redirects, HttpClientPool, MAX_SSRF_REDIRECT_HOPS};
+use monarr_kernel::{
+    send_with_ssrf_redirects_with_policy, HttpClientPool, IpScopePolicy, MAX_SSRF_REDIRECT_HOPS,
+};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,7 +24,46 @@ use url::Url;
 
 /// Hard download cap (`128 MiB`) for remote M3U playlists to protect `--read-only` / 256 MiB bounds.
 pub const MAX_M3U_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+/// Hard per-line cap (`64 KiB`) so a single newline-free M3U payload cannot spike RAM.
+pub const MAX_M3U_LINE_BYTES: usize = 64 * 1024;
 const M3U_BATCH_SIZE: usize = 500;
+
+/// Read a single UTF-8 line from `reader` into `out` up to `max_bytes` (inclusive of `\n`).
+/// Returns `Ok(0)` on EOF and fails closed with `MonarrError::Parse` if a line exceeds `max_bytes`.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    raw_buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize> {
+    raw_buf.clear();
+    loop {
+        let chunk = reader
+            .fill_buf()
+            .map_err(|e| MonarrError::Parse(format!("failed reading M3U stream: {e}")))?;
+        if chunk.is_empty() {
+            return Ok(raw_buf.len());
+        }
+        if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
+            let take_len = nl_pos + 1;
+            if raw_buf.len().saturating_add(take_len) > max_bytes {
+                return Err(MonarrError::Parse(format!(
+                    "M3U line exceeds {max_bytes} byte limit"
+                )));
+            }
+            raw_buf.extend_from_slice(&chunk[..take_len]);
+            reader.consume(take_len);
+            return Ok(raw_buf.len());
+        }
+        if raw_buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(MonarrError::Parse(format!(
+                "M3U line exceeds {max_bytes} byte limit"
+            )));
+        }
+        let len = chunk.len();
+        raw_buf.extend_from_slice(chunk);
+        reader.consume(len);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct M3uEntry {
@@ -102,20 +144,19 @@ where
     } else {
         max_streams_cap
     };
-    let mut line_buf = String::with_capacity(512);
+    let mut raw_line = Vec::with_capacity(512);
     let mut pending: Option<PendingExtinf> = None;
     let mut emitted = 0usize;
     let mut seen_ext_ids: HashSet<String> = HashSet::new();
 
     loop {
-        line_buf.clear();
-        let n = reader
-            .read_line(&mut line_buf)
-            .map_err(|e| MonarrError::Parse(format!("failed reading M3U stream: {e}")))?;
+        let n = read_line_bounded(&mut reader, &mut raw_line, MAX_M3U_LINE_BYTES)?;
         if n == 0 {
             break;
         }
-        let line = line_buf.trim().trim_start_matches('\u{feff}');
+        let line_str = std::str::from_utf8(&raw_line)
+            .map_err(|e| MonarrError::Parse(format!("invalid UTF-8 in M3U stream: {e}")))?;
+        let line = line_str.trim().trim_start_matches('\u{feff}');
         if line.is_empty() {
             continue;
         }
@@ -216,12 +257,25 @@ where
     Ok(emitted)
 }
 
-/// Sync an M3U source (either remote URL via SSRF-safe HTTP or local file path stored in Vault).
+/// Sync an M3U source (either remote URL via SSRF-safe HTTP or local file path stored in Vault),
+/// defaulting local root containment to `<data_dir>/imports`.
 pub async fn sync_m3u_source(
     db: &Database,
     vault: &SecretVault,
     http: &HttpClientPool,
     data_dir: &Path,
+    source: &LiveTvSourceRow,
+) -> Result<SourceSyncSummary> {
+    sync_m3u_source_with_allowed_roots(db, vault, http, data_dir, &[], source).await
+}
+
+/// Sync an M3U source while enforcing `allowed_local_roots` containment on local `file_path`s.
+pub async fn sync_m3u_source_with_allowed_roots(
+    db: &Database,
+    vault: &SecretVault,
+    http: &HttpClientPool,
+    data_dir: &Path,
+    allowed_local_roots: &[PathBuf],
     source: &LiveTvSourceRow,
 ) -> Result<SourceSyncSummary> {
     let started = Instant::now();
@@ -247,7 +301,15 @@ pub async fn sync_m3u_source(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        (PathBuf::from(fp), None)
+        let fp_owned = fp.to_string();
+        let data_dir_owned = data_dir.to_path_buf();
+        let roots_owned = allowed_local_roots.to_vec();
+        let contained = tokio::task::spawn_blocking(move || {
+            validate_contained_local_source_path(&fp_owned, &data_dir_owned, &roots_owned)
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("local path check panicked: {e}")))??;
+        (contained, None)
     } else if let Some(url) = creds
         .url
         .as_deref()
@@ -261,11 +323,16 @@ pub async fn sync_m3u_source(
 
         let ua = source.user_agent.clone();
         let headers = creds.headers.clone();
-        let mut resp = send_with_ssrf_redirects(
+        let policy = if source.allow_private_ip {
+            IpScopePolicy::AllowPrivateButBlockMetadata
+        } else {
+            IpScopePolicy::PublicOnly
+        };
+        let mut resp = send_with_ssrf_redirects_with_policy(
             http,
             Method::GET,
             url,
-            source.allow_private_ip,
+            policy,
             true,
             MAX_SSRF_REDIRECT_HOPS,
             move |mut rb, is_same_origin| {
@@ -580,4 +647,22 @@ fn derive_m3u_external_id(
 
 fn unescape_attr(s: &str) -> String {
     s.replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_m3u_reader_rejects_oversized_single_line() {
+        let huge = "A".repeat(MAX_M3U_LINE_BYTES + 128);
+        let err = parse_m3u_reader(
+            BufReader::new(Cursor::new(huge.as_bytes())),
+            &HashSet::new(),
+            100,
+            |_| Ok(()),
+        )
+        .expect_err("newline-free line exceeding MAX_M3U_LINE_BYTES must fail");
+        assert!(matches!(err, MonarrError::Parse(_)));
+    }
 }

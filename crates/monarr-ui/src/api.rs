@@ -1,12 +1,14 @@
-use crate::state::AppState;
+use crate::json_lite::Value;
+use crate::state::{AppState, WsConnState};
 use leptos::prelude::*;
-use serde_json::Value;
+use std::cell::RefCell;
+use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{
-    CloseEvent, ErrorEvent, Headers, MessageEvent, Request, RequestCredentials, RequestInit,
-    RequestMode, Response, WebSocket,
+    CloseEvent, Headers, MessageEvent, Request, RequestCredentials, RequestInit, RequestMode,
+    Response, WebSocket,
 };
 
 #[derive(Clone, Debug)]
@@ -105,7 +107,7 @@ pub fn clear_token() {
 
 pub fn set_root_dataset(key: &str, value: &str) {
     if let Some(el) = document().document_element() {
-        let _ = el.set_attribute(&format!("data-{key}"), value);
+        let _ = el.set_attribute(&crate::api::fmt_pre("data-", &(key)), value);
     }
 }
 
@@ -116,17 +118,12 @@ async fn api_send_req(
 ) -> Result<Value, ApiError> {
     opts.set_headers(headers);
 
-    let req = Request::new_with_str_and_init(path, opts).map_err(|e| ApiError {
-        status: 0,
-        message: format!("request error: {e:?}"),
-    })?;
+    let req = Request::new_with_str_and_init(path, opts)
+        .map_err(|e| js_api_err(0, "request error: ", &e))?;
 
     let resp_val = JsFuture::from(window().fetch_with_request(&req))
         .await
-        .map_err(|e| ApiError {
-            status: 0,
-            message: format!("network error: {e:?}"),
-        })?;
+        .map_err(|e| js_api_err(0, "network error: ", &e))?;
 
     let resp: Response = resp_val.dyn_into().map_err(|_| ApiError {
         status: 0,
@@ -134,20 +131,19 @@ async fn api_send_req(
     })?;
     let status = resp.status();
 
-    let text_promise = resp.text().map_err(|e| ApiError {
-        status,
-        message: format!("read error: {e:?}"),
-    })?;
-    let text_val = JsFuture::from(text_promise).await.map_err(|e| ApiError {
-        status,
-        message: format!("body error: {e:?}"),
-    })?;
+    let text_promise = resp
+        .text()
+        .map_err(|e| js_api_err(status, "read error: ", &e))?;
+    let text_val = JsFuture::from(text_promise)
+        .await
+        .map_err(|e| js_api_err(status, "body error: ", &e))?;
     let text = text_val.as_string().unwrap_or_default();
 
     let parsed: Value = if text.trim().is_empty() {
         Value::Null
     } else {
-        serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "raw": text }))
+        crate::json_lite::from_str(&text)
+            .unwrap_or_else(|_| crate::json_lite::json!({ "raw": text }))
     };
 
     if !(200..300).contains(&status) {
@@ -164,7 +160,7 @@ async fn api_send_req(
             .map(ToString::to_string)
             .unwrap_or_else(|| {
                 if text.trim().is_empty() {
-                    format!("Request failed ({status})")
+                    crate::api::fmt_wrap("Request failed (", &(status), ")")
                 } else {
                     text.chars().take(240).collect()
                 }
@@ -177,7 +173,7 @@ async fn api_send_req(
                 || lower.contains("not compiled")
                 || lower.contains("module unavailable"));
         if status >= 500 && !is_module_disabled && !path.contains("/web/telemetry/") {
-            report_client_error(path, &format!("HTTP {status}: {msg}"));
+            report_client_error(path, &crate::api::sbuf!("HTTP ", status, ": ", msg));
         }
         return Err(ApiError {
             status,
@@ -194,13 +190,10 @@ fn api_base_init(method: &str) -> Result<(RequestInit, Headers), ApiError> {
     opts.set_mode(RequestMode::SameOrigin);
     opts.set_credentials(RequestCredentials::Include);
 
-    let headers = Headers::new().map_err(|e| ApiError {
-        status: 0,
-        message: format!("headers error: {e:?}"),
-    })?;
+    let headers = Headers::new().map_err(|e| js_api_err(0, "headers error: ", &e))?;
     let _ = headers.set("Accept", "application/json");
     if let Some(tok) = get_token() {
-        let _ = headers.set("Authorization", &format!("Bearer {tok}"));
+        let _ = headers.set("Authorization", &crate::api::fmt_pre("Bearer ", &(tok)));
     }
     Ok((opts, headers))
 }
@@ -209,7 +202,7 @@ pub async fn api_req(method: &str, path: &str, body: Option<Value>) -> Result<Va
     let (opts, headers) = api_base_init(method)?;
     if let Some(ref val) = body {
         let _ = headers.set("Content-Type", "application/json");
-        let serialized = serde_json::to_string(val).map_err(|e| ApiError {
+        let serialized = crate::json_lite::to_string(val).map_err(|e| ApiError {
             status: 0,
             message: e.to_string(),
         })?;
@@ -224,11 +217,215 @@ pub async fn api_post_form(path: &str, form: &web_sys::FormData) -> Result<Value
     api_send_req(path, &opts, &headers).await
 }
 
-pub async fn api_post_urlencoded(path: &str, body: &str) -> Result<Value, ApiError> {
-    let (opts, headers) = api_base_init("POST")?;
-    let _ = headers.set("Content-Type", "application/x-www-form-urlencoded");
-    opts.set_body(&JsValue::from_str(body));
-    api_send_req(path, &opts, &headers).await
+pub async fn api_download_file(path: &str, filename: &str) -> Result<(), ApiError> {
+    let (opts, headers) = api_base_init("GET")?;
+    let _ = headers.set("Accept", "*/*");
+    opts.set_headers(&headers);
+    let req = Request::new_with_str_and_init(path, &opts)
+        .map_err(|e| js_api_err(0, "request error: ", &e))?;
+    let resp_val = JsFuture::from(window().fetch_with_request(&req))
+        .await
+        .map_err(|e| js_api_err(0, "network error: ", &e))?;
+    let resp: Response = resp_val.dyn_into().map_err(|_| ApiError {
+        status: 0,
+        message: "invalid fetch response".to_string(),
+    })?;
+    let status = resp.status();
+    if !(200..300).contains(&status) {
+        return Err(ApiError {
+            status,
+            message: cat_sus("Download failed (HTTP ", status as u64, ")"),
+        });
+    }
+    let blob_p = resp
+        .blob()
+        .map_err(|e| js_api_err(status, "blob error: ", &e))?;
+    let blob_val = JsFuture::from(blob_p)
+        .await
+        .map_err(|e| js_api_err(status, "blob read error: ", &e))?;
+    let blob: web_sys::Blob = blob_val.dyn_into().map_err(|_| ApiError {
+        status,
+        message: "invalid blob".to_string(),
+    })?;
+    trigger_blob_download(&blob, filename);
+    Ok(())
+}
+
+#[inline(never)]
+pub fn spawn_req_res(
+    method: &'static str,
+    path: String,
+    body: Option<Value>,
+    on_done: Box<dyn FnOnce(Result<Value, ApiError>)>,
+) {
+    spawn_local(async move {
+        let res = api_req(method, &path, body).await;
+        on_done(res);
+    });
+}
+
+#[inline(never)]
+pub fn spawn_req_cb(
+    app: crate::state::AppState,
+    method: &'static str,
+    path: String,
+    body: Option<Value>,
+    busy: Option<RwSignal<bool>>,
+    err_prefix: &'static str,
+    on_ok: Box<dyn FnOnce(Value)>,
+) {
+    if let Some(b) = busy {
+        let _ = b.try_set(true);
+    }
+    spawn_req_res(
+        method,
+        path,
+        body,
+        Box::new(move |res| {
+            if let Some(b) = busy {
+                let _ = b.try_set(false);
+            }
+            match res {
+                Ok(v) => on_ok(v),
+                Err(e) => {
+                    if !err_prefix.is_empty() {
+                        app.toast("danger", crate::api::sbuf!(err_prefix, ": ", e));
+                    }
+                }
+            }
+        }),
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QbitFleetSummary {
+    pub dl_bps: u64,
+    pub ul_bps: u64,
+    pub any_alt: bool,
+    pub any_paused: bool,
+}
+
+pub fn summarize_qbit_fleet(instances: &[Value]) -> QbitFleetSummary {
+    let mut s = QbitFleetSummary {
+        dl_bps: 0,
+        ul_bps: 0,
+        any_alt: false,
+        any_paused: false,
+    };
+    for inst in instances {
+        if let Some(ss) = inst.get("server_state").filter(|v| v.is_object()) {
+            s.dl_bps = s
+                .dl_bps
+                .saturating_add(i_field(ss, &["dl_info_speed"]).max(0) as u64);
+            s.ul_bps = s
+                .ul_bps
+                .saturating_add(i_field(ss, &["up_info_speed"]).max(0) as u64);
+            if b_field(ss, &["use_alt_speed_limits"]) {
+                s.any_alt = true;
+            }
+            if b_field(ss, &["session_paused", "session_state"]) {
+                s.any_paused = true;
+            }
+        }
+    }
+    s
+}
+
+#[inline(never)]
+pub fn fetch_qbit_ip_audit(app: crate::state::AppState) {
+    spawn_req_res(
+        "GET",
+        "/api/v1/qbit/fleet/ip-audit".to_string(),
+        None,
+        Box::new(move |res| match res {
+            Ok(v) => {
+                let _ = app.qbit_ip_audit_error.try_set(None);
+                let _ = app.qbit_ip_audit.try_set(v);
+            }
+            Err(e) => {
+                let _ = app.qbit_ip_audit_error.try_set(Some(e.to_string()));
+            }
+        }),
+    );
+}
+
+#[inline(never)]
+pub fn fetch_qbit_instances(app: crate::state::AppState) {
+    spawn_req_res(
+        "GET",
+        "/api/v1/qbit/instances".to_string(),
+        None,
+        Box::new(move |res| match res {
+            Ok(v) => {
+                let _ = app.qbit_fleet_error.try_set(None);
+                let list = arr_field(&v, &["instances"]).to_vec();
+                let fleet = summarize_qbit_fleet(&list);
+                let _ = app.qbit_session_paused.try_set(fleet.any_paused);
+                if !list.is_empty() {
+                    let _ = app.qbit_alt_speed.try_set(fleet.any_alt);
+                    let _ = app.dl_rate_bps.try_set(fleet.dl_bps);
+                    let _ = app.ul_rate_bps.try_set(fleet.ul_bps);
+                    fetch_qbit_ip_audit(app);
+                } else {
+                    let _ = app.qbit_ip_audit.try_set(Value::Null);
+                    let _ = app.qbit_ip_audit_error.try_set(None);
+                }
+                let _ = app.qbit_instances.try_set(list);
+            }
+            Err(e) => {
+                let _ = app.qbit_fleet_error.try_set(Some(e.to_string()));
+            }
+        }),
+    );
+}
+
+pub fn qbit_vpn_visual(vpn: &Value) -> (&'static str, String) {
+    let health = s_field(vpn, &["health"]);
+    let iface = s_field(vpn, &["configured_interface"]);
+    let tag = if iface.is_empty() { "VPN" } else { iface };
+    match health {
+        "bound_connected" => ("ok", crate::api::fmt_suf(&(tag), " · Connected")),
+        "bound_firewalled" => ("warn", crate::api::fmt_suf(&(tag), " · Firewalled")),
+        "bound_disconnected" => ("danger", crate::api::fmt_suf(&(tag), " · Disconnected")),
+        "interface_missing" => ("danger", crate::api::fmt_suf(&(tag), " · Missing")),
+        "unbound" => ("warn", "VPN Unbound".to_string()),
+        _ => {
+            let cs = s_field(vpn, &["connection_status"]);
+            match cs {
+                "connected" => ("ok", "Connected".to_string()),
+                "firewalled" => ("warn", "Firewalled".to_string()),
+                "disconnected" => ("danger", "Disconnected".to_string()),
+                _ => ("info", "VPN Unknown".to_string()),
+            }
+        }
+    }
+}
+
+pub fn qbit_freshness_visual(fresh: &Value, reachable: bool) -> (&'static str, String) {
+    let st = s_field(fresh, &["state"]);
+    let age_secs = fresh
+        .get("sync_age_ms")
+        .and_then(Value::as_u64)
+        .map(|ms| ms / 1000);
+    if !reachable || st == "offline" {
+        return ("danger", "Offline".to_string());
+    }
+    match st {
+        "fresh" => (
+            "ok",
+            age_secs
+                .map(|s| crate::api::fmt_wrap("Synced ", &(s), "s"))
+                .unwrap_or_else(|| "Synced".to_string()),
+        ),
+        "stale" => (
+            "warn",
+            age_secs
+                .map(|s| crate::api::fmt_wrap("Stale · ", &(s), "s"))
+                .unwrap_or_else(|| "Stale".to_string()),
+        ),
+        "degraded" => ("warn", "Degraded".to_string()),
+        _ => ("info", "Syncing".to_string()),
+    }
 }
 
 pub async fn api_get(path: &str) -> Result<Value, ApiError> {
@@ -251,6 +448,7 @@ pub async fn api_delete(path: &str) -> Result<Value, ApiError> {
     api_req("DELETE", path, None).await
 }
 
+#[inline(never)]
 pub fn spawn_mutation(
     app: crate::state::AppState,
     method: &'static str,
@@ -259,8 +457,11 @@ pub fn spawn_mutation(
     ok_msg: &'static str,
     tick: Option<RwSignal<u64>>,
 ) {
-    spawn_local(async move {
-        match api_req(method, &path, body).await {
+    spawn_req_res(
+        method,
+        path,
+        body,
+        Box::new(move |res| match res {
             Ok(_) => {
                 app.toast("ok", ok_msg);
                 if let Some(t) = tick {
@@ -270,31 +471,651 @@ pub fn spawn_mutation(
                 }
             }
             Err(e) => app.toast("danger", e.to_string()),
-        }
-    });
+        }),
+    );
 }
 
+#[inline(never)]
 pub fn report_client_error(tab: &str, message: &str) {
-    let tab_s = tab.to_string();
-    let msg_s = message.to_string();
-    spawn_local(async move {
-        let _ = api_post(
-            "/api/v1/web/telemetry/client-error",
-            serde_json::json!({
-                "severity": "error",
-                "kind": "wasm_ui_error",
-                "source": "monarr-ui",
-                "tab": tab_s,
-                "message": msg_s,
-            }),
-        )
-        .await;
-    });
+    spawn_req_res(
+        "POST",
+        "/api/v1/web/telemetry/client-error".to_string(),
+        Some(crate::json_lite::json!({
+            "severity": "error",
+            "kind": "wasm_ui_error",
+            "source": "monarr-ui",
+            "tab": tab,
+            "message": message,
+        })),
+        Box::new(|_| {}),
+    );
 }
 
 // ---- WebSocket Events Stream ----
 
-pub fn start_events_ws(ws_state: RwSignal<String>, on_event: impl Fn(Value) + Clone + 'static) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WsDeferReason {
+    None,
+    Hidden,
+    Offline,
+    AuthPaused,
+}
+
+#[derive(Default)]
+struct WsController {
+    gen: u64,
+    active: bool,
+    attempt: u32,
+    opened: bool,
+    defer_reason: WsDeferReason,
+    ws: Option<WebSocket>,
+    retry_timer: Option<i32>,
+    stable_timer: Option<i32>,
+    listeners_bound: bool,
+    app: Option<AppState>,
+    on_event: Option<Rc<dyn Fn(Value)>>,
+}
+
+impl Default for WsDeferReason {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl WsController {
+    fn clear_timers(&mut self) {
+        let w = window();
+        if let Some(id) = self.retry_timer.take() {
+            w.clear_timeout_with_handle(id);
+        }
+        if let Some(id) = self.stable_timer.take() {
+            w.clear_timeout_with_handle(id);
+        }
+    }
+
+    fn close_socket(&mut self) {
+        if let Some(ws) = self.ws.take() {
+            ws.set_onopen(None);
+            ws.set_onmessage(None);
+            ws.set_onerror(None);
+            ws.set_onclose(None);
+            let _ = ws.close();
+        }
+        let _ = js_sys::Reflect::set(&window(), &JsValue::from_str("__monarrWs"), &JsValue::NULL);
+    }
+}
+
+thread_local! {
+    static WS_CTRL: RefCell<WsController> = RefCell::new(WsController::default());
+}
+
+pub fn compute_ws_backoff_ms(attempt: u32, unit_rand: f64) -> u32 {
+    const SCHEDULE_MS: [u32; 6] = [1000, 2000, 4000, 8000, 16000, 30000];
+    let base = SCHEDULE_MS[(attempt as usize).min(SCHEDULE_MS.len() - 1)] as f64;
+    let r = unit_rand.clamp(0.0, 0.999_999);
+    let jitter = 0.75 + r * 0.5;
+    ((base * jitter).round() as u32).clamp(750, 37_500)
+}
+
+pub fn parse_retry_after_header(val: &str) -> Option<u32> {
+    let secs = val.trim().parse::<u32>().ok()?;
+    Some(secs.clamp(1, 3600))
+}
+
+fn is_ws_online() -> bool {
+    window().navigator().on_line()
+}
+
+fn is_ws_gen_live(gen: u64) -> bool {
+    WS_CTRL.with(|c| {
+        let c = c.borrow();
+        c.active && c.gen == gen
+    })
+}
+
+fn halt_ws_auth_paused(gen: u64) {
+    let app = WS_CTRL.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.gen != gen {
+            return None;
+        }
+        c.gen = c.gen.wrapping_add(1);
+        c.active = false;
+        c.attempt = 0;
+        c.opened = false;
+        c.defer_reason = WsDeferReason::AuthPaused;
+        c.clear_timers();
+        c.close_socket();
+        c.app
+    });
+    if let Some(app) = app {
+        app.ws_state.set(WsConnState::AuthPaused);
+    }
+}
+
+fn mark_ws_offline(gen: u64) {
+    let app = WS_CTRL.with(|c| {
+        let mut c = c.borrow_mut();
+        if !c.active || c.gen != gen {
+            return None;
+        }
+        c.gen = c.gen.wrapping_add(1);
+        c.opened = false;
+        c.defer_reason = WsDeferReason::Offline;
+        c.clear_timers();
+        c.close_socket();
+        c.app
+    });
+    if let Some(app) = app {
+        app.ws_state.set(WsConnState::Offline);
+    }
+}
+
+fn bind_ws_global_listeners() {
+    let already = WS_CTRL.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.listeners_bound {
+            true
+        } else {
+            c.listeners_bound = true;
+            false
+        }
+    });
+    if already {
+        return;
+    }
+
+    let on_offline = Closure::<dyn FnMut()>::new(move || {
+        let app = WS_CTRL.with(|c| {
+            let mut c = c.borrow_mut();
+            if !c.active {
+                return None;
+            }
+            c.gen = c.gen.wrapping_add(1);
+            c.opened = false;
+            c.defer_reason = WsDeferReason::Offline;
+            c.clear_timers();
+            c.close_socket();
+            c.app
+        });
+        if let Some(app) = app {
+            app.ws_state.set(WsConnState::Offline);
+        }
+    });
+    let _ =
+        window().add_event_listener_with_callback("offline", on_offline.as_ref().unchecked_ref());
+    on_offline.forget();
+
+    let on_online = Closure::<dyn FnMut()>::new(move || {
+        let should_resume = WS_CTRL.with(|c| {
+            let mut c = c.borrow_mut();
+            if !c.active || c.defer_reason == WsDeferReason::AuthPaused {
+                return false;
+            }
+            c.attempt = 0;
+            c.defer_reason = WsDeferReason::None;
+            true
+        });
+        if should_resume {
+            trigger_events_ws_connect();
+        }
+    });
+    let _ = window().add_event_listener_with_callback("online", on_online.as_ref().unchecked_ref());
+    on_online.forget();
+
+    let on_vis = Closure::<dyn FnMut()>::new(move || {
+        if !document_is_visible() {
+            return;
+        }
+        let should_resume = WS_CTRL.with(|c| {
+            let mut c = c.borrow_mut();
+            if !c.active || c.defer_reason != WsDeferReason::Hidden {
+                return false;
+            }
+            c.defer_reason = WsDeferReason::None;
+            true
+        });
+        if should_resume {
+            trigger_events_ws_connect();
+        }
+    });
+    let _ = document()
+        .add_event_listener_with_callback("visibilitychange", on_vis.as_ref().unchecked_ref());
+    on_vis.forget();
+}
+
+enum WsTicketResult {
+    Ticket(String),
+    AuthDenied,
+    RateLimited(u32),
+    RetryLater,
+}
+
+enum WsAuthMeProbe {
+    Authenticated,
+    Unauthenticated,
+    RateLimited(u32),
+    RetryLater,
+}
+
+async fn request_ws_ticket(scope: &str) -> WsTicketResult {
+    let Ok((opts, headers)) = api_base_init("POST") else {
+        return WsTicketResult::RetryLater;
+    };
+    let _ = headers.set("Content-Type", "application/json");
+    let body = crate::json_lite::json!({ "scope": scope }).to_string();
+    opts.set_body(&JsValue::from_str(&body));
+    opts.set_headers(&headers);
+    let Ok(req) = Request::new_with_str_and_init("/api/v1/auth/ws-ticket", &opts) else {
+        return WsTicketResult::RetryLater;
+    };
+    let Ok(resp_val) = JsFuture::from(window().fetch_with_request(&req)).await else {
+        return WsTicketResult::RetryLater;
+    };
+    let Ok(resp) = resp_val.dyn_into::<Response>() else {
+        return WsTicketResult::RetryLater;
+    };
+    let status = resp.status();
+    if status == 401 || status == 403 {
+        return WsTicketResult::AuthDenied;
+    }
+    let retry_hdr = resp
+        .headers()
+        .get("retry-after")
+        .ok()
+        .flatten()
+        .and_then(|v| parse_retry_after_header(&v));
+    let text = match resp.text() {
+        Ok(p) => JsFuture::from(p)
+            .await
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    let parsed: Value = crate::json_lite::from_str(&text).unwrap_or(Value::Null);
+    if status == 429 {
+        let body_secs = parsed
+            .get("retry_after_secs")
+            .and_then(|x| x.as_u64())
+            .map(|n| (n as u32).clamp(1, 3600));
+        return WsTicketResult::RateLimited(retry_hdr.or(body_secs).unwrap_or(15));
+    }
+    if !(200..300).contains(&status) {
+        return WsTicketResult::RetryLater;
+    }
+    let ticket = s_field(&parsed, &["ticket", "ws_ticket"]).to_string();
+    if ticket.is_empty() {
+        WsTicketResult::RetryLater
+    } else {
+        WsTicketResult::Ticket(ticket)
+    }
+}
+
+async fn probe_ws_auth_me() -> WsAuthMeProbe {
+    let Ok((opts, headers)) = api_base_init("GET") else {
+        return WsAuthMeProbe::RetryLater;
+    };
+    opts.set_headers(&headers);
+    let Ok(req) = Request::new_with_str_and_init("/api/v1/auth/me", &opts) else {
+        return WsAuthMeProbe::RetryLater;
+    };
+    let Ok(resp_val) = JsFuture::from(window().fetch_with_request(&req)).await else {
+        return WsAuthMeProbe::RetryLater;
+    };
+    let Ok(resp) = resp_val.dyn_into::<Response>() else {
+        return WsAuthMeProbe::RetryLater;
+    };
+    let status = resp.status();
+    if status == 401 || status == 403 {
+        return WsAuthMeProbe::Unauthenticated;
+    }
+    if status == 429 {
+        let secs = resp
+            .headers()
+            .get("retry-after")
+            .ok()
+            .flatten()
+            .and_then(|v| parse_retry_after_header(&v))
+            .unwrap_or(15);
+        return WsAuthMeProbe::RateLimited(secs);
+    }
+    if !(200..300).contains(&status) {
+        return WsAuthMeProbe::RetryLater;
+    }
+    let text = match resp.text() {
+        Ok(p) => JsFuture::from(p)
+            .await
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default(),
+        Err(_) => return WsAuthMeProbe::RetryLater,
+    };
+    let Ok(v) = crate::json_lite::from_str(&text) else {
+        return WsAuthMeProbe::RetryLater;
+    };
+    let auth_req = v
+        .get("auth_required")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(true);
+    let authed = b_field(&v, &["authenticated"]) || !auth_req;
+    if authed {
+        WsAuthMeProbe::Authenticated
+    } else {
+        WsAuthMeProbe::Unauthenticated
+    }
+}
+
+fn start_ws_countdown_tick(my_gen: u64, attempt_opt: Option<u32>, remaining: u32) {
+    if remaining <= 1 || !is_ws_gen_live(my_gen) {
+        return;
+    }
+    let cb = Closure::once(move || {
+        if !is_ws_gen_live(my_gen) {
+            return;
+        }
+        let next = remaining - 1;
+        let app = WS_CTRL.with(|c| c.borrow().app);
+        if let Some(app) = app {
+            if let Some(attempt) = attempt_opt {
+                app.ws_state.set(WsConnState::Reconnecting {
+                    attempt,
+                    retry_secs: next,
+                });
+            } else {
+                app.ws_state.set(WsConnState::RateLimited {
+                    retry_after_secs: next,
+                });
+            }
+        }
+        start_ws_countdown_tick(my_gen, attempt_opt, next);
+    });
+    let _ = window()
+        .set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 1000);
+    cb.forget();
+}
+
+fn schedule_ws_delay(my_gen: u64, delay_ms: u32, attempt_opt: Option<u32>) {
+    let app = match WS_CTRL.with(|c| {
+        let mut c = c.borrow_mut();
+        if !c.active || c.gen != my_gen {
+            return None;
+        }
+        c.clear_timers();
+        c.app
+    }) {
+        Some(a) => a,
+        None => return,
+    };
+
+    let auth = app.auth.get_untracked();
+    if !auth.unlocked || !auth.is_admin {
+        stop_events_ws(app);
+        return;
+    }
+    if !is_ws_online() {
+        mark_ws_offline(my_gen);
+        return;
+    }
+
+    let retry_secs = delay_ms.div_ceil(1000).max(1);
+    if let Some(attempt) = attempt_opt {
+        app.ws_state.set(WsConnState::Reconnecting {
+            attempt,
+            retry_secs,
+        });
+    } else {
+        app.ws_state.set(WsConnState::RateLimited {
+            retry_after_secs: retry_secs,
+        });
+    }
+    start_ws_countdown_tick(my_gen, attempt_opt, retry_secs);
+
+    let cb = Closure::once(move || {
+        if !is_ws_gen_live(my_gen) {
+            return;
+        }
+        if !document_is_visible() {
+            WS_CTRL.with(|c| {
+                c.borrow_mut().defer_reason = WsDeferReason::Hidden;
+            });
+            return;
+        }
+        trigger_events_ws_connect();
+    });
+    if let Ok(id) = window().set_timeout_with_callback_and_timeout_and_arguments_0(
+        cb.as_ref().unchecked_ref(),
+        delay_ms as i32,
+    ) {
+        WS_CTRL.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.active && c.gen == my_gen {
+                c.retry_timer = Some(id);
+            } else {
+                window().clear_timeout_with_handle(id);
+            }
+        });
+    }
+    cb.forget();
+}
+
+fn schedule_ws_backoff(my_gen: u64) {
+    let attempt = WS_CTRL.with(|c| {
+        let mut c = c.borrow_mut();
+        if !c.active || c.gen != my_gen {
+            return None;
+        }
+        let a = c.attempt;
+        c.attempt = c.attempt.saturating_add(1);
+        Some(a)
+    });
+    if let Some(attempt) = attempt {
+        let delay_ms = compute_ws_backoff_ms(attempt, js_sys::Math::random());
+        schedule_ws_delay(my_gen, delay_ms, Some(attempt));
+    }
+}
+
+fn schedule_ws_rate_limited(my_gen: u64, retry_secs: u32) {
+    let secs = retry_secs.clamp(1, 3600);
+    schedule_ws_delay(my_gen, secs * 1000, None);
+}
+
+fn open_events_socket(my_gen: u64, url: &str, used_ticket: bool) {
+    let (app, on_event) = WS_CTRL.with(|c| {
+        let c = c.borrow();
+        if !c.active || c.gen != my_gen {
+            return (None, None);
+        }
+        (c.app, c.on_event.clone())
+    });
+    let (Some(app), Some(on_event)) = (app, on_event) else {
+        return;
+    };
+    let auth = app.auth.get_untracked();
+    if !auth.unlocked || !auth.is_admin {
+        stop_events_ws(app);
+        return;
+    }
+    if !is_ws_online() {
+        mark_ws_offline(my_gen);
+        return;
+    }
+
+    let Ok(ws) = WebSocket::new(url) else {
+        schedule_ws_backoff(my_gen);
+        return;
+    };
+
+    WS_CTRL.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.active && c.gen == my_gen {
+            c.opened = false;
+            c.ws = Some(ws.clone());
+        }
+    });
+
+    let ws_ref_open = ws.clone();
+    let onopen = Closure::<dyn FnMut()>::new(move || {
+        if !is_ws_gen_live(my_gen) {
+            let _ = ws_ref_open.close();
+            return;
+        }
+        WS_CTRL.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.active && c.gen == my_gen {
+                c.opened = true;
+            }
+        });
+        app.ws_state.set(WsConnState::Live);
+
+        let stable_cb = Closure::once(move || {
+            WS_CTRL.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.active && c.gen == my_gen && c.opened {
+                    c.attempt = 0;
+                    c.stable_timer = None;
+                }
+            });
+        });
+        if let Ok(id) = window().set_timeout_with_callback_and_timeout_and_arguments_0(
+            stable_cb.as_ref().unchecked_ref(),
+            3000,
+        ) {
+            WS_CTRL.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.active && c.gen == my_gen {
+                    c.stable_timer = Some(id);
+                } else {
+                    window().clear_timeout_with_handle(id);
+                }
+            });
+        }
+        stable_cb.forget();
+    });
+    ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+    onopen.forget();
+
+    let onmsg = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
+        if !is_ws_gen_live(my_gen) {
+            return;
+        }
+        if let Some(txt) = ev.data().as_string() {
+            if let Ok(val) = crate::json_lite::from_str(&txt) {
+                on_event(val);
+            }
+        }
+    });
+    ws.set_onmessage(Some(onmsg.as_ref().unchecked_ref()));
+    onmsg.forget();
+
+    let onclose = Closure::<dyn FnMut(CloseEvent)>::new(move |ev: CloseEvent| {
+        let was_opened = WS_CTRL.with(|c| {
+            let mut c = c.borrow_mut();
+            if !c.active || c.gen != my_gen {
+                return None;
+            }
+            c.clear_timers();
+            if let Some(old) = c.ws.take() {
+                old.set_onopen(None);
+                old.set_onmessage(None);
+                old.set_onerror(None);
+                old.set_onclose(None);
+            }
+            Some(c.opened)
+        });
+        let Some(was_opened) = was_opened else {
+            return;
+        };
+        if !app.auth.get_untracked().unlocked {
+            stop_events_ws(app);
+            return;
+        }
+        if !is_ws_online() {
+            mark_ws_offline(my_gen);
+            return;
+        }
+        if matches!(ev.code(), 4401 | 4403 | 1008) {
+            halt_ws_auth_paused(my_gen);
+            return;
+        }
+        if !was_opened && !used_ticket && get_token().is_none() {
+            spawn_local(async move {
+                let res = probe_ws_auth_me().await;
+                if !is_ws_gen_live(my_gen) {
+                    return;
+                }
+                match res {
+                    WsAuthMeProbe::Unauthenticated => halt_ws_auth_paused(my_gen),
+                    WsAuthMeProbe::RateLimited(secs) => schedule_ws_rate_limited(my_gen, secs),
+                    WsAuthMeProbe::Authenticated | WsAuthMeProbe::RetryLater => {
+                        if !is_ws_online() {
+                            mark_ws_offline(my_gen);
+                        } else {
+                            schedule_ws_backoff(my_gen);
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        schedule_ws_backoff(my_gen);
+    });
+    ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+    onclose.forget();
+
+    let _ = js_sys::Reflect::set(&window(), &JsValue::from_str("__monarrWs"), &ws);
+}
+
+fn trigger_events_ws_connect() {
+    let prep = WS_CTRL.with(|c| {
+        let mut c = c.borrow_mut();
+        c.gen = c.gen.wrapping_add(1);
+        let my_gen = c.gen;
+        c.clear_timers();
+        c.close_socket();
+        c.opened = false;
+        if !c.active {
+            return (my_gen, None);
+        }
+        (my_gen, c.app)
+    });
+    let (my_gen, Some(app)) = prep else {
+        return;
+    };
+
+    let auth = app.auth.get_untracked();
+    if !auth.unlocked || !auth.is_admin {
+        stop_events_ws(app);
+        return;
+    }
+    if !is_ws_online() {
+        WS_CTRL.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.gen == my_gen {
+                c.defer_reason = WsDeferReason::Offline;
+            }
+        });
+        app.ws_state.set(WsConnState::Offline);
+        return;
+    }
+    if !document_is_visible() {
+        WS_CTRL.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.gen == my_gen {
+                c.defer_reason = WsDeferReason::Hidden;
+            }
+        });
+        return;
+    }
+
+    WS_CTRL.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.gen == my_gen {
+            c.defer_reason = WsDeferReason::None;
+        }
+    });
+    app.ws_state.set(WsConnState::Connecting);
+
     let loc = window().location();
     let proto = if loc.protocol().unwrap_or_default() == "https:" {
         "wss:"
@@ -302,64 +1123,84 @@ pub fn start_events_ws(ws_state: RwSignal<String>, on_event: impl Fn(Value) + Cl
         "ws:"
     };
     let host = loc.host().unwrap_or_else(|_| "127.0.0.1:8787".to_string());
-    let mut url = format!("{proto}//{host}/ws/events");
-    if let Some(tok) = get_token() {
-        if let Some(encoded) = js_sys::encode_uri_component(&tok).as_string() {
-            url.push_str(&format!("?token={encoded}"));
-        }
-    }
+    let base_ws = cat2(proto, &cat2("//", &cat2(&host, "/ws/events")));
 
-    ws_state.set("connecting".to_string());
-    let Ok(ws) = WebSocket::new(&url) else {
-        ws_state.set("error".to_string());
-        return;
-    };
-
-    let ws_open = ws_state;
-    let onopen = Closure::<dyn FnMut()>::new(move || {
-        ws_open.set("live".to_string());
-    });
-    ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
-    onopen.forget();
-
-    let on_event_msg = on_event.clone();
-    let onmsg = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
-        if let Some(txt) = ev.data().as_string() {
-            if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                on_event_msg(val);
+    if get_token().is_some() {
+        spawn_local(async move {
+            let ticket_res = request_ws_ticket("events").await;
+            if !is_ws_gen_live(my_gen) {
+                return;
             }
-        }
-    });
-    ws.set_onmessage(Some(onmsg.as_ref().unchecked_ref()));
-    onmsg.forget();
-
-    let ws_err = ws_state;
-    let onerr = Closure::<dyn FnMut(ErrorEvent)>::new(move |_ev: ErrorEvent| {
-        ws_err.set("error".to_string());
-    });
-    ws.set_onerror(Some(onerr.as_ref().unchecked_ref()));
-    onerr.forget();
-
-    let ws_close = ws_state;
-    let cb_clone = on_event;
-    let onclose = Closure::<dyn FnMut(CloseEvent)>::new(move |_ev: CloseEvent| {
-        ws_close.set("reconnecting".to_string());
-        let retry_state = ws_close;
-        let retry_cb = cb_clone.clone();
-        let retry = Closure::once(move || {
-            start_events_ws(retry_state, retry_cb);
+            if !app.auth.get_untracked().unlocked {
+                stop_events_ws(app);
+                return;
+            }
+            match ticket_res {
+                WsTicketResult::Ticket(ticket) => {
+                    let ws_url = cat2(&base_ws, &cat2("?ticket=", &url_encode(&ticket)));
+                    open_events_socket(my_gen, &ws_url, true);
+                }
+                WsTicketResult::AuthDenied => halt_ws_auth_paused(my_gen),
+                WsTicketResult::RateLimited(secs) => schedule_ws_rate_limited(my_gen, secs),
+                WsTicketResult::RetryLater => {
+                    if !is_ws_online() {
+                        mark_ws_offline(my_gen);
+                    } else {
+                        schedule_ws_backoff(my_gen);
+                    }
+                }
+            }
         });
-        let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(
-            retry.as_ref().unchecked_ref(),
-            3500,
-        );
-        retry.forget();
-    });
-    ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
-    onclose.forget();
+    } else {
+        open_events_socket(my_gen, &base_ws, false);
+    }
+}
 
-    // Keep handle alive on window so GC never closes active socket prematurely.
-    let _ = js_sys::Reflect::set(&window(), &JsValue::from_str("__monarrWs"), &ws);
+pub fn start_events_ws(app: AppState, on_event: impl Fn(Value) + 'static) {
+    bind_ws_global_listeners();
+    let cb: Rc<dyn Fn(Value)> = Rc::new(on_event);
+    WS_CTRL.with(|c| {
+        let mut c = c.borrow_mut();
+        c.app = Some(app);
+        c.on_event = Some(cb);
+        c.active = true;
+        c.attempt = 0;
+        c.defer_reason = WsDeferReason::None;
+    });
+    trigger_events_ws_connect();
+}
+
+pub fn stop_events_ws(app: AppState) {
+    WS_CTRL.with(|c| {
+        let mut c = c.borrow_mut();
+        c.gen = c.gen.wrapping_add(1);
+        c.active = false;
+        c.attempt = 0;
+        c.opened = false;
+        c.defer_reason = WsDeferReason::None;
+        c.clear_timers();
+        c.close_socket();
+        c.app = Some(app);
+    });
+    app.ws_state.set(WsConnState::Stopped);
+}
+
+pub fn reconnect_events_ws(app: AppState) {
+    bind_ws_global_listeners();
+    let has_cb = WS_CTRL.with(|c| {
+        let mut c = c.borrow_mut();
+        c.app = Some(app);
+        if c.on_event.is_none() {
+            return false;
+        }
+        c.active = true;
+        c.attempt = 0;
+        c.defer_reason = WsDeferReason::None;
+        true
+    });
+    if has_cb {
+        trigger_events_ws_connect();
+    }
 }
 
 // ---- Swarm Globe JS Engine Bridge ----
@@ -393,6 +1234,17 @@ pub fn globe_pause() {
     if let Ok(globe) = js_sys::Reflect::get(&w, &JsValue::from_str("MonarrGlobe")) {
         if let Ok(pause_fn) = js_sys::Reflect::get(&globe, &JsValue::from_str("pause")) {
             if let Some(f) = pause_fn.dyn_ref::<js_sys::Function>() {
+                let _ = f.call0(&globe);
+            }
+        }
+    }
+}
+
+pub fn globe_disconnect() {
+    let w = window();
+    if let Ok(globe) = js_sys::Reflect::get(&w, &JsValue::from_str("MonarrGlobe")) {
+        if let Ok(disc_fn) = js_sys::Reflect::get(&globe, &JsValue::from_str("disconnect")) {
+            if let Some(f) = disc_fn.dyn_ref::<js_sys::Function>() {
                 let _ = f.call0(&globe);
             }
         }
@@ -495,22 +1347,26 @@ pub fn copy_to_clipboard(app: AppState, text: impl Into<String>, ok_msg: impl In
     }
 }
 
+fn trigger_blob_download(blob: &web_sys::Blob, filename: &str) {
+    if let Ok(url) = web_sys::Url::create_object_url_with_blob(blob) {
+        if let Ok(el) = document().create_element("a") {
+            if let Ok(a) = el.dyn_into::<web_sys::HtmlAnchorElement>() {
+                a.set_href(&url);
+                a.set_download(filename);
+                a.click();
+            }
+        }
+        let _ = web_sys::Url::revoke_object_url(&url);
+    }
+}
+
 pub fn download_text_file(filename: &str, mime: &str, content: &str) {
     let arr = js_sys::Array::new();
     arr.push(&JsValue::from_str(content));
     let bag = web_sys::BlobPropertyBag::new();
     bag.set_type(mime);
     if let Ok(blob) = web_sys::Blob::new_with_str_sequence_and_options(&arr, &bag) {
-        if let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) {
-            if let Ok(el) = document().create_element("a") {
-                if let Ok(a) = el.dyn_into::<web_sys::HtmlAnchorElement>() {
-                    a.set_href(&url);
-                    a.set_download(filename);
-                    a.click();
-                }
-            }
-            let _ = web_sys::Url::revoke_object_url(&url);
-        }
+        trigger_blob_download(&blob, filename);
     }
 }
 
@@ -643,17 +1499,20 @@ pub fn short_iso_time(raw: &str) -> String {
         };
     }
     if let Some((_, d)) = parse_local_date(t) {
-        return format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}",
-            d.get_full_year(),
-            d.get_month() + 1,
-            d.get_date(),
-            d.get_hours(),
-            d.get_minutes(),
+        return crate::api::sbuf!(
+            crate::api::PadVal(&(d.get_full_year()), 4),
+            "-",
+            crate::api::PadVal(&(d.get_month() + 1), 2),
+            "-",
+            crate::api::PadVal(&(d.get_date()), 2),
+            " ",
+            crate::api::PadVal(&(d.get_hours()), 2),
+            ":",
+            crate::api::PadVal(&(d.get_minutes()), 2)
         );
     }
     if t.len() >= 16 && t.as_bytes().get(10) == Some(&b'T') {
-        return format!("{} {}", &t[..10], &t[11..16]);
+        return crate::api::sbuf!(&t[..10], " ", &t[11..16]);
     }
     if t.len() >= 10 {
         return t[..10].to_string();
@@ -670,7 +1529,11 @@ pub fn format_local_time_parts(raw: &str) -> (String, String, String) {
         return ("—".to_string(), String::new(), String::new());
     }
     if is_date_only(t) || (!t.contains('T') && !t.contains(':')) {
-        return (String::new(), t.to_string(), format!("Date: {t}"));
+        return (
+            String::new(),
+            t.to_string(),
+            crate::api::fmt_pre("Date: ", &(t)),
+        );
     }
     let Some((ms, d)) = parse_local_date(t) else {
         return (String::new(), t.to_string(), t.to_string());
@@ -683,26 +1546,26 @@ pub fn format_local_time_parts(raw: &str) -> (String, String, String) {
         if s < 60 {
             "just now".to_string()
         } else if s < 3600 {
-            format!("{}m ago", s / 60)
+            crate::api::fmt_suf(&(s / 60), "m ago")
         } else if s < 86_400 {
-            format!("{}h ago", s / 3600)
+            crate::api::fmt_suf(&(s / 3600), "h ago")
         } else if s < 86_400 * 30 {
-            format!("{}d ago", s / 86_400)
+            crate::api::fmt_suf(&(s / 86_400), "d ago")
         } else if s < 86_400 * 365 {
-            format!("{}mo ago", s / (86_400 * 30))
+            crate::api::fmt_suf(&(s / (86_400 * 30)), "mo ago")
         } else {
-            format!("{}y ago", s / (86_400 * 365))
+            crate::api::fmt_suf(&(s / (86_400 * 365)), "y ago")
         }
     } else {
         let s = (-diff_s) as u64;
         if s < 60 {
             "in <1m".to_string()
         } else if s < 3600 {
-            format!("in {}m", s / 60)
+            crate::api::fmt_wrap("in ", &(s / 60), "m")
         } else if s < 86_400 {
-            format!("in {}h", s / 3600)
+            crate::api::fmt_wrap("in ", &(s / 3600), "h")
         } else {
-            format!("in {}d", s / 86_400)
+            crate::api::fmt_wrap("in ", &(s / 86_400), "d")
         }
     };
 
@@ -716,7 +1579,17 @@ pub fn format_local_time_parts(raw: &str) -> (String, String, String) {
     let now_year = js_sys::Date::new_0().get_full_year();
 
     let local_display = if year != now_year {
-        format!("{year:04}-{month:02}-{day:02} {hour24:02}:{min:02}")
+        crate::api::sbuf!(
+            crate::api::PadVal(&(year), 4),
+            "-",
+            crate::api::PadVal(&(month), 2),
+            "-",
+            crate::api::PadVal(&(day), 2),
+            " ",
+            crate::api::PadVal(&(hour24), 2),
+            ":",
+            crate::api::PadVal(&(min), 2)
+        )
     } else {
         let (ampm, hour12) = match hour24 {
             0 => ("AM", 12),
@@ -724,10 +1597,34 @@ pub fn format_local_time_parts(raw: &str) -> (String, String, String) {
             12 => ("PM", 12),
             _ => ("PM", hour24 - 12),
         };
-        format!("{} {day}, {hour12:02}:{min:02} {ampm}", MONTHS[month_idx])
+        crate::api::sbuf!(
+            MONTHS[month_idx],
+            " ",
+            day,
+            ", ",
+            crate::api::PadVal(&(hour12), 2),
+            ":",
+            crate::api::PadVal(&(min), 2),
+            " ",
+            ampm
+        )
     };
-    let full_tooltip =
-        format!("Local: {year:04}-{month:02}-{day:02} {hour24:02}:{min:02}:{sec:02} · UTC: {t}");
+    let full_tooltip = crate::api::sbuf!(
+        "Local: ",
+        crate::api::PadVal(&(year), 4),
+        "-",
+        crate::api::PadVal(&(month), 2),
+        "-",
+        crate::api::PadVal(&(day), 2),
+        " ",
+        crate::api::PadVal(&(hour24), 2),
+        ":",
+        crate::api::PadVal(&(min), 2),
+        ":",
+        crate::api::PadVal(&(sec), 2),
+        " · UTC: ",
+        t
+    );
     (relative_age, local_display, full_tooltip)
 }
 
@@ -742,13 +1639,7 @@ fn format_channel_label(raw: &str) -> String {
         "torznab" => "Torznab".to_string(),
         "newznab" => "Newznab".to_string(),
         "rss" => "RSS".to_string(),
-        _ => {
-            let mut chars = c.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                None => String::new(),
-            }
-        }
+        _ => cap_first_ascii(c),
     }
 }
 
@@ -768,13 +1659,14 @@ pub fn format_indexer_badge(raw_id: &str, raw_name: &str, raw_channel: &str) -> 
             "red" | "redacted" => "RED".to_string(),
             "ops" | "orpheus" => "OPS".to_string(),
             "" => "IRC".to_string(),
-            _ if orig_rest.chars().any(char::is_uppercase) => orig_rest.to_string(),
+            _ if orig_rest.chars().any(|c| c.is_ascii_uppercase()) => orig_rest.to_string(),
             _ if orig_rest.len() <= 4 => orig_rest.to_ascii_uppercase(),
             _ => {
-                let mut chars = orig_rest.chars();
-                match chars.next() {
-                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                    None => "IRC".to_string(),
+                let s = cap_first_ascii(orig_rest);
+                if s.is_empty() {
+                    "IRC".to_string()
+                } else {
+                    s
                 }
             }
         };
@@ -786,7 +1678,7 @@ pub fn format_indexer_badge(raw_id: &str, raw_name: &str, raw_channel: &str) -> 
         let label = if s.is_empty() {
             "Prowlarr".to_string()
         } else {
-            format!("Prowlarr #{s}")
+            crate::api::fmt_pre("Prowlarr #", &(s))
         };
         (label, "Prowlarr".to_string())
     } else if let Some(suffix) = id_lc.strip_prefix("jackett:") {
@@ -794,7 +1686,7 @@ pub fn format_indexer_badge(raw_id: &str, raw_name: &str, raw_channel: &str) -> 
         let label = if s.is_empty() {
             "Jackett".to_string()
         } else {
-            format!("Jackett #{s}")
+            crate::api::fmt_pre("Jackett #", &(s))
         };
         (label, "Jackett".to_string())
     } else if let Some(suffix) = id_lc.strip_prefix("torznab:") {
@@ -886,7 +1778,12 @@ pub fn schedule_detail_str(v: &Value) -> String {
 
     let mut parts: Vec<String> = Vec::new();
     if season > 0 || episode > 0 {
-        parts.push(format!("S{season:02}E{episode:02}"));
+        parts.push(crate::api::sbuf!(
+            "S",
+            crate::api::PadVal(&(season), 2),
+            "E",
+            crate::api::PadVal(&(episode), 2)
+        ));
     }
     if !ep_title.is_empty() {
         parts.push(ep_title.to_string());
@@ -911,11 +1808,12 @@ pub fn format_event_summary(ev: &Value) -> (String, String, String) {
     };
     let ts_raw = s_field(ev, &["at", "timestamp", "created_at", "ts"]).trim();
     let ts_out = if let Some((_, d)) = parse_local_date(ts_raw) {
-        format!(
-            "{:02}:{:02}:{:02}",
-            d.get_hours(),
-            d.get_minutes(),
-            d.get_seconds()
+        crate::api::sbuf!(
+            crate::api::PadVal(&(d.get_hours()), 2),
+            ":",
+            crate::api::PadVal(&(d.get_minutes()), 2),
+            ":",
+            crate::api::PadVal(&(d.get_seconds()), 2)
         )
     } else if ts_raw.len() >= 19 && ts_raw.as_bytes().get(10) == Some(&b'T') {
         ts_raw[11..19].to_string()
@@ -942,7 +1840,7 @@ pub fn format_event_summary(ev: &Value) -> (String, String, String) {
                 Value::Number(n) => n.to_string(),
                 _ => continue,
             };
-            parts.push(format!("{}: {rendered}", k.replace('_', " ")));
+            parts.push(crate::api::sbuf!(k.replace('_', " "), ": ", rendered));
             if parts.len() >= 5 {
                 break;
             }
@@ -1014,25 +1912,119 @@ pub fn item_completion_pct(v: &Value) -> f64 {
     0.0
 }
 
+#[inline(never)]
+pub fn fmt_fixed(v: f64, decimals: u8) -> String {
+    if !v.is_finite() {
+        return match decimals {
+            0 => "0".to_string(),
+            1 => "0.0".to_string(),
+            _ => "0.00".to_string(),
+        };
+    }
+    let neg = v < 0.0;
+    let abs = if neg { -v } else { v };
+    let scale: u64 = match decimals {
+        0 => 1,
+        1 => 10,
+        _ => 100,
+    };
+    let scaled_f = (abs * (scale as f64)).round();
+    let scaled = if scaled_f >= (u64::MAX as f64) {
+        u64::MAX
+    } else {
+        scaled_f as u64
+    };
+    if scaled == 0 {
+        return match decimals {
+            0 => "0".to_string(),
+            1 => "0.0".to_string(),
+            _ => "0.00".to_string(),
+        };
+    }
+    let whole = scaled / scale;
+    let frac = scaled % scale;
+    let sign = if neg { "-" } else { "" };
+    match decimals {
+        0 => crate::api::sbuf!(sign, whole),
+        1 => crate::api::sbuf!(sign, whole, ".", frac),
+        _ => crate::api::sbuf!(sign, whole, ".", crate::api::PadVal(&(frac), 2)),
+    }
+}
+
+pub fn fmt_fixed0(v: f64) -> String {
+    fmt_fixed(v, 0)
+}
+
+pub fn fmt_fixed1(v: f64) -> String {
+    fmt_fixed(v, 1)
+}
+
+pub fn fmt_fixed2(v: f64) -> String {
+    fmt_fixed(v, 2)
+}
+
+#[inline(never)]
+pub fn fmt_trimmed2(v: f64) -> String {
+    let s = fmt_fixed(v, 2);
+    if !s.contains('.') {
+        return s;
+    }
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[inline(never)]
+pub fn cap_first_ascii(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = String::with_capacity(s.len());
+            out.push(first.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+#[inline(never)]
+pub fn cap_first_lower_rest_ascii(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = String::with_capacity(s.len());
+            out.push(first.to_ascii_uppercase());
+            out.push_str(&chars.as_str().to_ascii_lowercase());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+#[inline(never)]
 pub fn fmt_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {
-        return format!("{bytes} B");
+        return crate::api::fmt_suf(&(bytes), " B");
     }
-    let mut val = bytes as f64;
+    let mut div = 1u64;
     let mut idx = 0usize;
-    while val >= 1024.0 && idx < UNITS.len() - 1 {
-        val /= 1024.0;
+    while bytes / div >= 1024 && idx < UNITS.len() - 1 {
+        div *= 1024;
         idx += 1;
     }
-    format!("{val:.2} {}", UNITS[idx])
+    crate::api::sbuf!(fmt_fixed2((bytes as f64) / (div as f64)), " ", UNITS[idx])
 }
 
 pub fn fmt_speed(bps: u64) -> String {
     if bps == 0 {
         return "0 B/s".to_string();
     }
-    format!("{}/s", fmt_bytes(bps))
+    crate::api::fmt_suf(&(fmt_bytes(bps)), "/s")
 }
 
 pub fn fmt_duration(secs: i64) -> String {
@@ -1043,18 +2035,647 @@ pub fn fmt_duration(secs: i64) -> String {
     let h = (secs % 86400) / 3600;
     let m = (secs % 3600) / 60;
     if d > 0 {
-        format!("{d}d {h}h")
+        crate::api::sbuf!(d, "d ", h, "h")
     } else if h > 0 {
-        format!("{h}h {m}m")
+        crate::api::sbuf!(h, "h ", m, "m")
     } else if m > 0 {
-        format!("{m}m")
+        crate::api::fmt_suf(&(m), "m")
     } else {
-        format!("{secs}s")
+        crate::api::fmt_suf(&(secs), "s")
     }
 }
+
+#[inline(never)]
+pub fn js_err_msg(e: &JsValue) -> String {
+    if let Some(s) = e.as_string() {
+        return s;
+    }
+    String::from(js_sys::JsString::from(e.clone()))
+}
+
+#[inline(never)]
+fn js_api_err(status: u16, prefix: &str, e: &JsValue) -> ApiError {
+    ApiError {
+        status,
+        message: cat2(prefix, &js_err_msg(e)),
+    }
+}
+
+#[inline(never)]
+pub fn cat2(a: &str, b: &str) -> String {
+    let mut s = String::with_capacity(a.len() + b.len());
+    s.push_str(a);
+    s.push_str(b);
+    s
+}
+
+#[inline(never)]
+pub fn cat3(a: &str, b: &str, c: &str) -> String {
+    let mut s = String::with_capacity(a.len() + b.len() + c.len());
+    s.push_str(a);
+    s.push_str(b);
+    s.push_str(c);
+    s
+}
+
+#[allow(dead_code)]
+#[inline(never)]
+pub fn cat4(a: &str, b: &str, c: &str, d: &str) -> String {
+    let mut s = String::with_capacity(a.len() + b.len() + c.len() + d.len());
+    s.push_str(a);
+    s.push_str(b);
+    s.push_str(c);
+    s.push_str(d);
+    s
+}
+
+#[inline(never)]
+pub fn str_push(out: &mut String, s: &str) {
+    out.push_str(s);
+}
+
+#[inline(never)]
+pub fn str_push_u64(out: &mut String, n: u64) {
+    crate::json_lite::push_u64(out, n);
+}
+
+#[inline(never)]
+pub fn str_push_i64(out: &mut String, n: i64) {
+    crate::json_lite::push_i64(out, n);
+}
+
+#[inline(never)]
+pub fn str_push_bool(out: &mut String, b: bool) {
+    out.push_str(if b { "true" } else { "false" });
+}
+
+#[inline(never)]
+pub fn str_push_char(out: &mut String, c: char) {
+    out.push(c);
+}
+
+#[inline(never)]
+pub fn str_push_f64(out: &mut String, f: f64) {
+    if f.is_nan() {
+        out.push_str("NaN");
+        return;
+    }
+    if f.is_infinite() {
+        out.push_str(if f.is_sign_negative() { "-inf" } else { "inf" });
+        return;
+    }
+    crate::json_lite::Number::F64(f).push_to_string(out);
+}
+
+#[inline(never)]
+pub fn str_push_api_err(out: &mut String, e: &ApiError) {
+    if e.status > 0 {
+        out.push_str("HTTP ");
+        crate::json_lite::push_u64(out, e.status as u64);
+        out.push_str(": ");
+    }
+    out.push_str(&e.message);
+}
+
+#[inline(never)]
+pub fn str_push_pad_i64(out: &mut String, n: i64, width: usize) {
+    let mut tmp = String::new();
+    let neg = n < 0;
+    crate::json_lite::push_u64(&mut tmp, n.unsigned_abs());
+    let used = tmp.len() + usize::from(neg);
+    if neg {
+        out.push('-');
+    }
+    for _ in used..width {
+        out.push('0');
+    }
+    out.push_str(&tmp);
+}
+
+#[inline(never)]
+pub fn str_push_pad_u64(out: &mut String, n: u64, width: usize) {
+    let mut tmp = String::new();
+    crate::json_lite::push_u64(&mut tmp, n);
+    for _ in tmp.len()..width {
+        out.push('0');
+    }
+    out.push_str(&tmp);
+}
+
+#[inline(never)]
+pub fn str_push_signed(out: &mut String, n: i64) {
+    if n >= 0 {
+        out.push('+');
+        crate::json_lite::push_u64(out, n as u64);
+    } else {
+        crate::json_lite::push_i64(out, n);
+    }
+}
+
+#[inline(never)]
+pub fn cat_su(pre: &str, n: u64) -> String {
+    let mut s = String::with_capacity(pre.len() + 8);
+    s.push_str(pre);
+    crate::json_lite::push_u64(&mut s, n);
+    s
+}
+
+#[inline(never)]
+pub fn cat_us(n: u64, suf: &str) -> String {
+    let mut s = String::with_capacity(suf.len() + 8);
+    crate::json_lite::push_u64(&mut s, n);
+    s.push_str(suf);
+    s
+}
+
+#[inline(never)]
+pub fn cat_sus(pre: &str, n: u64, suf: &str) -> String {
+    let mut s = String::with_capacity(pre.len() + suf.len() + 8);
+    s.push_str(pre);
+    crate::json_lite::push_u64(&mut s, n);
+    s.push_str(suf);
+    s
+}
+
+#[inline(never)]
+pub fn cat_si(pre: &str, n: i64) -> String {
+    let mut s = String::with_capacity(pre.len() + 8);
+    s.push_str(pre);
+    crate::json_lite::push_i64(&mut s, n);
+    s
+}
+
+#[inline(never)]
+pub fn cat_is(n: i64, suf: &str) -> String {
+    let mut s = String::with_capacity(suf.len() + 8);
+    crate::json_lite::push_i64(&mut s, n);
+    s.push_str(suf);
+    s
+}
+
+#[inline(never)]
+pub fn cat_sis(pre: &str, n: i64, suf: &str) -> String {
+    let mut s = String::with_capacity(pre.len() + suf.len() + 8);
+    s.push_str(pre);
+    crate::json_lite::push_i64(&mut s, n);
+    s.push_str(suf);
+    s
+}
+
+#[inline(never)]
+pub fn u64_str(n: u64) -> String {
+    let mut s = String::new();
+    crate::json_lite::push_u64(&mut s, n);
+    s
+}
+
+#[inline(never)]
+pub fn i64_str(n: i64) -> String {
+    let mut s = String::new();
+    crate::json_lite::push_i64(&mut s, n);
+    s
+}
+
+pub trait PadInt {
+    fn push_pad(&self, out: &mut String, width: usize);
+}
+
+pub trait SignedInt {
+    fn push_signed(&self, out: &mut String);
+}
+
+macro_rules! impl_pad_u {
+    ($($t:ty),*) => {
+        $(impl PadInt for $t {
+            #[inline]
+            fn push_pad(&self, out: &mut String, width: usize) {
+                str_push_pad_u64(out, *self as u64, width);
+            }
+        })*
+    };
+}
+macro_rules! impl_pad_i {
+    ($($t:ty),*) => {
+        $(
+            impl PadInt for $t {
+                #[inline]
+                fn push_pad(&self, out: &mut String, width: usize) {
+                    str_push_pad_i64(out, *self as i64, width);
+                }
+            }
+            impl SignedInt for $t {
+                #[inline]
+                fn push_signed(&self, out: &mut String) {
+                    str_push_signed(out, *self as i64);
+                }
+            }
+        )*
+    };
+}
+impl_pad_u!(u8, u16, u32, u64, usize);
+impl_pad_i!(i8, i16, i32, i64, isize);
+impl<T: PadInt + ?Sized> PadInt for &T {
+    #[inline]
+    fn push_pad(&self, out: &mut String, width: usize) {
+        (**self).push_pad(out, width);
+    }
+}
+impl<T: SignedInt + ?Sized> SignedInt for &T {
+    #[inline]
+    fn push_signed(&self, out: &mut String) {
+        (**self).push_signed(out);
+    }
+}
+
+pub struct PadVal<T>(pub T, pub usize);
+pub struct SignedVal<T>(pub T);
+
+impl<T: PadInt> FmtPush for PadVal<T> {
+    #[inline]
+    fn push_to(&self, out: &mut String) {
+        self.0.push_pad(out, self.1);
+    }
+}
+
+impl<T: SignedInt> FmtPush for SignedVal<T> {
+    #[inline]
+    fn push_to(&self, out: &mut String) {
+        self.0.push_signed(out);
+    }
+}
+
+pub trait FmtPush {
+    fn push_to(&self, out: &mut String);
+
+    #[inline]
+    fn pre(&self, a: &str) -> String {
+        let mut s = String::from(a);
+        self.push_to(&mut s);
+        s
+    }
+
+    #[inline]
+    fn suf(&self, b: &str) -> String {
+        let mut s = String::new();
+        self.push_to(&mut s);
+        str_push(&mut s, b);
+        s
+    }
+
+    #[inline]
+    fn wrap(&self, a: &str, b: &str) -> String {
+        let mut s = String::from(a);
+        self.push_to(&mut s);
+        str_push(&mut s, b);
+        s
+    }
+
+    #[inline]
+    fn one(&self) -> String {
+        let mut s = String::new();
+        self.push_to(&mut s);
+        s
+    }
+}
+
+impl<T: FmtPush + ?Sized> FmtPush for &T {
+    #[inline]
+    fn push_to(&self, out: &mut String) {
+        (**self).push_to(out);
+    }
+    #[inline]
+    fn pre(&self, a: &str) -> String {
+        (**self).pre(a)
+    }
+    #[inline]
+    fn suf(&self, b: &str) -> String {
+        (**self).suf(b)
+    }
+    #[inline]
+    fn wrap(&self, a: &str, b: &str) -> String {
+        (**self).wrap(a, b)
+    }
+    #[inline]
+    fn one(&self) -> String {
+        (**self).one()
+    }
+}
+
+impl FmtPush for str {
+    #[inline]
+    fn push_to(&self, out: &mut String) {
+        str_push(out, self);
+    }
+    #[inline]
+    fn pre(&self, a: &str) -> String {
+        cat2(a, self)
+    }
+    #[inline]
+    fn suf(&self, b: &str) -> String {
+        cat2(self, b)
+    }
+    #[inline]
+    fn wrap(&self, a: &str, b: &str) -> String {
+        cat3(a, self, b)
+    }
+    #[inline]
+    fn one(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl FmtPush for String {
+    #[inline]
+    fn push_to(&self, out: &mut String) {
+        str_push(out, self.as_str());
+    }
+    #[inline]
+    fn pre(&self, a: &str) -> String {
+        cat2(a, self.as_str())
+    }
+    #[inline]
+    fn suf(&self, b: &str) -> String {
+        cat2(self.as_str(), b)
+    }
+    #[inline]
+    fn wrap(&self, a: &str, b: &str) -> String {
+        cat3(a, self.as_str(), b)
+    }
+    #[inline]
+    fn one(&self) -> String {
+        self.clone()
+    }
+}
+
+impl FmtPush for std::borrow::Cow<'_, str> {
+    #[inline]
+    fn push_to(&self, out: &mut String) {
+        str_push(out, self.as_ref());
+    }
+    #[inline]
+    fn pre(&self, a: &str) -> String {
+        cat2(a, self.as_ref())
+    }
+    #[inline]
+    fn suf(&self, b: &str) -> String {
+        cat2(self.as_ref(), b)
+    }
+    #[inline]
+    fn wrap(&self, a: &str, b: &str) -> String {
+        cat3(a, self.as_ref(), b)
+    }
+}
+
+macro_rules! impl_fmt_u {
+    ($($t:ty),*) => {
+        $(impl FmtPush for $t {
+            #[inline]
+            fn push_to(&self, out: &mut String) {
+                str_push_u64(out, *self as u64);
+            }
+            #[inline]
+            fn pre(&self, a: &str) -> String {
+                cat_su(a, *self as u64)
+            }
+            #[inline]
+            fn suf(&self, b: &str) -> String {
+                cat_us(*self as u64, b)
+            }
+            #[inline]
+            fn wrap(&self, a: &str, b: &str) -> String {
+                cat_sus(a, *self as u64, b)
+            }
+            #[inline]
+            fn one(&self) -> String {
+                u64_str(*self as u64)
+            }
+        })*
+    };
+}
+
+macro_rules! impl_fmt_i {
+    ($($t:ty),*) => {
+        $(impl FmtPush for $t {
+            #[inline]
+            fn push_to(&self, out: &mut String) {
+                str_push_i64(out, *self as i64);
+            }
+            #[inline]
+            fn pre(&self, a: &str) -> String {
+                cat_si(a, *self as i64)
+            }
+            #[inline]
+            fn suf(&self, b: &str) -> String {
+                cat_is(*self as i64, b)
+            }
+            #[inline]
+            fn wrap(&self, a: &str, b: &str) -> String {
+                cat_sis(a, *self as i64, b)
+            }
+            #[inline]
+            fn one(&self) -> String {
+                i64_str(*self as i64)
+            }
+        })*
+    };
+}
+
+impl_fmt_u!(u8, u16, u32, u64, usize);
+impl_fmt_i!(i8, i16, i32, i64, isize);
+
+impl FmtPush for bool {
+    #[inline]
+    fn push_to(&self, out: &mut String) {
+        str_push_bool(out, *self);
+    }
+}
+
+impl FmtPush for char {
+    #[inline]
+    fn push_to(&self, out: &mut String) {
+        str_push_char(out, *self);
+    }
+}
+
+impl FmtPush for f32 {
+    #[inline]
+    fn push_to(&self, out: &mut String) {
+        str_push_f64(out, *self as f64);
+    }
+}
+
+impl FmtPush for f64 {
+    #[inline]
+    fn push_to(&self, out: &mut String) {
+        str_push_f64(out, *self);
+    }
+}
+
+impl FmtPush for ApiError {
+    #[inline]
+    fn push_to(&self, out: &mut String) {
+        str_push_api_err(out, self);
+    }
+}
+
+impl FmtPush for crate::json_lite::Number {
+    #[inline]
+    fn push_to(&self, out: &mut String) {
+        self.push_to_string(out);
+    }
+}
+
+impl FmtPush for Value {
+    #[inline(never)]
+    fn push_to(&self, out: &mut String) {
+        if let Ok(s) = crate::json_lite::to_string(self) {
+            out.push_str(&s);
+        }
+    }
+}
+
+#[inline]
+pub fn fmt_pre<T: FmtPush + ?Sized>(pre: &str, v: &T) -> String {
+    v.pre(pre)
+}
+
+#[inline]
+pub fn fmt_suf<T: FmtPush + ?Sized>(v: &T, suf: &str) -> String {
+    v.suf(suf)
+}
+
+#[inline]
+pub fn fmt_wrap<T: FmtPush + ?Sized>(pre: &str, v: &T, suf: &str) -> String {
+    v.wrap(pre, suf)
+}
+
+#[allow(dead_code)]
+#[inline]
+pub fn fmt_one<T: FmtPush + ?Sized>(v: &T) -> String {
+    v.one()
+}
+
+macro_rules! sbuf {
+    ($($part:expr),+ $(,)?) => {{
+        let mut __s = ::std::string::String::new();
+        $( $crate::api::FmtPush::push_to(&($part), &mut __s); )+
+        __s
+    }};
+}
+
+pub(crate) use sbuf;
 
 pub fn url_encode(raw: &str) -> String {
     js_sys::encode_uri_component(raw)
         .as_string()
         .unwrap_or_else(|| raw.to_string())
+}
+
+#[cfg(test)]
+mod api_ws_tests {
+    use super::{compute_ws_backoff_ms, fmt_fixed1, fmt_fixed2, parse_retry_after_header};
+
+    #[test]
+    fn ws_backoff_matches_schedule_with_jitter() {
+        assert_eq!(compute_ws_backoff_ms(0, 0.5), 1000);
+        assert_eq!(compute_ws_backoff_ms(1, 0.5), 2000);
+        assert_eq!(compute_ws_backoff_ms(2, 0.5), 4000);
+        assert_eq!(compute_ws_backoff_ms(3, 0.5), 8000);
+        assert_eq!(compute_ws_backoff_ms(4, 0.5), 16000);
+        assert_eq!(compute_ws_backoff_ms(5, 0.5), 30000);
+        assert_eq!(compute_ws_backoff_ms(12, 0.5), 30000);
+        assert!(compute_ws_backoff_ms(0, 0.0) >= 750);
+        assert!(compute_ws_backoff_ms(5, 0.999) <= 37500);
+    }
+
+    #[test]
+    fn retry_after_header_parses_and_clamps() {
+        assert_eq!(parse_retry_after_header("12"), Some(12));
+        assert_eq!(parse_retry_after_header("0"), Some(1));
+        assert_eq!(parse_retry_after_header("99999"), Some(3600));
+        assert_eq!(parse_retry_after_header("abc"), None);
+    }
+
+    #[test]
+    fn fixed_point_formats_accurately() {
+        assert_eq!(fmt_fixed1(12.34), "12.3");
+        assert_eq!(fmt_fixed1(-0.04), "0.0");
+        assert_eq!(fmt_fixed2(1.056), "1.06");
+    }
+
+    #[test]
+    fn sbuf_and_pad_match_std_format() {
+        use super::{fmt_pre, fmt_suf, fmt_wrap, sbuf, PadVal, SignedVal};
+        assert_eq!(fmt_pre("id=", &42u64), "id=42");
+        assert_eq!(fmt_suf(&-7i64, "s"), "-7s");
+        assert_eq!(fmt_wrap("(", &"ok", ")"), "(ok)");
+        assert_eq!(sbuf!("S", PadVal(3i64, 2), "E", PadVal(12u32, 2)), "S03E12");
+        assert_eq!(sbuf!(PadVal(-5i64, 2)), "-5");
+        assert_eq!(sbuf!(PadVal(-5i64, 4)), "-005");
+        assert_eq!(sbuf!(PadVal(2026u32, 4)), "2026");
+        assert_eq!(sbuf!(SignedVal(0i64)), "+0");
+        assert_eq!(sbuf!(SignedVal(15i32)), "+15");
+        assert_eq!(sbuf!(SignedVal(-9i64)), "-9");
+    }
+
+    #[test]
+    fn summarize_qbit_fleet_tracks_nonzero_and_drops_cleanly_to_zero() {
+        use super::{summarize_qbit_fleet, QbitFleetSummary};
+        use crate::json_lite::json;
+
+        let active = vec![
+            json!({
+                "instance_id": "q1",
+                "server_state": {
+                    "dl_info_speed": 1_500_000,
+                    "up_info_speed": 250_000,
+                    "use_alt_speed_limits": true,
+                    "session_paused": false,
+                }
+            }),
+            json!({
+                "instance_id": "q2",
+                "server_state": {
+                    "dl_info_speed": 500_000,
+                    "up_info_speed": 750_000,
+                    "use_alt_speed_limits": false,
+                    "session_paused": true,
+                }
+            }),
+        ];
+        assert_eq!(
+            summarize_qbit_fleet(&active),
+            QbitFleetSummary {
+                dl_bps: 2_000_000,
+                ul_bps: 1_000_000,
+                any_alt: true,
+                any_paused: true,
+            }
+        );
+
+        let idle = vec![
+            json!({
+                "instance_id": "q1",
+                "server_state": {
+                    "dl_info_speed": 0,
+                    "up_info_speed": 0,
+                    "use_alt_speed_limits": false,
+                    "session_paused": false,
+                }
+            }),
+            json!({
+                "instance_id": "q2",
+                "server_state": null
+            }),
+        ];
+        assert_eq!(
+            summarize_qbit_fleet(&idle),
+            QbitFleetSummary {
+                dl_bps: 0,
+                ul_bps: 0,
+                any_alt: false,
+                any_paused: false,
+            }
+        );
+    }
 }

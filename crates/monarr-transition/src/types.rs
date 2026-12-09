@@ -978,41 +978,19 @@ pub struct MonarrLiveSnapshot {
 }
 
 /// Optional build/runtime parameters for `build_transition_plan_with_options`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TransitionPlanOptions {
-    pub bt_native_compiled: bool,
     pub compiled_modules: Option<Vec<ModuleId>>,
     pub bind_addr: Option<String>,
     pub container_mode: Option<bool>,
 }
 
-impl Default for TransitionPlanOptions {
-    fn default() -> Self {
-        Self {
-            bt_native_compiled: true,
-            compiled_modules: None,
-            bind_addr: None,
-            container_mode: None,
-        }
-    }
-}
-
 /// Optional build/runtime parameters for `build_cutover_patch_with_options`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CutoverOptions {
-    pub bt_native_compiled: bool,
     pub compiled_modules: Option<Vec<ModuleId>>,
-}
-
-impl Default for CutoverOptions {
-    fn default() -> Self {
-        Self {
-            bt_native_compiled: true,
-            compiled_modules: None,
-        }
-    }
 }
 
 #[cfg(test)]

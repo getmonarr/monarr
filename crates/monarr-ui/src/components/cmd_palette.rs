@@ -1,14 +1,13 @@
 use crate::api::{
-    api_get, api_post, api_post_urlencoded, arr_field, b_field, f_field, s_field, url_encode,
-    window,
+    api_get, arr_field, b_field, f_field, fmt_trimmed2, s_field, spawn_req_cb, url_encode, window,
 };
-use crate::components::icons::{Icon, IconKind};
+use crate::components::dom::{self, IconKind};
+use crate::json_lite::{json, Value};
 use crate::state::{
     AppState, DetailTarget, LibraryTab, LiveTvSubTab, OpsTab, PipelineTab, RequestsTab, Route,
     SettingsTab,
 };
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -31,18 +30,76 @@ enum CmdAction {
     PauseAllTransfers,
     ResumeAllTransfers,
     ToggleAltSpeed,
-    OpenBtDials,
+    OpenQbitFleet,
+    OpenQbitCats,
     ToggleTheme,
     ToggleDensity,
     ToggleIncognito,
     SetUiScale(&'static str),
 }
 
-#[component]
-pub fn CmdPalette() -> impl IntoView {
+#[inline(never)]
+fn spawn_control_all_transfers(
+    app: AppState,
+    action: &'static str,
+    ok_verb: &'static str,
+    err_verb: &'static str,
+) {
+    spawn_req_cb(
+        app,
+        "GET",
+        "/api/v1/transfers".to_string(),
+        None,
+        None,
+        err_verb,
+        Box::new(move |v| {
+            let want_paused = action == "resume";
+            let hashes: Vec<String> = arr_field(&v, &["transfers", "items"])
+                .iter()
+                .filter_map(|t| {
+                    let h = s_field(t, &["info_hash", "hash"]).trim();
+                    if h.is_empty() {
+                        return None;
+                    }
+                    let st = s_field(t, &["state"]).to_ascii_lowercase();
+                    let cs = s_field(t, &["client_state"]).to_ascii_lowercase();
+                    let is_paused = st.contains("pause")
+                        || st.contains("stop")
+                        || cs.contains("pause")
+                        || cs.contains("stop");
+                    (is_paused == want_paused).then(|| h.to_string())
+                })
+                .collect();
+            if hashes.is_empty() {
+                app.toast("info", crate::api::fmt_pre("No transfers to ", &(action)));
+                return;
+            }
+            let cnt = hashes.len();
+            spawn_req_cb(
+                app,
+                "POST",
+                "/api/v1/transfers/batch".to_string(),
+                Some(json!({
+                    "hashes": hashes,
+                    "action": { "action": action },
+                    "dry_run": false
+                })),
+                None,
+                err_verb,
+                Box::new(move |_| {
+                    app.toast("ok", crate::api::sbuf!(ok_verb, " ", cnt, " transfer(s)"));
+                    app.trigger_refresh();
+                }),
+            );
+        }),
+    );
+}
+
+#[inline(never)]
+pub fn cmd_palette() -> AnyView {
     let app = expect_context::<AppState>();
     let query = RwSignal::new(String::new());
-    let selected = RwSignal::new(0usize);
+    let selected = RwSignal::new(0u64);
     let catalog_cache = RwSignal::new(Vec::<Value>::new());
     let transfer_cache = RwSignal::new(Vec::<Value>::new());
     let livetv_channels = RwSignal::new(Vec::<Value>::new());
@@ -86,9 +143,11 @@ pub fn CmdPalette() -> impl IntoView {
                 return;
             }
             let include_adult = if incog { "false" } else { "true" };
-            let url = format!(
-                "/api/v1/livetv/channels/page?q={}&limit=8&include_adult={include_adult}",
-                url_encode(&q)
+            let url = crate::api::sbuf!(
+                "/api/v1/livetv/channels/page?q=",
+                url_encode(&q),
+                "&limit=8&include_adult=",
+                include_adult
             );
             spawn_local(async move {
                 if let Ok(v) = api_get(&url).await {
@@ -107,7 +166,7 @@ pub fn CmdPalette() -> impl IntoView {
     });
 
     let entries = move || -> Vec<CmdEntry> {
-        let q = query.get().trim().to_lowercase();
+        let q = query.get().trim().to_ascii_lowercase();
         let is_admin = app.auth.get().is_admin;
         let livetv_compiled = app.is_module_compiled("live-tv");
         let mut all = Vec::new();
@@ -145,9 +204,9 @@ pub fn CmdPalette() -> impl IntoView {
                     Route::Library(LibraryTab::Collections),
                 ),
                 (
-                    "Schedule & Horizon",
+                    "Library · Schedule & Horizon",
                     "g c · Month, Week, Agenda, Radar",
-                    Route::Schedule,
+                    Route::Library(LibraryTab::Schedule),
                 ),
                 (
                     "Discover & Requests",
@@ -156,7 +215,7 @@ pub fn CmdPalette() -> impl IntoView {
                 ),
                 (
                     "Pipeline · Transfers",
-                    "g p · Active Torrents & Native BT Dials",
+                    "g p · Active Torrents & qBittorrent Control",
                     Route::Pipeline(PipelineTab::Transfers),
                 ),
                 (
@@ -298,18 +357,22 @@ pub fn CmdPalette() -> impl IntoView {
             });
             all.push(CmdEntry {
                 group: "BT Action",
-                title: "Toggle Alt Speed".to_string(),
-                subtitle: "Switch global alternative speed limits".to_string(),
+                title: "Toggle Alt-Speed (Turtle)".to_string(),
+                subtitle: "Switch qBittorrent alternative speed limits".to_string(),
                 action: CmdAction::ToggleAltSpeed,
             });
-            if app.is_module_running("bt-native") {
-                all.push(CmdEntry {
-                    group: "BT Action",
-                    title: "Open BT Dials".to_string(),
-                    subtitle: "Presets, RL Auto-Tune, Canary & 54 live tuning dials".to_string(),
-                    action: CmdAction::OpenBtDials,
-                });
-            }
+            all.push(CmdEntry {
+                group: "BT Action",
+                title: "qBittorrent Fleet & Preferences".to_string(),
+                subtitle: "VPN kill-switch, safe preferences, diagnostics & logs".to_string(),
+                action: CmdAction::OpenQbitFleet,
+            });
+            all.push(CmdEntry {
+                group: "BT Action",
+                title: "Categories & Tags Manager".to_string(),
+                subtitle: "Create, edit, and remove qBittorrent categories & tags".to_string(),
+                action: CmdAction::OpenQbitCats,
+            });
         }
 
         all.push(CmdEntry {
@@ -338,7 +401,7 @@ pub fn CmdPalette() -> impl IntoView {
         ] {
             all.push(CmdEntry {
                 group: "Action",
-                title: format!("UI Scale: {lbl}"),
+                title: crate::api::fmt_pre("UI Scale: ", &(lbl)),
                 subtitle: "Adjust global interface scale".to_string(),
                 action: CmdAction::SetUiScale(val),
             });
@@ -347,14 +410,14 @@ pub fn CmdPalette() -> impl IntoView {
         if !q.is_empty() {
             for item in catalog_cache.get().iter() {
                 let t = s_field(item, &["title"]);
-                if t.to_lowercase().contains(&q) {
+                if t.to_ascii_lowercase().contains(&q) {
                     let id = s_field(item, &["id"]).to_string();
                     let kind = s_field(item, &["kind"]);
                     let year = crate::api::i_field(item, &["year"]);
                     all.push(CmdEntry {
                         group: "Library",
                         title: t.to_string(),
-                        subtitle: format!("{kind} · {year}"),
+                        subtitle: crate::api::sbuf!(kind, " · ", year),
                         action: CmdAction::Detail(id),
                     });
                 }
@@ -363,9 +426,9 @@ pub fn CmdPalette() -> impl IntoView {
                 let name = s_field(tr, &["name"]);
                 let hash = s_field(tr, &["info_hash", "hash"]);
                 let tracker = s_field(tr, &["tracker_domain", "tracker_host", "category"]);
-                if name.to_lowercase().contains(&q)
-                    || hash.to_lowercase().contains(&q)
-                    || tracker.to_lowercase().contains(&q)
+                if name.to_ascii_lowercase().contains(&q)
+                    || hash.to_ascii_lowercase().contains(&q)
+                    || tracker.to_ascii_lowercase().contains(&q)
                 {
                     all.push(CmdEntry {
                         group: "Transfer",
@@ -389,11 +452,11 @@ pub fn CmdPalette() -> impl IntoView {
                     let chno = f_field(ch, &["channel_number", "number"]);
                     let grp = s_field(ch, &["group_name", "group_title"]);
                     let sub = if chno > 0.0 && !grp.is_empty() {
-                        format!("Ch {chno} · {grp}")
+                        crate::api::sbuf!("Ch ", fmt_trimmed2(chno), " · ", grp)
                     } else if chno > 0.0 {
-                        format!("Ch {chno} · Live TV Studio")
+                        crate::api::fmt_wrap("Ch ", &(fmt_trimmed2(chno)), " · Live TV Studio")
                     } else if !grp.is_empty() {
-                        format!("{grp} · Live TV Studio")
+                        crate::api::fmt_suf(&(grp), " · Live TV Studio")
                     } else {
                         "Live TV Channel".to_string()
                     };
@@ -410,9 +473,9 @@ pub fn CmdPalette() -> impl IntoView {
         all.into_iter()
             .filter(|e| {
                 q.is_empty()
-                    || e.title.to_lowercase().contains(&q)
-                    || e.subtitle.to_lowercase().contains(&q)
-                    || e.group.to_lowercase().contains(&q)
+                    || e.title.to_ascii_lowercase().contains(&q)
+                    || e.subtitle.to_ascii_lowercase().contains(&q)
+                    || e.group.to_ascii_lowercase().contains(&q)
             })
             .take(24)
             .collect()
@@ -439,60 +502,50 @@ pub fn CmdPalette() -> impl IntoView {
                 app.navigate(Route::Pipeline(PipelineTab::Transfers));
             }
             CmdAction::PauseAllTransfers => {
-                spawn_local(async move {
-                    match api_post_urlencoded("/qbit/api/v2/torrents/pause", "hashes=all").await {
-                        Ok(_) => {
-                            app.toast("ok", "Paused all transfers");
-                            app.trigger_refresh();
-                        }
-                        Err(e) => app.toast("danger", format!("Pause all failed: {e}")),
-                    }
-                });
+                spawn_control_all_transfers(app, "pause", "Paused", "Pause all failed");
             }
             CmdAction::ResumeAllTransfers => {
-                spawn_local(async move {
-                    match api_post_urlencoded("/qbit/api/v2/torrents/resume", "hashes=all").await {
-                        Ok(_) => {
-                            app.toast("ok", "Resumed all transfers");
-                            app.trigger_refresh();
-                        }
-                        Err(e) => app.toast("danger", format!("Resume all failed: {e}")),
-                    }
-                });
+                spawn_control_all_transfers(app, "resume", "Resumed", "Resume all failed");
             }
             CmdAction::ToggleAltSpeed => {
-                spawn_local(async move {
-                    match api_get("/api/v1/transfers/limits").await {
-                        Ok(cur) => {
-                            let next = !b_field(&cur, &["alt_speed_enabled"]);
-                            match api_post(
-                                "/api/v1/transfers/limits",
-                                json!({ "alt_speed_enabled": next }),
-                            )
-                            .await
-                            {
-                                Ok(_) => {
-                                    app.toast(
-                                        "ok",
-                                        if next {
-                                            "Alt speed limits enabled"
-                                        } else {
-                                            "Alt speed limits disabled"
-                                        },
-                                    );
-                                    app.trigger_refresh();
-                                }
-                                Err(e) => {
-                                    app.toast("danger", format!("Toggle alt speed failed: {e}"))
-                                }
-                            }
-                        }
-                        Err(e) => app.toast("danger", format!("Failed to read speed limits: {e}")),
-                    }
-                });
+                spawn_req_cb(
+                    app,
+                    "GET",
+                    "/api/v1/transfers/limits".to_string(),
+                    None,
+                    None,
+                    "Failed to read speed limits",
+                    Box::new(move |cur| {
+                        let next = !b_field(&cur, &["alt_speed_enabled"]);
+                        spawn_req_cb(
+                            app,
+                            "PUT",
+                            "/api/v1/transfers/limits".to_string(),
+                            Some(json!({ "alt_speed_enabled": next })),
+                            None,
+                            "Toggle alt speed failed",
+                            Box::new(move |_| {
+                                app.qbit_alt_speed.set(next);
+                                app.toast(
+                                    "ok",
+                                    if next {
+                                        "Alt-Speed (Turtle) enabled"
+                                    } else {
+                                        "Alt-Speed (Turtle) disabled"
+                                    },
+                                );
+                                app.trigger_refresh();
+                            }),
+                        );
+                    }),
+                );
             }
-            CmdAction::OpenBtDials => {
-                app.transfer_dials_open.set(true);
+            CmdAction::OpenQbitFleet => {
+                app.qbit_drawer_open.set(true);
+                app.navigate(Route::Pipeline(PipelineTab::Transfers));
+            }
+            CmdAction::OpenQbitCats => {
+                app.qbit_cats_open.set(true);
                 app.navigate(Route::Pipeline(PipelineTab::Transfers));
             }
             CmdAction::ToggleTheme => app.toggle_theme(),
@@ -503,125 +556,140 @@ pub fn CmdPalette() -> impl IntoView {
     };
 
     view! {
-        <Show when=move || app.cmd_open.get()>
-            <div class="backdrop" on:click=move |_| app.cmd_open.set(false)>
-                <div
-                    class="modal-card narrow"
-                    role="dialog"
-                    aria-modal="true"
-                    aria-label="Command Palette"
-                    on:click=move |ev| ev.stop_propagation()
-                >
-                    <div class="modal-head" style="padding:10px 14px;align-items:center;">
-                        <Icon kind=IconKind::Search size=16 />
-                        <input
-                            type="text"
-                            autofocus=true
-                            placeholder="Jump to workspace, library item, transfer, or action..."
-                            style="flex:1;border:none;background:transparent;box-shadow:none;"
-                            prop:value=move || query.get()
-                            on:input=move |ev| {
-                                query.set(event_target_value(&ev));
-                                selected.set(0);
-                            }
-                            on:keydown=move |ev| {
-                                let list = entries();
-                                match ev.key().as_str() {
-                                    "Escape" => {
-                                        app.cmd_open.set(false);
+        {dom::show_if(
+            move || app.cmd_open.get(),
+            move || {
+                view! {
+                    <div class="backdrop" on:click=move |_| app.cmd_open.set(false)>
+                        <div
+                            class="modal-card narrow"
+                            role="dialog"
+                            aria-modal="true"
+                            aria-label="Command Palette"
+                            on:click=move |ev| ev.stop_propagation()
+                        >
+                            <div class="modal-head p-10-14 ai-c">
+                                {dom::icon(IconKind::Search, 16)}
+                                <input
+                                    type="text"
+                                    class="cmd-input"
+                                    autofocus=true
+                                    placeholder="Jump to workspace, library item, transfer, or action..."
+                                    prop:value=move || query.get()
+                                    on:input=move |ev| {
+                                        query.set(event_target_value(&ev));
+                                        selected.set(0);
                                     }
-                                    "ArrowDown" => {
-                                        ev.prevent_default();
-                                        if !list.is_empty() {
-                                            selected.update(|i| *i = (*i + 1) % list.len());
+                                    on:keydown=move |ev| {
+                                        let list = entries();
+                                        match ev.key().as_str() {
+                                            "Escape" => {
+                                                app.cmd_open.set(false);
+                                            }
+                                            "ArrowDown" => {
+                                                ev.prevent_default();
+                                                if !list.is_empty() {
+                                                    selected.update(|i| *i = (*i + 1) % (list.len() as u64));
+                                                }
+                                            }
+                                            "ArrowUp" => {
+                                                ev.prevent_default();
+                                                if !list.is_empty() {
+                                                    selected.update(|i| *i = if *i == 0 { (list.len() - 1) as u64 } else { *i - 1 });
+                                                }
+                                            }
+                                            "Enter" => {
+                                                ev.prevent_default();
+                                                let idx = selected.get_untracked() as usize;
+                                                if let Some(item) = list.get(idx) {
+                                                    run_action(item.action.clone());
+                                                }
+                                            }
+                                            _ => {}
                                         }
                                     }
-                                    "ArrowUp" => {
-                                        ev.prevent_default();
-                                        if !list.is_empty() {
-                                            selected.update(|i| *i = if *i == 0 { list.len() - 1 } else { *i - 1 });
-                                        }
+                                />
+                                <kbd>"ESC"</kbd>
+                            </div>
+                            <div class="modal-body cmd-palette-body">
+                                {move || {
+                                    let list = entries();
+                                    let sel = selected.get() as usize;
+                                    if list.is_empty() {
+                                        return view! { <div class="empty-state">"No matching workspaces, media, or actions."</div> }.into_any();
                                     }
-                                    "Enter" => {
-                                        ev.prevent_default();
-                                        let idx = selected.get_untracked();
-                                        if let Some(item) = list.get(idx) {
-                                            run_action(item.action.clone());
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        />
-                        <kbd>"ESC"</kbd>
-                    </div>
-                    <div class="modal-body cmd-palette-body">
-                        {move || {
-                            let list = entries();
-                            let sel = selected.get();
-                            if list.is_empty() {
-                                return view! { <div class="empty-state">"No matching workspaces, media, or actions."</div> }.into_any();
-                            }
-                            list.into_iter()
-                                .enumerate()
-                                .map(|(idx, item)| {
-                                    let cls = if idx == sel { "cmd-item selected" } else { "cmd-item" };
-                                    let is_sensitive = matches!(item.group, "Library" | "Transfer");
-                                    let title_cls = if is_sensitive { "trunc sensitive-text" } else { "trunc" };
-                                    let sub_cls = if is_sensitive { "trunc field-hint sensitive-text" } else { "trunc field-hint" };
-                                    let act = item.action.clone();
-                                    view! {
-                                        <button class=cls type="button" on:click=move |_| run_action(act.clone())>
-                                            <div style="min-width:0;text-align:left;">
-                                                <div class=title_cls style="font-weight:600;font-size:13.5px;">{item.title}</div>
-                                                <div class=sub_cls>{item.subtitle}</div>
-                                            </div>
-                                            <span class="badge">{item.group}</span>
-                                        </button>
-                                    }
-                                })
-                                .collect_view()
-                                .into_any()
-                        }}
-                    </div>
-                </div>
-            </div>
-        </Show>
-
-        <Show when=move || app.shortcuts_open.get()>
-            <div class="backdrop" on:click=move |_| app.shortcuts_open.set(false)>
-                <div class="modal-card narrow" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
-                    <div class="modal-head">
-                        <h3>"Keyboard Shortcuts"</h3>
-                        <button class="btn sm ghost" type="button" on:click=move |_| app.shortcuts_open.set(false)>
-                            <Icon kind=IconKind::Close size=15 />
-                        </button>
-                    </div>
-                    <div class="modal-body">
-                        <div class="table-wrap">
-                            <table>
-                                <tbody>
-                                    <tr><td><kbd>"⌘K / Ctrl+K"</kbd></td><td>"Open Command Palette"</td></tr>
-                                    <tr><td><kbd>"g o"</kbd></td><td>"System Overview"</td></tr>
-                                    <tr><td><kbd>"g l"</kbd></td><td>"Library (TV Series)"</td></tr>
-                                    <tr><td><kbd>"g c"</kbd></td><td>"Release Schedule"</td></tr>
-                                    <tr><td><kbd>"g r"</kbd></td><td>"Discover & Requests"</td></tr>
-                                    <tr><td><kbd>"g p"</kbd></td><td>"Pipeline (Transfers)"</td></tr>
-                                    <tr><td><kbd>"g g"</kbd></td><td>"Swarm Globe"</td></tr>
-                                    <tr><td><kbd>"g x"</kbd></td><td>"Operations (HnR Guardian & BTN)"</td></tr>
-                                    <Show when=move || app.is_module_compiled("live-tv")>
-                                        <tr><td><kbd>"g v"</kbd></td><td>"Operations (Live TV Dashboard)"</td></tr>
-                                    </Show>
-                                    <tr><td><kbd>"g s"</kbd></td><td>"Settings (Indexers & Scorer)"</td></tr>
-                                    <tr><td><kbd>"g t"</kbd></td><td>"Settings (Transition Studio)"</td></tr>
-                                    <tr><td><kbd>"Shift+I"</kbd></td><td>"Toggle Incognito Screenshot Mask"</td></tr>
-                                    <tr><td><kbd>"?"</kbd></td><td>"Toggle Shortcuts Help"</td></tr>
-                                </tbody>
-                            </table>
+                                    list.into_iter()
+                                        .enumerate()
+                                        .map(|(idx, item)| {
+                                            let cls = if idx == sel { "cmd-item selected" } else { "cmd-item" };
+                                            let is_sensitive = matches!(item.group, "Library" | "Transfer");
+                                            let title_cls = if is_sensitive { "trunc sensitive-text fw-600 fs-135" } else { "trunc fw-600 fs-135" };
+                                            let sub_cls = if is_sensitive { "trunc field-hint sensitive-text" } else { "trunc field-hint" };
+                                            let act = item.action.clone();
+                                            view! {
+                                                <button class=cls type="button" on:click=move |_| run_action(act.clone())>
+                                                    <div class="mw-0 ta-l">
+                                                        <div class=title_cls>{item.title}</div>
+                                                        <div class=sub_cls>{item.subtitle}</div>
+                                                    </div>
+                                                    <span class="badge">{item.group}</span>
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()
+                                        .into_any()
+                                }}
+                            </div>
                         </div>
                     </div>
-                </div>
-            </div>
-        </Show>
+                }
+                .into_any()
+            },
+        )}
+        {dom::show_if(
+            move || app.shortcuts_open.get(),
+            move || {
+                view! {
+                    <div class="backdrop" on:click=move |_| app.shortcuts_open.set(false)>
+                        <div class="modal-card narrow" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
+                            <div class="modal-head">
+                                <h3>"Keyboard Shortcuts"</h3>
+                                <button class="btn sm ghost" type="button" on:click=move |_| app.shortcuts_open.set(false)>
+                                    {dom::icon(IconKind::Close, 15)}
+                                </button>
+                            </div>
+                            <div class="modal-body">
+                                <div class="table-wrap">
+                                    <table>
+                                        <tbody>
+                                            <tr><td><kbd>"⌘K / Ctrl+K"</kbd></td><td>"Open Command Palette"</td></tr>
+                                            <tr><td><kbd>"g o"</kbd></td><td>"System Overview"</td></tr>
+                                            <tr><td><kbd>"g l"</kbd></td><td>"Library (TV Series)"</td></tr>
+                                            <tr><td><kbd>"g c"</kbd></td><td>"Release Schedule"</td></tr>
+                                            <tr><td><kbd>"g r"</kbd></td><td>"Discover & Requests"</td></tr>
+                                            <tr><td><kbd>"g p"</kbd></td><td>"Pipeline (Transfers)"</td></tr>
+                                            <tr><td><kbd>"g g"</kbd></td><td>"Swarm Globe"</td></tr>
+                                            <tr><td><kbd>"g x"</kbd></td><td>"Operations (HnR Guardian & BTN)"</td></tr>
+                                            {dom::show_if(
+                                                move || app.is_module_compiled("live-tv"),
+                                                || {
+                                                    view! { <tr><td><kbd>"g v"</kbd></td><td>"Operations (Live TV Dashboard)"</td></tr> }.into_any()
+                                                },
+                                            )}
+                                            <tr><td><kbd>"g s"</kbd></td><td>"Settings (Indexers & Scorer)"</td></tr>
+                                            <tr><td><kbd>"g t"</kbd></td><td>"Settings (Transition Studio)"</td></tr>
+                                            <tr><td><kbd>"Shift+I"</kbd></td><td>"Toggle Incognito Screenshot Mask"</td></tr>
+                                            <tr><td><kbd>"?"</kbd></td><td>"Toggle Shortcuts Help"</td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                }
+                .into_any()
+            },
+        )}
     }
+    .into_any()
 }

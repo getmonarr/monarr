@@ -1,0 +1,250 @@
+{
+  "schema_version": 1,
+  "generated_date": "2026-12-08",
+  "version": "5.3.1",
+  "release_tag": "release-5.3.1",
+  "release_date": "2026-11-24",
+  "webapi_version": "2.16.2",
+  "peer_id_prefix": "-qB5310-",
+  "user_agent": "qBittorrent/5.3.1",
+  "migration_version": 12,
+  "torrents_db_version": 10,
+  "license": "GPL-3.0-or-later (binary) / GPL-2.0-or-later (source) with OpenSSL exception",
+  "license_boundary": "Out-of-process unmodified binary over HTTP WebAPI v2 (mere aggregation). Monarr ships zero GPLv3+ binaries; operators pull upstream images or download pinned binaries on-demand.",
+  "tracker_approvals": {
+    "btn": true,
+    "ptp": true
+  },
+  "auth_notes": {
+    "v5_3_1_header": "Authorization: Bearer qbt_<28 alphanum chars>",
+    "api_key_total_length": 32,
+    "invalid_key_status": 403,
+    "x_api_key_header_min_webapi": "2.17.0",
+    "unix_domain_sockets_supported": false
+  },
+  "upstream_source": {
+    "repository": "https://github.com/qbittorrent/qBittorrent",
+    "tag": "release-5.3.1",
+    "release_date": "2026-11-24",
+    "filename": "qbittorrent-5.3.1.tar.xz",
+    "url": "https://github.com/qbittorrent/qBittorrent/releases/download/release-5.3.1/qbittorrent-5.3.1.tar.xz",
+    "signature_url": "https://github.com/qbittorrent/qBittorrent/releases/download/release-5.3.1/qbittorrent-5.3.1.tar.xz.asc",
+    "size_bytes": 5746456,
+    "sha256": "426da2ff89f4e9642e5ed1f2ce2d3c6e14f85a663fa9ffbe79692aca0a5e978f"
+  },
+  "static_binaries": {
+    "provider": "userdocs/qbittorrent-nox-static",
+    "repository": "https://github.com/userdocs/qbittorrent-nox-static",
+    "corresponding_source_repo": "https://github.com/userdocs/qbt-workflow-files",
+    "script_license": "Apache-2.0",
+    "libc": "musl",
+    "provenance": "SLSA v1",
+    "toolchain": {
+      "qt": "6.12.1",
+      "boost": "1.92.0",
+      "openssl": "4.1.1",
+      "zlib": "1.4",
+      "revision": 1
+    },
+    "default_variant": "5.3.1_v2.1.3",
+    "variants": {
+      "5.3.1_v2.1.3": {
+        "release_tag": "release-5.3.1_v2.1.3",
+        "libtorrent_version": "2.1.3",
+        "libtorrent_series": "2.1",
+        "default": true,
+        "prerelease": false,
+        "qbit_patches": 0,
+        "libtorrent_patches": 0,
+        "patch_notes": "Zero patches; unmodified upstream source.",
+        "tracker_approvals": {
+          "btn": true,
+          "ptp": true
+        },
+        "arches": {
+          "x86_64": {
+            "filename": "x86_64-qbittorrent-nox",
+            "url": "https://github.com/userdocs/qbittorrent-nox-static/releases/download/release-5.3.1_v2.1.3/x86_64-qbittorrent-nox",
+            "size_bytes": 72780672,
+            "sha256": "afbea1e33bf91e32492a63ed2b193c9c9354b8a96f2a43292b15822ab3c6ee46"
+          },
+          "aarch64": {
+            "filename": "aarch64-qbittorrent-nox",
+            "url": "https://github.com/userdocs/qbittorrent-nox-static/releases/download/release-5.3.1_v2.1.3/aarch64-qbittorrent-nox",
+            "size_bytes": 70058584,
+            "sha256": "35ffb504f6a9de7ad16e44b6d808dbb9756cf812f8093d03f6fe4e64a1c0bef8"
+          }
+        }
+      },
+      "5.3.1_v2.0.16": {
+        "release_tag": "release-5.3.1_v2.0.16",
+        "libtorrent_version": "2.0.16",
+        "libtorrent_series": "2.0",
+        "default": false,
+        "prerelease": true,
+        "qbit_patches": 0,
+        "libtorrent_patches": 0,
+        "patch_notes": "Zero patches; unmodified upstream source. Marked prerelease on userdocs only because v2.1.3 is the primary release channel.",
+        "tracker_approvals": {
+          "btn": true,
+          "ptp": true
+        },
+        "arches": {
+          "x86_64": {
+            "filename": "x86_64-qbittorrent-nox",
+            "url": "https://github.com/userdocs/qbittorrent-nox-static/releases/download/release-5.3.1_v2.0.16/x86_64-qbittorrent-nox",
+            "size_bytes": 69281216,
+            "sha256": "94635ccc2833bf94d456b5ab592c0a70772a66e1a2520d31e66bdbda11c4a92b"
+          },
+          "aarch64": {
+            "filename": "aarch64-qbittorrent-nox",
+            "url": "https://github.com/userdocs/qbittorrent-nox-static/releases/download/release-5.3.1_v2.0.16/aarch64-qbittorrent-nox",
+            "size_bytes": 66956856,
+            "sha256": "ef56b381c58cec6962c2c4fcb9e95921e4dfdbd37a931d16e1c5b212873a7fea"
+          }
+        }
+      },
+      "5.3.1_v1.2.20": {
+        "release_tag": "release-5.3.1_v1.2.20",
+        "libtorrent_version": "1.2.20",
+        "libtorrent_series": "1.2",
+        "default": false,
+        "prerelease": true,
+        "qbit_patches": 0,
+        "libtorrent_patches": 1,
+        "patch_notes": "Zero qBittorrent patches; 1 libtorrent build-compat patch (userdocs/libtorrent@4974608 for Boost 1.87-1.92 / OpenSSL 4.0). For strict zero-patch libtorrent 1.2 builds, prefer official Docker image qbittorrentofficial/qbittorrent-nox:5.3.1-lt1-1.",
+        "tracker_approvals": {
+          "btn": true,
+          "ptp": true
+        },
+        "arches": {
+          "x86_64": {
+            "filename": "x86_64-qbittorrent-nox",
+            "url": "https://github.com/userdocs/qbittorrent-nox-static/releases/download/release-5.3.1_v1.2.20/x86_64-qbittorrent-nox",
+            "size_bytes": 69362648,
+            "sha256": "fcb61b796e59b1a4a590d2d07218e379f22e80ea8d1bfe9113316ea46cb6b9f6"
+          },
+          "aarch64": {
+            "filename": "aarch64-qbittorrent-nox",
+            "url": "https://github.com/userdocs/qbittorrent-nox-static/releases/download/release-5.3.1_v1.2.20/aarch64-qbittorrent-nox",
+            "size_bytes": 67181096,
+            "sha256": "38046537b08959438900d04adc7071cf60bd389a62ed567cf3c8016a282706d8"
+          }
+        }
+      }
+    }
+  },
+  "docker_images": {
+    "official": {
+      "repository": "qbittorrentofficial/qbittorrent-nox",
+      "mirror": "ghcr.io/qbittorrent/docker-qbittorrent-nox",
+      "source_repo": "https://github.com/qbittorrent/docker-qbittorrent-nox",
+      "repo_license": "GPL-3.0-only",
+      "init": "tini -g",
+      "sbom_path": "/sbom.txt",
+      "read_only_rootfs": true,
+      "tags": {
+        "5.3.1-1": {
+          "ref": "qbittorrentofficial/qbittorrent-nox:5.3.1-1@sha256:e1f616788e97894585e831da5a104aa09c6d91526fd00d5d931fff047dc3d8bf",
+          "digest": "sha256:e1f616788e97894585e831da5a104aa09c6d91526fd00d5d931fff047dc3d8bf",
+          "libtorrent_branch": "RC_2_1",
+          "libtorrent_series": "2.1",
+          "default": true,
+          "patches": 0,
+          "approx_size_mib": {
+            "amd64": 137.7,
+            "arm64": 136.3
+          },
+          "tracker_approvals": {
+            "btn": true,
+            "ptp": true
+          }
+        },
+        "5.3.1-lt1-1": {
+          "ref": "qbittorrentofficial/qbittorrent-nox:5.3.1-lt1-1@sha256:ffef2b46308856f7badc5956755114646a33e2ce1d2137cbc4f6fe54a3cc2be5",
+          "digest": "sha256:ffef2b46308856f7badc5956755114646a33e2ce1d2137cbc4f6fe54a3cc2be5",
+          "libtorrent_branch": "RC_1_2",
+          "libtorrent_series": "1.2",
+          "default": false,
+          "patches": 0,
+          "notes": "Recommended for heavy private-tracker seeders requiring unmodified libtorrent 1.2 (OpenSSL 3.x).",
+          "approx_size_mib": {
+            "amd64": 111.5,
+            "arm64": 110.9
+          },
+          "tracker_approvals": {
+            "btn": true,
+            "ptp": true
+          }
+        }
+      }
+    },
+    "alternatives_reference": {
+      "linuxserver": {
+        "repository": "lscr.io/linuxserver/qbittorrent",
+        "init": "s6-overlay",
+        "warning": "MUST set S6_KILL_GRACETIME (ms, e.g. 300000 for 5m or 1800000 for 30m) alongside Docker stop_grace_period, or s6 SIGKILLs qbittorrent-nox after 3s.",
+        "tags": {
+          "5.3.1_v2.1.3-ls492": {
+            "ref": "lscr.io/linuxserver/qbittorrent:5.3.1_v2.1.3-ls492@sha256:d8a89f6696f87d5c8490cdea6c18ce997841dd86444920c17989eb4faddd345a",
+            "digest": "sha256:d8a89f6696f87d5c8490cdea6c18ce997841dd86444920c17989eb4faddd345a",
+            "release_date": "2026-12-06",
+            "libtorrent_series": "2.1",
+            "approx_size_mib": {
+              "amd64": 98.3,
+              "arm64": 96.9
+            }
+          },
+          "libtorrentv1-5.3.1_v1.2.20-ls147": {
+            "ref": "lscr.io/linuxserver/qbittorrent:libtorrentv1-5.3.1_v1.2.20-ls147@sha256:bf6afc642b24370eccc5b8453fd4682b3fe044466057d713512ecec1ca345494",
+            "digest": "sha256:bf6afc642b24370eccc5b8453fd4682b3fe044466057d713512ecec1ca345494",
+            "libtorrent_series": "1.2",
+            "approx_size_mib": {
+              "amd64": 97.2,
+              "arm64": 95.9
+            }
+          }
+        }
+      }
+    },
+    "companion_vpn": {
+      "gluetun": {
+        "repository": "qmcgaw/gluetun",
+        "tag": "v3.41.3",
+        "ref": "qmcgaw/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027",
+        "digest": "sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027",
+        "approx_size_mib": {
+          "amd64": 14.0,
+          "arm64": 14.0
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "libtorrent": {
+      "repository": "arvidn/libtorrent",
+      "license": "BSD-3-Clause"
+    },
+    "qt6": {
+      "min_version": "6.6.0",
+      "static_version": "6.12.1",
+      "license": "LGPL-3.0-only OR GPL-3.0-only"
+    },
+    "openssl": {
+      "min_version": "3.0.2",
+      "static_version": "4.1.1",
+      "license": "Apache-2.0"
+    },
+    "boost": {
+      "static_version": "1.92.0",
+      "license": "BSL-1.0"
+    },
+    "zlib": {
+      "static_version": "1.4",
+      "license": "Zlib"
+    },
+    "sqlite": {
+      "license": "blessing (Public Domain)"
+    }
+  }
+}

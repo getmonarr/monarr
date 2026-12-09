@@ -13,22 +13,30 @@ async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
 futures.workspace = true
+hex.workspace = true
 monarr-core.workspace = true
 monarr-db.workspace = true
 monarr-kernel.workspace = true
 monarr-metainfo.workspace = true
 monarr-storage.workspace = true
+rand.workspace = true
 reqwest.workspace = true
+ring.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-monarr-bt.workspace = true
 monarr-db.workspace = true
 monarr-storage.workspace = true
 sha1.workspace = true

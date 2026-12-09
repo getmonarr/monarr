@@ -394,6 +394,37 @@ fn clean_url_for_log(url: &str) -> String {
     }
 }
 
+fn is_official_import_list_origin(url: &Url, expected_host: &str) -> bool {
+    url.scheme().eq_ignore_ascii_case("https")
+        && url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(expected_host))
+        && url.port_or_known_default() == Some(443)
+}
+
+/// Gate import-list authentication headers to same-origin hops targeting either the
+/// built-in provider endpoint or an explicit override matching the official provider origin.
+pub(crate) fn should_attach_import_list_credentials(
+    provider: &str,
+    initial_url: &Url,
+    has_url_override: bool,
+    is_same_origin: bool,
+) -> bool {
+    if !is_same_origin {
+        return false;
+    }
+    if !has_url_override {
+        return true;
+    }
+    match provider {
+        "plex_watchlist" => {
+            is_official_import_list_origin(initial_url, "discover.provider.plex.tv")
+        }
+        "trakt" => is_official_import_list_origin(initial_url, "api.trakt.tv"),
+        _ => false,
+    }
+}
+
 impl MediaManager {
     /// Notify Plex Media Server (best-effort) to refresh TV or Movie library section(s) after import.
     pub async fn notify_plex_refresh(&self, kind: MediaKind, _dest_path: Option<&Path>) {
@@ -413,9 +444,19 @@ impl MediaManager {
         for sid in section_ids {
             let endpoint = format!("{base}/library/sections/{sid}/refresh");
             let safe_url = clean_url_for_log(&endpoint);
-            match self
-                .http
-                .get(&endpoint)
+            let validated = match monarr_kernel::validate_http_url_with_policy(
+                &endpoint,
+                monarr_core::IpScopePolicy::AllowPrivateButBlockMetadata,
+            ) {
+                Ok(u) => u,
+                Err(err) => {
+                    warn!(kind = ?kind, section_id = sid, url = %safe_url, error = %err, "Plex library refresh URL rejected");
+                    continue;
+                }
+            };
+            match monarr_kernel::HttpClientPool::shared()
+                .no_redirect_lan_safe()
+                .get(validated)
                 .header("X-Plex-Token", token.expose_secret())
                 .timeout(std::time::Duration::from_secs(8))
                 .send()
@@ -2428,8 +2469,8 @@ impl MediaManager {
                 "{}/tv/{tmdb_id}/season/{s_num}?api_key={api_key}",
                 base_url.trim_end_matches('/')
             );
-            let Ok(resp) = self
-                .http
+            let tmdb_http = self.tmdb_http_client_for(Some(base_url.as_str()));
+            let Ok(resp) = tmdb_http
                 .get(&url)
                 .timeout(Duration::from_secs(6))
                 .send()
@@ -2440,7 +2481,8 @@ impl MediaManager {
             if !resp.status().is_success() {
                 continue;
             }
-            let Ok(val) = resp.json::<Value>().await else {
+            let Ok(val) = monarr_kernel::read_bounded_json::<Value>(resp, 8 * 1024 * 1024).await
+            else {
                 continue;
             };
             if let Some(eps) = val.get("episodes").and_then(Value::as_array) {
@@ -2599,16 +2641,19 @@ impl MediaManager {
             .timeout(std::time::Duration::from_secs(5))
             .send()
             .await
-            .map_err(|e| MonarrError::Network(format!("TVMaze request failed: {e}")))?;
+            .map_err(|e| {
+                MonarrError::Network(format!(
+                    "TVMaze request failed: {}",
+                    monarr_kernel::redact_error(&e)
+                ))
+            })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Network(format!(
                 "TVMaze GET HTTP {}",
                 resp.status()
             )));
         }
-        resp.json::<Value>()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("invalid TVMaze JSON: {e}")))
+        monarr_kernel::read_bounded_json(resp, 8 * 1024 * 1024).await
     }
 
     // -------------------------------------------------------------------------
@@ -5137,7 +5182,7 @@ type FailedRetryTracker = Mutex<HashMap<(String, String), Vec<DateTime<Utc>>>>;
 static TV_FAILED_RETRY_TRACKER: OnceLock<FailedRetryTracker> = OnceLock::new();
 
 const MAX_FFPROBE_OUTPUT_BYTES: usize = 512 * 1024;
-const MAX_IMPORT_LIST_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_IMPORT_LIST_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMPORT_LIST_ITEMS: usize = 2000;
 const MAX_IMPORT_LIST_RUNS: usize = 100;
 const MAX_BULK_ITEMS: usize = 200;
@@ -6611,16 +6656,7 @@ async fn read_bounded_http_bytes(resp: reqwest::Response, max_bytes: usize) -> R
     if !status.is_success() {
         return Err(MonarrError::Network(format!("HTTP {status}")));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| MonarrError::Network(format!("HTTP body read failed: {e}")))?;
-    if bytes.len() > max_bytes {
-        return Err(MonarrError::Network(format!(
-            "HTTP response exceeded {max_bytes} byte cap"
-        )));
-    }
-    Ok(bytes.to_vec())
+    monarr_kernel::read_bounded_bytes(resp, max_bytes).await
 }
 
 fn collect_mediainfo_raw_rows(
@@ -7521,30 +7557,60 @@ impl MediaManager {
             }
         };
 
-        let mut req = self.http.get(&url).timeout(Duration::from_secs(15));
-        if list.provider == "trakt" {
-            if let Some(cid) = cfg.get("client_id").and_then(Value::as_str) {
-                req = req
-                    .header("trakt-api-version", "2")
-                    .header("trakt-api-key", cid);
-            }
-        }
-        if list.provider == "plex_watchlist" {
-            if let Some(tok) = self
-                .media_cfg()
+        let has_url_override = url_override.is_some();
+        let initial_url = monarr_kernel::validate_http_url_with_policy(
+            &url,
+            monarr_core::IpScopePolicy::PublicOnly,
+        )?;
+        let trakt_client_id = if list.provider == "trakt" {
+            cfg.get("client_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
+        let plex_token = if list.provider == "plex_watchlist" {
+            self.media_cfg()
                 .plex_token
                 .map(|s| s.expose_secret().to_string())
                 .filter(|s| !s.trim().is_empty())
-            {
-                req = req
-                    .header("X-Plex-Token", tok)
-                    .header("Accept", "application/json");
-            }
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| MonarrError::Network(format!("import list fetch failed: {e}")))?;
+        } else {
+            None
+        };
+        let provider = list.provider.clone();
+        let resp = monarr_kernel::send_with_ssrf_redirects_with_policy(
+            monarr_kernel::HttpClientPool::shared(),
+            reqwest::Method::GET,
+            &url,
+            monarr_core::IpScopePolicy::PublicOnly,
+            false,
+            monarr_kernel::MAX_SSRF_REDIRECT_HOPS,
+            |mut req, is_same_origin| {
+                req = req.timeout(Duration::from_secs(15));
+                if provider == "plex_watchlist" {
+                    req = req.header("Accept", "application/json");
+                }
+                if should_attach_import_list_credentials(
+                    &provider,
+                    &initial_url,
+                    has_url_override,
+                    is_same_origin,
+                ) {
+                    if let Some(ref cid) = trakt_client_id {
+                        req = req
+                            .header("trakt-api-version", "2")
+                            .header("trakt-api-key", cid);
+                    }
+                    if let Some(ref tok) = plex_token {
+                        req = req.header("X-Plex-Token", tok);
+                    }
+                }
+                req
+            },
+        )
+        .await?;
         let body = read_bounded_http_bytes(resp, MAX_IMPORT_LIST_BODY_BYTES).await?;
         parse_import_list_payload(&list.provider, default_kind, &body)
     }
@@ -9313,6 +9379,7 @@ mod tests {
                 seeding_time_limit_mins: None,
                 inactive_seeding_time_limit_mins: None,
                 client_state: None,
+                ..TransferInfo::default()
             };
             self.transfers.lock().unwrap().push(info.clone());
             Ok(info)
@@ -9558,6 +9625,7 @@ mod tests {
                 seeding_time_limit_mins: None,
                 inactive_seeding_time_limit_mins: None,
                 client_state: None,
+                ..TransferInfo::default()
             }]),
             save_root: dl_dir.clone(),
         });
@@ -11750,6 +11818,171 @@ mod tests {
             mgr.sonarr_compat_episode_files_stream(Some(999_999), None)
                 .await,
             Err(MonarrError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn tv_import_list_override_blocks_ssrf_and_token_exfil() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = MediaManager::new(
+            MediaConfig {
+                tv_root: dir.path().join("tv"),
+                plex_token: Some(SecretString::new("secret-plex-token")),
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        type SeenHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+        let seen: SeenHeaders = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen);
+        let trap_app = Router::new().fallback(get(move |headers: HeaderMap| {
+            let log = Arc::clone(&seen_c);
+            async move {
+                let px = headers
+                    .get("X-Plex-Token")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let tk = headers
+                    .get("trakt-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                log.lock().unwrap().push((px, tk));
+                axum::Json(json!([]))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, trap_app).await;
+        });
+
+        let now = Utc::now();
+        for (provider, url, cfg_extra) in [
+            ("plex_watchlist", format!("http://{addr}/steal"), json!({})),
+            (
+                "plex_watchlist",
+                format!("http://localhost:{}/steal", addr.port()),
+                json!({}),
+            ),
+            (
+                "plex_watchlist",
+                "http://169.254.169.254/latest/meta-data/".to_string(),
+                json!({}),
+            ),
+            (
+                "trakt",
+                format!("http://{addr}/steal"),
+                json!({ "client_id": "secret-trakt-id" }),
+            ),
+        ] {
+            let mut cfg = cfg_extra;
+            cfg.as_object_mut()
+                .unwrap()
+                .insert("url".to_string(), json!(url));
+            let rec = ImportListRecord {
+                id: format!("test-{provider}"),
+                name: "Test".into(),
+                kind: "tv".into(),
+                provider: provider.into(),
+                enabled: true,
+                enable_auto_add: false,
+                search_on_add: false,
+                monitor_mode: "all".into(),
+                quality_profile: "default".into(),
+                root_path: dir.path().join("tv").to_string_lossy().to_string(),
+                tags: Vec::new(),
+                config_json: cfg,
+                vault_secret_key: None,
+                sync_interval_secs: 3600,
+                last_synced_at: None,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let err = mgr.fetch_import_list_candidates(&rec).await.unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected SSRF Policy error for provider={provider} url={url}, got {err}"
+            );
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "SSRF trap server must never be contacted or receive tokens"
+        );
+
+        // Credential attachment policy for public url_override and cross-origin redirects.
+        let plex_official =
+            Url::parse("https://discover.provider.plex.tv/library/sections/watchlist/all").unwrap();
+        let plex_attacker = Url::parse("https://evil.example/watchlist").unwrap();
+        let plex_http =
+            Url::parse("http://discover.provider.plex.tv/library/sections/watchlist/all").unwrap();
+        assert!(should_attach_import_list_credentials(
+            "plex_watchlist",
+            &plex_official,
+            false,
+            true
+        ));
+        assert!(should_attach_import_list_credentials(
+            "plex_watchlist",
+            &plex_official,
+            true,
+            true
+        ));
+        assert!(!should_attach_import_list_credentials(
+            "plex_watchlist",
+            &plex_official,
+            false,
+            false
+        ));
+        assert!(!should_attach_import_list_credentials(
+            "plex_watchlist",
+            &plex_attacker,
+            true,
+            true
+        ));
+        assert!(!should_attach_import_list_credentials(
+            "plex_watchlist",
+            &plex_http,
+            true,
+            true
+        ));
+
+        let trakt_official = Url::parse("https://api.trakt.tv/shows/trending").unwrap();
+        let trakt_attacker = Url::parse("https://evil.example/trakt").unwrap();
+        assert!(should_attach_import_list_credentials(
+            "trakt",
+            &trakt_official,
+            false,
+            true
+        ));
+        assert!(should_attach_import_list_credentials(
+            "trakt",
+            &trakt_official,
+            true,
+            true
+        ));
+        assert!(!should_attach_import_list_credentials(
+            "trakt",
+            &trakt_official,
+            true,
+            false
+        ));
+        assert!(!should_attach_import_list_credentials(
+            "trakt",
+            &trakt_attacker,
+            true,
+            true
         ));
     }
 }

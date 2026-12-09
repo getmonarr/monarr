@@ -494,11 +494,79 @@ impl TransferAutomation {
                 .iter()
                 .any(|r| r.enabled && r.rule_kind.eq_ignore_ascii_case("no_hardlinks"));
         if needs_nohl_hydration || cfg.exhaustive_client_audit {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                self.transfers.hydrate_transfers(&mut transfers),
-            )
-            .await;
+            let mut bulk_hydrated: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
+            if !needs_nohl_hydration {
+                for qb in self.transfers.qbit_backends().await {
+                    if qb
+                        .ensure_capabilities()
+                        .await
+                        .is_ok_and(|c| c.supports_include_trackers)
+                    {
+                        if let Ok(Ok(rows)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(30),
+                            qb.list_transfers_hydrated(true, false),
+                        )
+                        .await
+                        {
+                            let inst_low = qb.instance_id().trim().to_ascii_lowercase();
+                            let by_hash: std::collections::HashMap<String, TransferInfo> = rows
+                                .into_iter()
+                                .map(|r| (r.info_hash.trim().to_ascii_lowercase(), r))
+                                .collect();
+                            for t in &mut transfers {
+                                if t.instance_id.trim().eq_ignore_ascii_case(&inst_low) {
+                                    let h_low = t.info_hash.trim().to_ascii_lowercase();
+                                    if let Some(inline) = by_hash.get(&h_low) {
+                                        t.tracker_status = inline.tracker_status.clone();
+                                        if t.tracker_domain.is_none() {
+                                            t.tracker_domain = inline.tracker_domain.clone();
+                                        }
+                                        t.has_tracker_error =
+                                            inline.has_tracker_error.or(t.has_tracker_error);
+                                        t.has_tracker_warning =
+                                            inline.has_tracker_warning.or(t.has_tracker_warning);
+                                        t.has_other_announce_error = inline
+                                            .has_other_announce_error
+                                            .or(t.has_other_announce_error);
+                                        bulk_hydrated.insert((inst_low.clone(), h_low));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if needs_nohl_hydration || bulk_hydrated.len() < transfers.len() {
+                let mut indices = Vec::new();
+                for (i, t) in transfers.iter().enumerate() {
+                    let key = (
+                        t.instance_id.trim().to_ascii_lowercase(),
+                        t.info_hash.trim().to_ascii_lowercase(),
+                    );
+                    let sync_healthy = t.has_tracker_error == Some(false)
+                        && t.has_tracker_warning == Some(false)
+                        && t.has_other_announce_error == Some(false);
+                    if needs_nohl_hydration || (!bulk_hydrated.contains(&key) && !sync_healthy) {
+                        indices.push(i);
+                    }
+                }
+                if !indices.is_empty() {
+                    let mut subset: Vec<TransferInfo> =
+                        indices.iter().map(|&i| transfers[i].clone()).collect();
+                    if tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        self.transfers.hydrate_transfers(&mut subset),
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        for (i, item) in indices.into_iter().zip(subset.into_iter()) {
+                            transfers[i] = item;
+                        }
+                    }
+                }
+            }
         }
 
         let inode_ctx = self.store.load_protected_inode_context().await?;
@@ -711,9 +779,54 @@ pub async fn remove_transfer_with_verified_cleanup(
             .collect();
     }
 
-    // For SafeHardlink on qBittorrent (or any backend), verify nlink == 1 per file before deleting
-    // the torrent with TorrentOnly, then unlink verified unshared files via StorageEngine.
+    // For SafeHardlink on qBittorrent (or any backend), translate remote->local paths, check
+    // cross-seed sibling references across all active instances, verify nlink == 1 per file
+    // via StorageEngine, remove the torrent with TorrentOnly, and unlink only verified unshared files.
     if policy == DeletePolicy::SafeHardlink {
+        let inst = (!t.instance_id.is_empty()).then_some(t.instance_id.as_str());
+        let local_save_root = transfers
+            .translate_remote_to_local_for_instance(inst, &t.save_path)
+            .await
+            .unwrap_or_else(|_| t.save_path.clone());
+
+        let mut local_file_paths = Vec::with_capacity(file_paths.len());
+        for p in &file_paths {
+            let local_p = transfers
+                .translate_remote_to_local_for_instance(inst, p)
+                .await
+                .unwrap_or_else(|_| p.clone());
+            local_file_paths.push(local_p);
+        }
+
+        // Cross-seed sibling protection across ALL active transfer instances: even if a sibling
+        // torrent on another qBittorrent instance points directly to the same file path (nlink == 1
+        // without hardlink), never delete any path or inode referenced by another active transfer.
+        let mut sibling_paths: HashSet<std::path::PathBuf> = HashSet::new();
+        let mut sibling_inodes: HashSet<(u64, u64)> = HashSet::new();
+        if let Ok(all_transfers) = transfers.list_transfers().await {
+            for other in all_transfers {
+                if other.info_hash.eq_ignore_ascii_case(&t.info_hash) {
+                    continue;
+                }
+                let other_inst =
+                    (!other.instance_id.is_empty()).then_some(other.instance_id.as_str());
+                for f in &other.files {
+                    let other_local = transfers
+                        .translate_remote_to_local_for_instance(other_inst, &f.path)
+                        .await
+                        .unwrap_or_else(|_| f.path.clone());
+                    if let Ok(canon) = std::fs::canonicalize(&other_local) {
+                        sibling_paths.insert(canon);
+                    } else {
+                        sibling_paths.insert(other_local.clone());
+                    }
+                    if let Ok(id) = StorageEngine::inspect_file(&other_local) {
+                        sibling_inodes.insert((id.dev, id.ino));
+                    }
+                }
+            }
+        }
+
         transfers
             .control_transfer(
                 &t.info_hash,
@@ -725,7 +838,15 @@ pub async fn remove_transfer_with_verified_cleanup(
         let storage = StorageEngine::new(db.clone());
         let mut deleted = 0usize;
         let mut parent_dirs: HashSet<std::path::PathBuf> = HashSet::new();
-        for p in &file_paths {
+        for p in &local_file_paths {
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            let shared_with_sibling = sibling_paths.contains(&canon)
+                || StorageEngine::inspect_file(p)
+                    .ok()
+                    .is_some_and(|id| sibling_inodes.contains(&(id.dev, id.ino)));
+            if shared_with_sibling {
+                continue;
+            }
             match storage
                 .delete_with_policy(p, DeletePolicy::SafeHardlink, false)
                 .await
@@ -733,7 +854,7 @@ pub async fn remove_transfer_with_verified_cleanup(
                 Ok(outcome) if outcome.deleted => {
                     deleted += 1;
                     if let Some(parent) = p.parent() {
-                        if parent != t.save_path {
+                        if parent != local_save_root {
                             parent_dirs.insert(parent.to_path_buf());
                         }
                     }
@@ -746,7 +867,7 @@ pub async fn remove_transfer_with_verified_cleanup(
         }
         // Best-effort cleanup of empty torrent subdirectories (never removing save_path itself).
         for dir in parent_dirs {
-            let save_root = t.save_path.clone();
+            let save_root = local_save_root.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let mut cur = Some(dir);
                 while let Some(d) = cur {
@@ -792,7 +913,7 @@ mod tests {
             id: "tag1".into(),
             info_hash: "tag1".into(),
             name: "Show.S01E01".into(),
-            backend: TransferBackendKind::NativeBt,
+            backend: TransferBackendKind::Qbittorrent,
             state: TransferState::Seeding,
             is_private: true,
             tracker_domain: Some("tracker.example".into()),
@@ -816,6 +937,7 @@ mod tests {
             seeding_time_limit_mins: None,
             inactive_seeding_time_limit_mins: None,
             client_state: None,
+            ..TransferInfo::default()
         }
     }
 

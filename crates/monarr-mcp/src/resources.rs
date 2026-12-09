@@ -3,16 +3,14 @@ use monarr_core::{MonarrError, Result};
 use serde_json::{json, Value};
 
 const MAX_RESOURCE_TRANSFERS: usize = 100;
-const MAX_RESOURCE_TELEMETRY_TORRENTS: usize = 100;
-const MAX_RESOURCE_SECURITY_EVENTS: usize = 100;
 
 fn toolset_for_resource(uri: &str) -> Option<&'static str> {
     if uri == "monarr://agent-guide" {
         None
     } else if matches!(uri, "monarr://status" | "monarr://config") {
         Some("core")
-    } else if uri.starts_with("monarr://bt/") {
-        Some("bt")
+    } else if uri.starts_with("monarr://qbit/") {
+        Some("qbit")
     } else if uri == "monarr://transfers" {
         Some("transfers")
     } else {
@@ -25,9 +23,9 @@ fn required_tool_for_resource(uri: &str) -> Option<&'static str> {
         "monarr://agent-guide" => None,
         "monarr://status" => Some("monarr_status"),
         "monarr://config" => Some("monarr_config_get"),
-        "monarr://bt/telemetry" => Some("monarr_bt_telemetry"),
-        "monarr://bt/dials" => Some("monarr_bt_dials_get"),
-        "monarr://bt/diagnose" => Some("monarr_bt_diagnose"),
+        "monarr://qbit/instances" => Some("monarr_qbit_instances"),
+        "monarr://qbit/health" => Some("monarr_qbit_diagnose"),
+        "monarr://qbit/ip-audit" => Some("monarr_qbit_fleet_ip_audit"),
         "monarr://transfers" => Some("monarr_transfers_list"),
         _ => None,
     }
@@ -36,7 +34,7 @@ fn required_tool_for_resource(uri: &str) -> Option<&'static str> {
 fn is_toolset_enabled(toolset: &str, toolsets: &[String]) -> bool {
     let mut has_non_empty = false;
     for raw in toolsets {
-        let norm = raw.trim().to_ascii_lowercase();
+        let norm = crate::tools::normalize_toolset_name(raw);
         if norm.is_empty() {
             continue;
         }
@@ -81,27 +79,27 @@ pub(crate) fn resources_list_for_sets_and_policy(
             "mimeType": "application/json"
         }),
         json!({
-            "uri": "monarr://bt/telemetry",
-            "name": "Native BitTorrent Live Telemetry",
-            "description": "Live peer, piece, wire, disk cache, and BEP-27/compliance audit counters.",
+            "uri": "monarr://qbit/instances",
+            "name": "qBittorrent Fleet Instances",
+            "description": "Configured qBittorrent instances with live sync freshness, capabilities, server state, free disk space, and VPN kill-switch status.",
             "mimeType": "application/json"
         }),
         json!({
-            "uri": "monarr://bt/dials",
-            "name": "Native BitTorrent Dials & RL State",
-            "description": "All 54 atomic dials, 6 config-leashed caps, reward EMA, and Discounted UCB1 bandit Q-tables.",
+            "uri": "monarr://qbit/health",
+            "name": "qBittorrent Fleet Health & Diagnostics",
+            "description": "Aggregated diagnostic report across all qBittorrent instances covering VPN binding, BTN whitelist status, disk space, and sync health.",
             "mimeType": "application/json"
         }),
         json!({
-            "uri": "monarr://bt/diagnose",
-            "name": "Native BitTorrent Bottleneck Diagnostics",
-            "description": "Structured bottleneck analysis covering half-open dialing, disk write pressure, in-flight RAM, picker scans, and duplicate waste.",
+            "uri": "monarr://qbit/ip-audit",
+            "name": "qBittorrent Fleet Egress IP Audit",
+            "description": "Cross-instance distinct external IPv4/IPv6 audit enforcing BTN and PTP 3-IP simultaneous seeding limits.",
             "mimeType": "application/json"
         }),
         json!({
             "uri": "monarr://transfers",
             "name": "Unified Active Transfers",
-            "description": "Active transfers across native_bt, qBittorrent, Transmission, and Usenet with secrets redacted.",
+            "description": "Active transfers across qBittorrent, Transmission, and Usenet with secrets redacted.",
             "mimeType": "application/json"
         }),
     ];
@@ -118,28 +116,6 @@ pub(crate) fn resources_list_for_sets_and_policy(
         })
         .collect();
     json!({ "resources": filtered })
-}
-
-fn cap_bt_telemetry_preview(val: &mut Value) {
-    let Some(obj) = val.as_object_mut() else {
-        return;
-    };
-    if let Some(Value::Array(torrents)) = obj.get_mut("torrents") {
-        let total = torrents.len();
-        if total > MAX_RESOURCE_TELEMETRY_TORRENTS {
-            torrents.truncate(MAX_RESOURCE_TELEMETRY_TORRENTS);
-            obj.insert("torrents_total".into(), json!(total));
-            obj.insert("torrents_truncated".into(), json!(true));
-        }
-    }
-    if let Some(Value::Array(events)) = obj.get_mut("recent_security_events") {
-        let total = events.len();
-        if total > MAX_RESOURCE_SECURITY_EVENTS {
-            events.truncate(MAX_RESOURCE_SECURITY_EVENTS);
-            obj.insert("security_events_total".into(), json!(total));
-            obj.insert("security_events_truncated".into(), json!(true));
-        }
-    }
 }
 
 #[allow(dead_code)]
@@ -203,13 +179,41 @@ pub async fn read_resource_with_policy(
     let mut content = match uri {
         "monarr://status" => control.status_json().await?,
         "monarr://config" => control.get_redacted_config().await?,
-        "monarr://bt/telemetry" => {
-            let mut v = control.bt_native_telemetry().await?;
-            cap_bt_telemetry_preview(&mut v);
-            v
+        "monarr://qbit/instances" => control.qbit_instances_list().await?,
+        "monarr://qbit/health" => {
+            let list = control.qbit_instances_list().await?;
+            let instances = list
+                .get("instances")
+                .and_then(Value::as_array)
+                .or_else(|| list.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut reports = Vec::with_capacity(instances.len());
+            for inst in instances.iter().take(32) {
+                let Some(id) = inst
+                    .get("instance_id")
+                    .or_else(|| inst.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                match control.qbit_instance_diagnose(id).await {
+                    Ok(diag) => reports.push(diag),
+                    Err(e) => reports.push(json!({
+                        "instance_id": id,
+                        "status": "critical",
+                        "error": e.to_string(),
+                    })),
+                }
+            }
+            json!({
+                "instances_checked": reports.len(),
+                "reports": reports,
+            })
         }
-        "monarr://bt/dials" => control.bt_native_dials_get().await?,
-        "monarr://bt/diagnose" => control.bt_native_diagnose().await?,
+        "monarr://qbit/ip-audit" => control.qbit_fleet_ip_audit().await?,
         "monarr://transfers" => {
             let mut transfers = control.list_transfers().await?;
             if let Some(p) = policy {
@@ -249,7 +253,10 @@ pub async fn read_resource_with_policy(
     };
     let is_untrusted = matches!(
         uri,
-        "monarr://transfers" | "monarr://bt/telemetry" | "monarr://bt/diagnose"
+        "monarr://transfers"
+            | "monarr://qbit/instances"
+            | "monarr://qbit/health"
+            | "monarr://qbit/ip-audit"
     );
     if is_untrusted {
         content = server.fence_payload_live(content).await;

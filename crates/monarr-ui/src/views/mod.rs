@@ -4,6 +4,7 @@ pub mod livetv;
 pub mod ops;
 pub mod overview;
 pub mod pipeline;
+pub mod qbit_drawers;
 pub mod requests;
 pub mod schedule;
 pub mod settings;

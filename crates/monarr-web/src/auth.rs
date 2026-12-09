@@ -2,13 +2,14 @@
 //! requests, media issues, and notification channel REST handlers.
 
 use crate::{
-    check_auth, json_control_result, json_err, monarr_err_response, parse_optional_json_body,
-    WebAppState, INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE,
+    check_auth, check_ws_query_token, has_proxy_forwarding_header, json_control_result, json_err,
+    monarr_err_response, parse_optional_json_body, EffectiveWebConfig, WebAppState,
+    INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE,
 };
 use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::body::Bytes;
-use axum::extract::{Extension, Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -17,20 +18,133 @@ use axum::{Json, Router};
 use monarr_core::{MediaKind, MonarrError, Result, SecretString};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 pub const SESSION_COOKIE_NAME: &str = "monarr_session";
-pub(crate) const INTERNAL_SESSION_AUTH_HEADER: &str = "x-monarr-internal-session-ok";
+pub const INTERNAL_SESSION_AUTH_HEADER: &str = "x-monarr-internal-session-ok";
 pub(crate) static SESSION_AUTH_NONCE: LazyLock<String> =
     LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+
+/// Return the process-internal session authentication header name and per-boot random nonce
+/// injected by `monarr-web` after verifying admin/session credentials (and stripped on ingress).
+pub fn internal_session_auth_header() -> (&'static str, &'static str) {
+    (INTERNAL_SESSION_AUTH_HEADER, SESSION_AUTH_NONCE.as_str())
+}
 
 const MAX_AUTH_RATE_LIMIT_IPS: usize = 512;
 const AUTH_RATE_LIMIT_MAX_ATTEMPTS: u32 = 10;
 const AUTH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
+
+pub(crate) const WS_TICKET_TTL_SECS: u64 = 30;
+const MAX_WS_TICKETS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WsTicketScope {
+    Events,
+    Globe,
+}
+
+impl WsTicketScope {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "events" => Some(Self::Events),
+            "globe" => Some(Self::Globe),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Events => "events",
+            Self::Globe => "globe",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WsTicketEntry {
+    scope: WsTicketScope,
+    expires_at: Instant,
+}
+
+/// Bounded in-memory store for single-use, short-lived, scoped WebSocket tickets.
+///
+/// Only SHA-256 digests of minted tickets are stored in memory so plaintext tickets
+/// never sit resident in heap maps.
+#[derive(Debug, Default)]
+pub(crate) struct WsTicketStore {
+    entries: Mutex<HashMap<[u8; 32], WsTicketEntry>>,
+}
+
+impl WsTicketStore {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn digest(ticket: &str) -> [u8; 32] {
+        Sha256::digest(ticket.as_bytes()).into()
+    }
+
+    pub(crate) fn issue(&self, scope: WsTicketScope) -> (String, u64) {
+        self.issue_with_ttl(scope, Duration::from_secs(WS_TICKET_TTL_SECS))
+    }
+
+    pub(crate) fn issue_with_ttl(&self, scope: WsTicketScope, ttl: Duration) -> (String, u64) {
+        let ticket = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let key = Self::digest(&ticket);
+        let now = Instant::now();
+        let expires_at = now + ttl;
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| v.expires_at > now);
+        if guard.len() >= MAX_WS_TICKETS {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| *k)
+            {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(key, WsTicketEntry { scope, expires_at });
+        (ticket, ttl.as_secs().max(1))
+    }
+
+    /// Consume a single-use ticket if it exists, has not expired, and matches `expected_scope`.
+    pub(crate) fn consume(&self, ticket: &str, expected_scope: WsTicketScope) -> bool {
+        let trimmed = ticket.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return false;
+        }
+        let key = Self::digest(trimmed);
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| v.expires_at > now);
+        match guard.get(&key) {
+            Some(entry) if entry.scope == expected_scope && entry.expires_at > now => {
+                guard.remove(&key);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    url::form_urlencoded::parse(q.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+        .filter(|v| !v.trim().is_empty())
+}
 
 /// Authenticated principal attached to requests by `auth_rbac_middleware`.
 #[derive(Debug, Clone)]
@@ -149,40 +263,53 @@ struct AuthAttemptBucket {
     window_start: Instant,
 }
 
-static AUTH_IP_LIMITER: LazyLock<Mutex<HashMap<IpAddr, AuthAttemptBucket>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Debug)]
+pub(crate) struct AuthIpLimiter {
+    entries: Mutex<HashMap<IpAddr, AuthAttemptBucket>>,
+}
 
-fn check_auth_ip_rate_limit(ip: Option<IpAddr>) -> bool {
-    let Some(ip) = ip else {
-        return true;
-    };
-    let now = Instant::now();
-    let mut guard = AUTH_IP_LIMITER.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= MAX_AUTH_RATE_LIMIT_IPS && !guard.contains_key(&ip) {
-        guard.retain(|_, b| now.duration_since(b.window_start) < AUTH_RATE_LIMIT_WINDOW);
-        if guard.len() >= MAX_AUTH_RATE_LIMIT_IPS {
-            if let Some(oldest) = guard
-                .iter()
-                .min_by_key(|(_, b)| b.window_start)
-                .map(|(k, _)| *k)
-            {
-                guard.remove(&oldest);
-            }
+impl AuthIpLimiter {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
         }
     }
-    let entry = guard.entry(ip).or_insert(AuthAttemptBucket {
-        count: 0,
-        window_start: now,
-    });
-    if now.duration_since(entry.window_start) >= AUTH_RATE_LIMIT_WINDOW {
-        entry.count = 0;
-        entry.window_start = now;
+
+    pub(crate) fn check(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_AUTH_RATE_LIMIT_IPS && !guard.contains_key(&ip) {
+            guard.retain(|_, b| now.duration_since(b.window_start) < AUTH_RATE_LIMIT_WINDOW);
+            if guard.len() >= MAX_AUTH_RATE_LIMIT_IPS {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, b)| b.window_start)
+                    .map(|(k, _)| *k)
+                {
+                    guard.remove(&oldest);
+                }
+            }
+        }
+        let entry = guard.entry(ip).or_insert(AuthAttemptBucket {
+            count: 0,
+            window_start: now,
+        });
+        if now.duration_since(entry.window_start) >= AUTH_RATE_LIMIT_WINDOW {
+            entry.count = 0;
+            entry.window_start = now;
+        }
+        if entry.count >= AUTH_RATE_LIMIT_MAX_ATTEMPTS {
+            return false;
+        }
+        entry.count += 1;
+        true
     }
-    if entry.count >= AUTH_RATE_LIMIT_MAX_ATTEMPTS {
-        return false;
-    }
-    entry.count += 1;
-    true
+}
+
+static AUTH_IP_LIMITER: LazyLock<AuthIpLimiter> = LazyLock::new(AuthIpLimiter::new);
+
+fn check_auth_ip_rate_limit(limiter: Option<&AuthIpLimiter>, ip: IpAddr) -> bool {
+    limiter.unwrap_or(&AUTH_IP_LIMITER).check(ip)
 }
 
 /// Extract `monarr_session` cookie value from HTTP headers.
@@ -213,11 +340,21 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn is_request_secure(headers: &HeaderMap, st: &WebAppState) -> bool {
-    st.cfg.cookie_secure
-        || headers
+pub(crate) fn is_request_secure_for_cfg(
+    headers: &HeaderMap,
+    cfg: &crate::WebConfig,
+    peer_ip: Option<IpAddr>,
+) -> bool {
+    if cfg.cookie_secure {
+        return true;
+    }
+    let trusted_proxy = cfg.trusted_proxy_hops > 0
+        && peer_ip.is_some_and(|ip| monarr_core::net::canonicalize_ip(ip).is_loopback());
+    trusted_proxy
+        && headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
             .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
 }
 
@@ -295,7 +432,7 @@ fn is_spa_shell_route(path: &str) -> bool {
 pub(crate) fn is_portal_allowed_route(method: &Method, path: &str) -> bool {
     // The SPA shell is static HTML with no data; serving it lets the client
     // route a non-admin to /requests instead of rendering a raw JSON 403.
-    if *method == Method::GET && is_spa_shell_route(path) {
+    if *method == Method::GET && (is_spa_shell_route(path) || path.starts_with("/assets/")) {
         return true;
     }
     if path == "/"
@@ -346,7 +483,25 @@ pub(crate) fn is_portal_allowed_route(method: &Method, path: &str) -> bool {
     false
 }
 
-fn is_public_unauth_route(method: &Method, path: &str) -> bool {
+/// Additional moderation routes accessible by authenticated `manager` sessions.
+pub(crate) fn is_manager_allowed_route(method: &Method, path: &str) -> bool {
+    if *method == Method::POST {
+        if let Some(rest) = path
+            .strip_prefix("/api/v1/requests/")
+            .or_else(|| path.strip_prefix("/api/v1/request/"))
+        {
+            if let Some(id) = rest
+                .strip_suffix("/approve")
+                .or_else(|| rest.strip_suffix("/decline"))
+            {
+                return !id.is_empty() && !id.contains('/');
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn is_public_unauth_route(method: &Method, path: &str) -> bool {
     if *method == Method::GET
         && (is_spa_shell_route(path)
             || path == "/healthz"
@@ -367,13 +522,38 @@ fn is_public_unauth_route(method: &Method, path: &str) -> bool {
             || path == "/api/v1/invites/redeem")
 }
 
-fn is_self_authed_external_route(cfg: &crate::WebConfig, path: &str) -> bool {
-    if path.starts_with("/torznab/")
+fn is_qbit_hook_route(method: &Method, path: &str) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/v1/qbit/instances/") else {
+        return false;
+    };
+    let Some(id) = rest.strip_suffix("/hook") else {
+        return false;
+    };
+    !id.is_empty() && !id.contains('/')
+}
+
+fn is_compat_api_key_route(path: &str) -> bool {
+    path.starts_with("/sonarr/")
+        || path.starts_with("/radarr/")
+        || path == "/seerr"
+        || path.starts_with("/seerr/")
+        || path.starts_with("/prowlarr/")
+}
+
+fn is_self_authed_external_route(cfg: &crate::WebConfig, method: &Method, path: &str) -> bool {
+    if (*method == Method::POST && path == "/mcp")
+        || (*method == Method::GET && path.starts_with("/api/v1/artwork/"))
+        || (*method == Method::GET && path == "/api/v1/youtube/oauth/callback")
+        || path.starts_with("/torznab/")
         || path.starts_with("/hdhr/")
         || path.starts_with("/xc/")
         || path.starts_with("/livetv/")
         || path == "/api/v1/crossseed/webhook"
         || path == "/api/v1/crossseed/announce"
+        || is_qbit_hook_route(method, path)
     {
         return true;
     }
@@ -404,13 +584,39 @@ fn is_self_authed_external_route(cfg: &crate::WebConfig, path: &str) -> bool {
     false
 }
 
+fn ws_scope_for_request(method: &Method, path: &str) -> Option<WsTicketScope> {
+    if *method == Method::GET {
+        match path {
+            "/ws/events" => Some(WsTicketScope::Events),
+            "/ws/globe" => Some(WsTicketScope::Globe),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn consume_valid_ws_ticket(req: &axum::extract::Request, method: &Method, path: &str) -> bool {
+    let Some(scope) = ws_scope_for_request(method, path) else {
+        return false;
+    };
+    extract_query_param(req.uri().query(), "ticket").is_some_and(|ticket| {
+        req.extensions()
+            .get::<Arc<WsTicketStore>>()
+            .is_some_and(|store| store.consume(&ticket, scope))
+    })
+}
+
 /// Session + RBAC middleware layered inside `local_lan_auth_middleware`.
 ///
 /// - Strips any client-supplied internal session header.
+/// - Reads live `EffectiveWebConfig` (when present) instead of stale boot-time `st.cfg`.
 /// - Validates `monarr_session` cookie or Bearer session token via `ControlPlane::seerr_validate_session`.
 /// - Attaches `AuthPrincipal` extension for downstream handlers.
-/// - Enforces fail-closed `401 Unauthorized` when users exist in DB and no session/token/LAN bypass is valid.
-/// - Enforces fail-closed `403 Forbidden` when a non-admin session calls an admin/compat/MCP route.
+/// - Enforces fail-closed `503 Service Unavailable` when `seerr_auth_check` fails with a DB/control error.
+/// - Enforces fail-closed `401 Unauthorized` when users exist in DB (or live `auth_token` changed) and no credential/LAN bypass is valid.
+/// - Enforces fail-closed `403 Forbidden` when a non-admin session calls an unauthorized route (permitting portal assets and `manager` request moderation).
+/// - Authorizes `/media/*` (including admin `monarr_session` cookies) and injects `INTERNAL_SESSION_AUTH_HEADER` for downstream `MediaServerEngine`.
 pub(crate) async fn session_rbac_middleware(
     State(st): State<WebAppState>,
     mut req: axum::extract::Request,
@@ -418,15 +624,28 @@ pub(crate) async fn session_rbac_middleware(
 ) -> Response {
     req.headers_mut().remove(INTERNAL_SESSION_AUTH_HEADER);
 
+    let eff_cfg_owned = req
+        .extensions()
+        .get::<EffectiveWebConfig>()
+        .map(|c| Arc::clone(&c.0));
+    let eff_cfg: &crate::WebConfig = eff_cfg_owned.as_deref().unwrap_or(&st.cfg);
+
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(sa)| sa.ip());
+
     let bearer = extract_bearer_token(req.headers());
     let cookie_tok = extract_session_cookie(req.headers());
-    let has_configured_token = st.cfg.auth_token.as_ref().is_some_and(|t| !t.is_empty());
+    let has_configured_token = eff_cfg.auth_token.as_ref().is_some_and(|t| !t.is_empty());
     let matches_admin_token = bearer.as_deref().is_some_and(|tok| {
-        st.cfg.auth_token.as_ref().is_some_and(|expected| {
+        eff_cfg.auth_token.as_ref().is_some_and(|expected| {
             !expected.is_empty() && SecretString::new(tok.to_string()) == *expected
         })
     });
-    let has_lan_bypass = st.cfg.auth_bypass_local_lan
+    let has_lan_bypass = eff_cfg.auth_bypass_local_lan
         && req
             .headers()
             .get(INTERNAL_LAN_BYPASS_HEADER)
@@ -437,6 +656,9 @@ pub(crate) async fn session_rbac_middleware(
 
     if matches_admin_token {
         principal = Some(AuthPrincipal::admin_token());
+        if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
+            req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
+        }
     } else if let Some(sess_tok) = cookie_tok.as_deref().or(bearer.as_deref()) {
         if let Ok(val) = st.control.seerr_validate_session(sess_tok).await {
             if let Some(p) = parse_principal_from_validation(&val) {
@@ -445,44 +667,122 @@ pub(crate) async fn session_rbac_middleware(
         }
     }
 
+    let is_public = is_public_unauth_route(&method, &path);
+    let is_self_authed = is_self_authed_external_route(eff_cfg, &method, &path);
+    let is_compat_key = is_compat_api_key_route(&path);
+    let is_media_path = path == "/media" || path.starts_with("/media/");
+
     if principal.is_none() && has_lan_bypass {
         principal = Some(AuthPrincipal::lan_bypass());
-    } else if principal.is_none() && !has_configured_token {
-        let has_users = st.control.seerr_auth_check().await.ok().is_some_and(|v| {
-            v.get("users_total")
-                .and_then(Value::as_u64)
-                .is_some_and(|n| n > 0)
-                || v.get("setup_required").and_then(Value::as_bool) == Some(false)
-        });
-        if !has_users {
-            principal = Some(AuthPrincipal::admin_token());
-        } else {
-            let method = req.method().clone();
-            let path = req.uri().path().to_string();
-            if !is_public_unauth_route(&method, &path)
-                && !is_self_authed_external_route(&st.cfg, &path)
-            {
-                return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+        if eff_cfg.auth_token != st.cfg.auth_token || !st.cfg.auth_bypass_local_lan {
+            if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
+                req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
             }
+        }
+    } else if principal.is_none() && !has_configured_token {
+        match st.control.seerr_auth_check().await {
+            Ok(v) => {
+                let has_users = v
+                    .get("users_total")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0)
+                    || v.get("setup_required").and_then(Value::as_bool) == Some(false);
+                if !has_users {
+                    principal = Some(AuthPrincipal::admin_token());
+                    if st.cfg.auth_token.as_ref().is_some_and(|t| !t.is_empty()) {
+                        if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
+                            req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
+                        }
+                    }
+                } else if consume_valid_ws_ticket(&req, &method, &path) {
+                    principal = Some(AuthPrincipal::admin_token());
+                    if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
+                        req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
+                    }
+                } else if !is_public && !is_self_authed && !is_media_path {
+                    return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+                }
+            }
+            Err(e) if e.is_module_unavailable() => {
+                principal = Some(AuthPrincipal::admin_token());
+                if st.cfg.auth_token.as_ref().is_some_and(|t| !t.is_empty()) {
+                    if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
+                        req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    path = %path,
+                    "seerr_auth_check failed; failing closed with 503"
+                );
+                if !is_public && !is_self_authed {
+                    return json_err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authentication backend unavailable",
+                    );
+                }
+            }
+        }
+    } else if principal.is_none() && has_configured_token {
+        if consume_valid_ws_ticket(&req, &method, &path) {
+            principal = Some(AuthPrincipal::admin_token());
+            if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
+                req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
+            }
+        } else if ws_scope_for_request(&method, &path).is_some() {
+            let q_tok = extract_query_param(req.uri().query(), "token");
+            if check_ws_query_token(eff_cfg, q_tok.as_deref()) {
+                principal = Some(AuthPrincipal::admin_token());
+                if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
+                    req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
+                }
+            }
+        } else if eff_cfg.auth_token != st.cfg.auth_token
+            && !is_public
+            && !is_self_authed
+            && !is_compat_key
+            && !is_media_path
+        {
+            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
         }
     }
 
     if let Some(ref p) = principal {
-        let method = req.method().clone();
-        let path = req.uri().path().to_string();
-        if !p.is_admin
-            && !is_portal_allowed_route(&method, &path)
-            && !is_self_authed_external_route(&st.cfg, &path)
-        {
+        let is_manager = p.role.eq_ignore_ascii_case("manager");
+        let allowed = p.is_admin
+            || is_portal_allowed_route(&method, &path)
+            || (is_manager && is_manager_allowed_route(&method, &path))
+            || is_self_authed;
+        if !allowed {
             return json_err(
                 StatusCode::FORBIDDEN,
                 "forbidden: admin role required for this endpoint",
             );
         }
-        if p.kind == "session" {
+        if p.kind == "session" && p.is_admin {
             if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
                 req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
             }
+        }
+    }
+
+    if is_media_path {
+        let is_direct_loopback = peer_ip
+            .is_some_and(|ip| monarr_core::net::canonicalize_ip(ip).is_loopback())
+            && !has_proxy_forwarding_header(req.headers());
+        let has_admin_principal = principal.as_ref().is_some_and(|p| p.is_admin);
+        let has_valid_query_tok = has_configured_token
+            && extract_query_param(req.uri().query(), "token")
+                .as_deref()
+                .is_some_and(|t| check_ws_query_token(eff_cfg, Some(t)));
+        if is_direct_loopback || has_admin_principal || has_valid_query_tok {
+            if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
+                req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
+            }
+        } else {
+            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
         }
     }
 
@@ -490,8 +790,8 @@ pub(crate) async fn session_rbac_middleware(
     next.run(req).await
 }
 
-pub(crate) fn require_admin(
-    st: &WebAppState,
+pub(crate) fn require_admin_with_cfg(
+    cfg: &crate::WebConfig,
     headers: &HeaderMap,
     principal: Option<&AuthPrincipal>,
 ) -> std::result::Result<(), Response> {
@@ -502,13 +802,23 @@ pub(crate) fn require_admin(
                 "forbidden: admin role required",
             ));
         }
-        if check_auth(&st.cfg, headers) || p.kind == "session" {
+        if matches!(p.kind.as_str(), "session" | "admin_token" | "lan_bypass")
+            || check_auth(cfg, headers)
+        {
             return Ok(());
         }
-    } else if st.cfg.auth_token.is_some() && check_auth(&st.cfg, headers) {
+    } else if cfg.auth_token.is_some() && check_auth(cfg, headers) {
         return Ok(());
     }
     Err(json_err(StatusCode::UNAUTHORIZED, "unauthorized"))
+}
+
+pub(crate) fn require_admin(
+    st: &WebAppState,
+    headers: &HeaderMap,
+    principal: Option<&AuthPrincipal>,
+) -> std::result::Result<(), Response> {
+    require_admin_with_cfg(&st.cfg, headers, principal)
 }
 
 pub(crate) fn require_admin_or_manager(
@@ -523,7 +833,9 @@ pub(crate) fn require_admin_or_manager(
                 "forbidden: admin or manager role required",
             ));
         }
-        if check_auth(&st.cfg, headers) || p.kind == "session" {
+        if matches!(p.kind.as_str(), "session" | "admin_token" | "lan_bypass")
+            || check_auth(&st.cfg, headers)
+        {
             return Ok(());
         }
     } else if st.cfg.auth_token.is_some() && check_auth(&st.cfg, headers) {
@@ -532,13 +844,15 @@ pub(crate) fn require_admin_or_manager(
     Err(json_err(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
 
-fn require_authenticated(
+pub(crate) fn require_authenticated(
     st: &WebAppState,
     headers: &HeaderMap,
     principal: Option<&AuthPrincipal>,
 ) -> std::result::Result<(), Response> {
     if let Some(p) = principal {
-        if check_auth(&st.cfg, headers) || p.kind == "session" {
+        if matches!(p.kind.as_str(), "session" | "admin_token" | "lan_bypass")
+            || check_auth(&st.cfg, headers)
+        {
             return Ok(());
         }
     } else if st.cfg.auth_token.is_some() && check_auth(&st.cfg, headers) {
@@ -550,6 +864,7 @@ fn require_authenticated(
 pub fn router() -> Router<WebAppState> {
     Router::new()
         .route("/api/v1/auth/me", get(api_auth_me))
+        .route("/api/v1/auth/ws-ticket", post(api_auth_ws_ticket))
         .route("/api/v1/auth/login", post(api_auth_login))
         .route("/api/v1/auth/logout", post(api_auth_logout))
         .route("/api/v1/auth/plex/pin", post(api_auth_plex_pin_create))
@@ -645,6 +960,44 @@ pub fn router() -> Router<WebAppState> {
         )
 }
 
+async fn api_auth_ws_ticket(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    Extension(ws_tickets): Extension<Arc<WsTicketStore>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_admin(&st, &headers, principal.as_ref()) {
+        return resp;
+    }
+    let req_body = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let scope_raw = req_body
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("events");
+    let Some(scope) = WsTicketScope::parse(scope_raw) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid ws ticket scope: expected 'events' or 'globe'",
+        );
+    };
+    let (ticket, expires_in_secs) = ws_tickets.issue(scope);
+    let mut resp = Json(json!({
+        "ticket": ticket,
+        "scope": scope.as_str(),
+        "expires_in_secs": expires_in_secs,
+    }))
+    .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 async fn api_auth_me(
     State(st): State<WebAppState>,
     Extension(principal): Extension<Option<AuthPrincipal>>,
@@ -694,30 +1047,36 @@ struct LocalLoginBody {
     password: String,
 }
 
-pub(crate) fn extract_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next().map(str::trim) {
-            if let Ok(ip) = first.parse::<IpAddr>() {
-                return Some(ip);
-            }
-        }
-    }
-    headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+/// Resolve the effective client IP from socket `ConnectInfo` and right-to-left
+/// `X-Forwarded-For` when `trusted_proxy_hops > 0` on a loopback peer.
+/// Maps missing `ConnectInfo` to `0.0.0.0` so auth rate limiting never bypasses.
+pub(crate) fn resolve_request_client_ip(
+    connect_info: Option<SocketAddr>,
+    headers: &HeaderMap,
+    trusted_proxy_hops: usize,
+) -> IpAddr {
+    let xff_values = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok());
+    monarr_core::net::resolve_client_ip(connect_info, xff_values, trusted_proxy_hops)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
 }
 
 fn attach_session_cookie_from_value(
     resp_headers: &mut HeaderMap,
-    st: &WebAppState,
+    cfg: &crate::WebConfig,
     req_headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
     val: &Value,
 ) {
     if let Some(tok) = val.get("token").and_then(Value::as_str) {
-        let ttl_secs = u64::from(st.cfg.session_ttl_days.max(1)) * 86_400;
-        let cookie_val =
-            build_session_cookie_header(tok, ttl_secs, is_request_secure(req_headers, st));
+        let ttl_secs = u64::from(cfg.session_ttl_days.max(1)) * 86_400;
+        let cookie_val = build_session_cookie_header(
+            tok,
+            ttl_secs,
+            is_request_secure_for_cfg(req_headers, cfg, peer_ip),
+        );
         if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
             resp_headers.insert(header::SET_COOKIE, hv);
         }
@@ -726,11 +1085,19 @@ fn attach_session_cookie_from_value(
 
 async fn api_auth_login(
     State(st): State<WebAppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ip_limiter: Option<Extension<Arc<AuthIpLimiter>>>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     headers: HeaderMap,
     Json(body): Json<LocalLoginBody>,
 ) -> Response {
-    let peer_ip = extract_client_ip(&headers);
-    if !check_auth_ip_rate_limit(peer_ip) {
+    let eff_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    let raw_sa = connect_info.map(|Extension(ConnectInfo(sa))| sa);
+    let peer_ip = resolve_request_client_ip(raw_sa, &headers, eff_cfg.trusted_proxy_hops);
+    if !check_auth_ip_rate_limit(ip_limiter.as_ref().map(|Extension(l)| l.as_ref()), peer_ip) {
         return json_err(
             StatusCode::TOO_MANY_REQUESTS,
             "too many authentication attempts; try again later",
@@ -750,7 +1117,13 @@ async fn api_auth_login(
     {
         Ok(v) => {
             let mut resp_headers = HeaderMap::new();
-            attach_session_cookie_from_value(&mut resp_headers, &st, &headers, &v);
+            attach_session_cookie_from_value(
+                &mut resp_headers,
+                eff_cfg,
+                &headers,
+                raw_sa.map(|sa| sa.ip()),
+                &v,
+            );
             (StatusCode::OK, resp_headers, Json(v)).into_response()
         }
         Err(MonarrError::Policy(msg)) => json_err(StatusCode::UNAUTHORIZED, msg),
@@ -758,7 +1131,17 @@ async fn api_auth_login(
     }
 }
 
-async fn api_auth_logout(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+async fn api_auth_logout(
+    State(st): State<WebAppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
+    headers: HeaderMap,
+) -> Response {
+    let eff_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    let raw_peer_ip = connect_info.map(|Extension(ConnectInfo(sa))| sa.ip());
     let token = extract_session_cookie(&headers).or_else(|| extract_bearer_token(&headers));
     let revoked = if let Some(tok) = token {
         st.control
@@ -771,7 +1154,11 @@ async fn api_auth_logout(State(st): State<WebAppState>, headers: HeaderMap) -> R
         false
     };
     let mut resp_headers = HeaderMap::new();
-    let cleared = build_clear_session_cookie_header(is_request_secure(&headers, &st));
+    let cleared = build_clear_session_cookie_header(is_request_secure_for_cfg(
+        &headers,
+        eff_cfg,
+        raw_peer_ip,
+    ));
     if let Ok(hv) = HeaderValue::from_str(&cleared) {
         resp_headers.insert(header::SET_COOKIE, hv);
     }
@@ -783,9 +1170,23 @@ async fn api_auth_logout(State(st): State<WebAppState>, headers: HeaderMap) -> R
         .into_response()
 }
 
-async fn api_auth_plex_pin_create(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    let peer_ip = extract_client_ip(&headers);
-    if !check_auth_ip_rate_limit(peer_ip) {
+async fn api_auth_plex_pin_create(
+    State(st): State<WebAppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ip_limiter: Option<Extension<Arc<AuthIpLimiter>>>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
+    headers: HeaderMap,
+) -> Response {
+    let eff_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    let peer_ip = resolve_request_client_ip(
+        connect_info.map(|Extension(ConnectInfo(sa))| sa),
+        &headers,
+        eff_cfg.trusted_proxy_hops,
+    );
+    if !check_auth_ip_rate_limit(ip_limiter.as_ref().map(|Extension(l)| l.as_ref()), peer_ip) {
         return json_err(
             StatusCode::TOO_MANY_REQUESTS,
             "too many plex pin requests; try again later",
@@ -799,15 +1200,38 @@ struct PlexPinCheckQuery {
     apply: Option<bool>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn api_auth_plex_pin_check(
     State(st): State<WebAppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ip_limiter: Option<Extension<Arc<AuthIpLimiter>>>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<PlexPinCheckQuery>,
 ) -> Response {
+    let eff_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    let raw_sa = connect_info.map(|Extension(ConnectInfo(sa))| sa);
+    let peer_ip = resolve_request_client_ip(raw_sa, &headers, eff_cfg.trusted_proxy_hops);
+    if !check_auth_ip_rate_limit(ip_limiter.as_ref().map(|Extension(l)| l.as_ref()), peer_ip) {
+        return json_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many plex pin check attempts; try again later",
+        );
+    }
+    let apply_requested = q.apply.unwrap_or(false);
+    if apply_requested {
+        if let Err(r) = require_admin_with_cfg(eff_cfg, &headers, principal.as_ref()) {
+            return r;
+        }
+    }
     let mut pin_val = match st
         .control
-        .plex_auth_pin_check(id, q.apply.unwrap_or(false), None)
+        .plex_auth_pin_check(id, apply_requested, None)
         .await
     {
         Ok(v) => v,
@@ -837,7 +1261,13 @@ async fn api_auth_plex_pin_check(
     {
         Ok(sess_val) => {
             let mut resp_headers = HeaderMap::new();
-            attach_session_cookie_from_value(&mut resp_headers, &st, &headers, &sess_val);
+            attach_session_cookie_from_value(
+                &mut resp_headers,
+                eff_cfg,
+                &headers,
+                raw_sa.map(|sa| sa.ip()),
+                &sess_val,
+            );
             if let Some(obj) = pin_val.as_object_mut() {
                 obj.insert("session_authenticated".to_string(), json!(true));
                 if let Some(u) = sess_val.get("user").cloned() {
@@ -1012,11 +1442,14 @@ async fn api_auth_invites_delete(
 
 pub(crate) async fn redeem_invite_with_cookie(
     st: &WebAppState,
-    peer_ip: Option<IpAddr>,
+    cfg: &crate::WebConfig,
+    ip_limiter: Option<&AuthIpLimiter>,
+    peer_ip: IpAddr,
+    raw_peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
     body: Value,
 ) -> Response {
-    if !check_auth_ip_rate_limit(peer_ip) {
+    if !check_auth_ip_rate_limit(ip_limiter, peer_ip) {
         return json_err(
             StatusCode::TOO_MANY_REQUESTS,
             "too many invite attempts; try again later",
@@ -1025,7 +1458,7 @@ pub(crate) async fn redeem_invite_with_cookie(
     match st.control.seerr_redeem_invite(body).await {
         Ok(v) => {
             let mut resp_headers = HeaderMap::new();
-            attach_session_cookie_from_value(&mut resp_headers, st, headers, &v);
+            attach_session_cookie_from_value(&mut resp_headers, cfg, headers, raw_peer_ip, &v);
             (StatusCode::OK, resp_headers, Json(v)).into_response()
         }
         Err(e) => monarr_err_response(&e),
@@ -1034,11 +1467,28 @@ pub(crate) async fn redeem_invite_with_cookie(
 
 async fn api_auth_invite_redeem(
     State(st): State<WebAppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ip_limiter: Option<Extension<Arc<AuthIpLimiter>>>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let peer_ip = extract_client_ip(&headers);
-    redeem_invite_with_cookie(&st, peer_ip, &headers, body).await
+    let eff_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    let raw_sa = connect_info.map(|Extension(ConnectInfo(sa))| sa);
+    let peer_ip = resolve_request_client_ip(raw_sa, &headers, eff_cfg.trusted_proxy_hops);
+    redeem_invite_with_cookie(
+        &st,
+        eff_cfg,
+        ip_limiter.as_ref().map(|Extension(l)| l.as_ref()),
+        peer_ip,
+        raw_sa.map(|sa| sa.ip()),
+        &headers,
+        body,
+    )
+    .await
 }
 
 async fn api_requests_quota(
@@ -1696,6 +2146,106 @@ pub(crate) async fn decline_request_normalized(
     json_control_result(st.control.decline_request(id).await)
 }
 
+fn is_request_owned_by_principal(req_item: &Value, p: &AuthPrincipal) -> bool {
+    let owner_uid = req_item
+        .get("user_id")
+        .or_else(|| req_item.get("requested_by_user_id"))
+        .and_then(Value::as_str);
+    let owner_name = req_item.get("requested_by").and_then(Value::as_str);
+    match (owner_uid, p.user_id.as_deref()) {
+        (Some(ouid), Some(puid)) => ouid == puid,
+        _ => owner_name.is_some_and(|oname| oname == p.username),
+    }
+}
+
+fn request_id_matches(req_item: &Value, target_id: &str) -> bool {
+    let Some(id_val) = req_item.get("id") else {
+        return false;
+    };
+    if id_val.as_str() == Some(target_id) {
+        return true;
+    }
+    if let Some(n) = id_val.as_i64() {
+        return n.to_string() == target_id;
+    }
+    if let Some(n) = id_val.as_u64() {
+        return n.to_string() == target_id;
+    }
+    false
+}
+
+fn redact_other_user_request_entry(item: &mut Value) {
+    let Some(obj) = item.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "user_id",
+        "requested_by_user_id",
+        "requester_id",
+        "owner_id",
+        "email",
+        "user_email",
+        "requested_by_email",
+        "requester_email",
+        "plex_email",
+        "plex_id",
+    ] {
+        obj.remove(key);
+    }
+    if let Some(rb) = obj.get("requested_by").and_then(Value::as_str) {
+        if rb.contains('@') {
+            obj.insert("requested_by".to_string(), json!("member"));
+        }
+    }
+    for nested_key in ["user", "requestedBy", "requested_by_user"] {
+        if let Some(nested) = obj.get_mut(nested_key).and_then(Value::as_object_mut) {
+            for pii_key in [
+                "id",
+                "user_id",
+                "email",
+                "user_email",
+                "plex_email",
+                "plex_id",
+            ] {
+                nested.remove(pii_key);
+            }
+        }
+    }
+}
+
+/// Redact other users' email addresses and internal user IDs from the shared
+/// Overseerr-style `/api/v1/request{,s}` feed for non-admin, non-manager requesters.
+pub(crate) fn redact_requests_feed_for_principal(
+    val: &mut Value,
+    principal: Option<&AuthPrincipal>,
+) {
+    let Some(p) = principal else {
+        return;
+    };
+    if p.is_admin || p.role.eq_ignore_ascii_case("manager") {
+        return;
+    }
+    let scrub_slice = |arr: &mut [Value]| {
+        for item in arr {
+            if !is_request_owned_by_principal(item, p) {
+                redact_other_user_request_entry(item);
+            }
+        }
+    };
+    match val {
+        Value::Array(arr) => scrub_slice(arr),
+        Value::Object(map) => {
+            if let Some(Value::Array(arr)) = map.get_mut("requests") {
+                scrub_slice(arr);
+            }
+            if let Some(Value::Array(arr)) = map.get_mut("items") {
+                scrub_slice(arr);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) async fn delete_request_normalized(
     st: &WebAppState,
     principal: Option<&AuthPrincipal>,
@@ -1703,47 +2253,38 @@ pub(crate) async fn delete_request_normalized(
 ) -> Response {
     if let Some(p) = principal {
         if !p.is_admin && !p.role.eq_ignore_ascii_case("manager") {
-            if let Ok(v) = st.control.list_requests().await {
-                let items: Vec<Value> = match v {
-                    Value::Array(arr) => arr,
-                    other => other
-                        .get("requests")
-                        .or_else(|| other.get("items"))
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default(),
-                };
-                if let Some(req_item) = items
-                    .iter()
-                    .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
-                {
-                    let owner_uid = req_item
-                        .get("user_id")
-                        .or_else(|| req_item.get("requested_by_user_id"))
-                        .and_then(Value::as_str);
-                    let owner_name = req_item.get("requested_by").and_then(Value::as_str);
-                    let is_owner = match (owner_uid, p.user_id.as_deref()) {
-                        (Some(ouid), Some(puid)) => ouid == puid,
-                        _ => owner_name.is_some_and(|oname| oname == p.username),
-                    };
-                    if !is_owner {
-                        return json_err(
-                            StatusCode::FORBIDDEN,
-                            "forbidden: cannot delete another user's request",
-                        );
-                    }
-                    let status = req_item
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("pending")
-                        .to_ascii_lowercase();
-                    if status != "pending" {
-                        return json_err(
-                            StatusCode::FORBIDDEN,
-                            "forbidden: only pending requests can be deleted by requester",
-                        );
-                    }
-                }
+            let v = match st.control.list_requests().await {
+                Ok(v) => v,
+                Err(e) => return monarr_err_response(&e),
+            };
+            let items: Vec<Value> = match v {
+                Value::Array(arr) => arr,
+                other => other
+                    .get("requests")
+                    .or_else(|| other.get("items"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            let Some(req_item) = items.iter().find(|r| request_id_matches(r, id)) else {
+                return json_err(StatusCode::NOT_FOUND, "request not found");
+            };
+            if !is_request_owned_by_principal(req_item, p) {
+                return json_err(
+                    StatusCode::FORBIDDEN,
+                    "forbidden: cannot delete another user's request",
+                );
+            }
+            let status = req_item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+                .to_ascii_lowercase();
+            if status != "pending" {
+                return json_err(
+                    StatusCode::FORBIDDEN,
+                    "forbidden: only pending requests can be deleted by requester",
+                );
             }
         }
     }
@@ -1758,7 +2299,13 @@ async fn api_seerr_requests_list(
     if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
         return r;
     }
-    json_control_result(st.control.list_requests().await)
+    match st.control.list_requests().await {
+        Ok(mut v) => {
+            redact_requests_feed_for_principal(&mut v, principal.as_ref());
+            Json(v).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 async fn api_seerr_requests_submit(

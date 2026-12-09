@@ -11,9 +11,10 @@ use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,7 +22,9 @@ use tracing::warn;
 use walkdir::{DirEntry, WalkDir};
 
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileIdentity {
@@ -58,6 +61,52 @@ pub struct InodeScanReport {
     pub skipped_entries: usize,
     pub duration_ms: u64,
     pub stats: InodeStats,
+}
+
+/// Root confinement and directory-sync policy for [`StorageEngine::import_file_under_roots`].
+/// Both `allowed_source_roots` and `allowed_dest_roots` must be non-empty (fail-closed).
+#[derive(Debug, Clone, Copy)]
+pub struct ImportRootPolicy<'a> {
+    pub allowed_source_roots: &'a [PathBuf],
+    pub allowed_dest_roots: &'a [PathBuf],
+    pub sync_parent_dir: bool,
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+enum DeleteTarget {
+    #[cfg(unix)]
+    Unix {
+        parent_dirfd: OwnedFd,
+        leaf: OsString,
+    },
+    #[cfg(not(unix))]
+    Path { save_root: Option<PathBuf> },
+}
+
+struct ValidatedRootPath {
+    matched_root: PathBuf,
+    rel_components: Vec<OsString>,
 }
 
 fn should_skip_entry(entry: &DirEntry) -> bool {
@@ -122,10 +171,11 @@ impl StorageEngine {
         Ok(Self::identity_from_metadata(&meta))
     }
 
+    #[cfg(not(unix))]
     fn inspect_file_nofollow(path: &Path) -> Result<Option<FileIdentity>> {
         let meta = match fs::symlink_metadata(path) {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 return Err(MonarrError::Storage(format!(
                     "stat failed for '{}': {e}",
@@ -142,6 +192,7 @@ impl StorageEngine {
         Ok(Some(Self::identity_from_metadata(&meta)))
     }
 
+    #[cfg(not(unix))]
     fn ensure_delete_path_under_root(save_root: &Path, path: &Path) -> Result<()> {
         let rel = path.strip_prefix(save_root).map_err(|_| {
             MonarrError::Storage(format!(
@@ -161,7 +212,7 @@ impl StorageEngine {
                 save_root
             }) {
                 Ok(_) => Some(save_root.to_path_buf()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
                     missing = true;
                     None
                 }
@@ -175,7 +226,7 @@ impl StorageEngine {
 
         for comp in rel.components() {
             match comp {
-                std::path::Component::Normal(part) => {
+                Component::Normal(part) => {
                     saw_normal = true;
                     cur.push(part);
                     if !missing {
@@ -190,7 +241,7 @@ impl StorageEngine {
                                 }
                                 deepest_existing = Some(cur.clone());
                             }
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            Err(e) if e.kind() == ErrorKind::NotFound => {
                                 missing = true;
                             }
                             Err(e) => {
@@ -202,10 +253,8 @@ impl StorageEngine {
                         }
                     }
                 }
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_) => {
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(MonarrError::Storage(format!(
                         "symlink escape blocked during delete: unsafe path component in '{}' relative to '{}'",
                         path.display(),
@@ -245,6 +294,200 @@ impl StorageEngine {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn identity_from_stat(st: &rustix::fs::Stat) -> FileIdentity {
+        #[allow(clippy::unnecessary_cast)]
+        let secs = st.st_mtime as i64;
+        let nsec = u32::try_from(st.st_mtime_nsec)
+            .unwrap_or(0)
+            .min(999_999_999);
+        let modified_at = DateTime::from_timestamp(secs, nsec).unwrap_or_else(Utc::now);
+        #[allow(clippy::unnecessary_cast)]
+        FileIdentity {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            nlink: st.st_nlink as u64,
+            size_bytes: st.st_size.max(0) as u64,
+            modified_at,
+        }
+    }
+
+    #[cfg(unix)]
+    fn open_parent_dirfd_under_root(
+        save_root: &Path,
+        path: &Path,
+    ) -> Result<Option<(OwnedFd, OsString, FileIdentity)>> {
+        use rustix::fs::{openat, statat, AtFlags, FileType, Mode, OFlags, RawMode, CWD};
+        use rustix::io::Errno;
+
+        let rel = path.strip_prefix(save_root).map_err(|_| {
+            MonarrError::Storage(format!(
+                "symlink escape blocked during delete: '{}' is outside save_root '{}'",
+                path.display(),
+                save_root.display()
+            ))
+        })?;
+
+        let mut parts: Vec<OsString> = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(part) => {
+                    if part.is_empty() || part.as_encoded_bytes().contains(&0) {
+                        return Err(MonarrError::Storage(format!(
+                            "symlink escape blocked during delete: unsafe path component in '{}' relative to '{}'",
+                            path.display(),
+                            save_root.display()
+                        )));
+                    }
+                    parts.push(part.to_os_string());
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(MonarrError::Storage(format!(
+                        "symlink escape blocked during delete: unsafe path component in '{}' relative to '{}'",
+                        path.display(),
+                        save_root.display()
+                    )));
+                }
+            }
+        }
+
+        if parts.is_empty() {
+            return Err(MonarrError::Storage(format!(
+                "symlink escape blocked during delete: '{}' does not name a child under save_root '{}'",
+                path.display(),
+                save_root.display()
+            )));
+        }
+
+        let root_probe = if save_root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            save_root
+        };
+        let mut cur_fd = match openat(
+            CWD,
+            root_probe,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(e) if e == Errno::NOENT => return Ok(None),
+            Err(e) => {
+                return Err(MonarrError::Storage(format!(
+                    "open failed for save_root '{}': {e}",
+                    save_root.display()
+                )));
+            }
+        };
+
+        let (intermediates, leaf) = (&parts[..parts.len() - 1], &parts[parts.len() - 1]);
+        for part in intermediates {
+            cur_fd = match openat(
+                &cur_fd,
+                part,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(e) if e == Errno::NOENT => return Ok(None),
+                Err(e) if e == Errno::LOOP || e == Errno::NOTDIR => {
+                    return Err(MonarrError::Storage(format!(
+                        "symlink escape blocked during delete at '{}' inside save_root '{}'",
+                        Path::new(part).display(),
+                        save_root.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(MonarrError::Storage(format!(
+                        "open failed for '{}' inside '{}': {e}",
+                        Path::new(part).display(),
+                        save_root.display()
+                    )));
+                }
+            };
+        }
+
+        let st = match statat(&cur_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(e) if e == Errno::NOENT => return Ok(None),
+            Err(e) => {
+                return Err(MonarrError::Storage(format!(
+                    "stat failed for '{}': {e}",
+                    path.display()
+                )));
+            }
+        };
+        #[allow(clippy::unnecessary_cast)]
+        if FileType::from_raw_mode(st.st_mode as RawMode) == FileType::Symlink {
+            return Err(MonarrError::Storage(format!(
+                "symlink escape blocked during delete: refusing symlink '{}'",
+                path.display()
+            )));
+        }
+
+        Ok(Some((cur_fd, leaf.clone(), Self::identity_from_stat(&st))))
+    }
+
+    #[cfg(unix)]
+    fn open_parent_dirfd_unscoped(
+        path: &Path,
+    ) -> Result<Option<(OwnedFd, OsString, FileIdentity)>> {
+        use rustix::fs::{openat, statat, AtFlags, FileType, Mode, OFlags, RawMode, CWD};
+        use rustix::io::Errno;
+
+        let leaf = path
+            .file_name()
+            .filter(|n| !n.is_empty() && !n.as_encoded_bytes().contains(&0))
+            .ok_or_else(|| {
+                MonarrError::Storage(format!(
+                    "invalid delete path '{}': missing file name",
+                    path.display()
+                ))
+            })?
+            .to_os_string();
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+
+        let parent_fd = match openat(
+            CWD,
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(e) if e == Errno::NOENT => return Ok(None),
+            Err(e) => {
+                return Err(MonarrError::Storage(format!(
+                    "open failed for delete parent '{}': {e}",
+                    parent.display()
+                )));
+            }
+        };
+
+        let st = match statat(&parent_fd, &leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(e) if e == Errno::NOENT => return Ok(None),
+            Err(e) => {
+                return Err(MonarrError::Storage(format!(
+                    "stat failed for '{}': {e}",
+                    path.display()
+                )));
+            }
+        };
+        #[allow(clippy::unnecessary_cast)]
+        if FileType::from_raw_mode(st.st_mode as RawMode) == FileType::Symlink {
+            return Err(MonarrError::Storage(format!(
+                "symlink escape blocked during delete: refusing symlink '{}'",
+                path.display()
+            )));
+        }
+
+        Ok(Some((parent_fd, leaf, Self::identity_from_stat(&st))))
+    }
+
     /// Compute a fast partial SHA-256 fingerprint (first 64 KiB + last 64 KiB + file size)
     /// for quick cross-seed pre-filtering before full piece verification.
     pub fn partial_fingerprint(path: &Path) -> Result<String> {
@@ -271,6 +514,514 @@ impl StorageEngine {
         Ok(hex::encode(hasher.finalize()))
     }
 
+    fn normalize_abs_no_traversal(path: &Path, role: &str) -> Result<PathBuf> {
+        if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
+            return Err(MonarrError::Storage(format!(
+                "invalid {role} path '{}'",
+                path.display()
+            )));
+        }
+        for comp in path.components() {
+            if matches!(comp, Component::ParentDir) {
+                return Err(MonarrError::Storage(format!(
+                    "symlink escape blocked during import ({role}): parent traversal '..' not permitted in '{}'",
+                    path.display()
+                )));
+            }
+        }
+        let joined = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let mut clean = PathBuf::new();
+        for comp in joined.components() {
+            match comp {
+                Component::CurDir => {}
+                other => clean.push(other),
+            }
+        }
+        Ok(clean)
+    }
+
+    fn resolve_canonical_with_missing_suffix(abs_path: &Path) -> Result<PathBuf> {
+        let mut cur = abs_path.to_path_buf();
+        let mut suffix: Vec<OsString> = Vec::new();
+        loop {
+            match fs::symlink_metadata(&cur) {
+                Ok(_) => break,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    let Some(name) = cur.file_name().map(OsStr::to_os_string) else {
+                        return Err(MonarrError::Storage(format!(
+                            "path '{}' has no existing ancestor",
+                            abs_path.display()
+                        )));
+                    };
+                    suffix.push(name);
+                    if !cur.pop() {
+                        return Err(MonarrError::Storage(format!(
+                            "path '{}' has no existing ancestor",
+                            abs_path.display()
+                        )));
+                    }
+                }
+                Err(e) => {
+                    return Err(MonarrError::Storage(format!(
+                        "stat failed for '{}': {e}",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+        let mut resolved = fs::canonicalize(&cur).map_err(|e| {
+            MonarrError::Storage(format!(
+                "symlink escape blocked during import: failed to canonicalize '{}': {e}",
+                cur.display()
+            ))
+        })?;
+        for seg in suffix.into_iter().rev() {
+            resolved.push(seg);
+        }
+        Ok(resolved)
+    }
+
+    fn validate_path_under_roots(
+        path: &Path,
+        roots: &[PathBuf],
+        role: &str,
+    ) -> Result<ValidatedRootPath> {
+        if roots.is_empty() {
+            return Err(MonarrError::Storage(format!(
+                "import ({role}) blocked: no allowed {role} roots configured"
+            )));
+        }
+        let abs_path = Self::normalize_abs_no_traversal(path, role)?;
+        if abs_path.file_name().is_none_or(|n| n.is_empty()) {
+            return Err(MonarrError::Storage(format!(
+                "import ({role}) path '{}' must name a file",
+                path.display()
+            )));
+        }
+        let path_comps: Vec<Component<'_>> = abs_path.components().collect();
+
+        for root in roots {
+            let Ok(abs_root) = Self::normalize_abs_no_traversal(root, role) else {
+                continue;
+            };
+            let Ok(resolved_root) = Self::resolve_canonical_with_missing_suffix(&abs_root) else {
+                continue;
+            };
+            if let Ok(meta) = fs::metadata(&resolved_root) {
+                if !meta.is_dir() {
+                    continue;
+                }
+            }
+
+            let mut prefix_match_idx: Option<usize> = None;
+            let mut prefix = PathBuf::new();
+            for (idx, comp) in path_comps.iter().enumerate() {
+                prefix.push(comp);
+                if let Ok(resolved_prefix) = Self::resolve_canonical_with_missing_suffix(&prefix) {
+                    if resolved_prefix == resolved_root {
+                        prefix_match_idx = Some(idx);
+                        break;
+                    }
+                }
+            }
+            let Some(match_idx) = prefix_match_idx else {
+                if let Ok(resolved_path) = Self::resolve_canonical_with_missing_suffix(&abs_path) {
+                    if resolved_path.starts_with(&resolved_root) {
+                        return Err(MonarrError::Storage(format!(
+                            "symlink escape blocked during import ({role}): '{}' bypasses root '{}'",
+                            path.display(),
+                            root.display()
+                        )));
+                    }
+                }
+                continue;
+            };
+
+            let mut cur = PathBuf::new();
+            for comp in &path_comps[..=match_idx] {
+                cur.push(comp);
+            }
+            let matched_root = cur.clone();
+            let mut rel_components = Vec::new();
+            let mut missing = false;
+            let mut deepest_existing: Option<PathBuf> = match fs::symlink_metadata(&matched_root) {
+                Ok(_) => Some(matched_root.clone()),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    missing = true;
+                    None
+                }
+                Err(e) => {
+                    return Err(MonarrError::Storage(format!(
+                        "stat failed for '{}': {e}",
+                        matched_root.display()
+                    )));
+                }
+            };
+
+            for comp in &path_comps[match_idx + 1..] {
+                let Component::Normal(part) = comp else {
+                    return Err(MonarrError::Storage(format!(
+                        "symlink escape blocked during import ({role}): unsafe path component in '{}'",
+                        path.display()
+                    )));
+                };
+                rel_components.push(part.to_os_string());
+                cur.push(part);
+                if !missing {
+                    match fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(MonarrError::Storage(format!(
+                                    "symlink escape blocked during import ({role}) at '{}' inside root '{}'",
+                                    cur.display(),
+                                    root.display()
+                                )));
+                            }
+                            deepest_existing = Some(cur.clone());
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            missing = true;
+                        }
+                        Err(e) => {
+                            return Err(MonarrError::Storage(format!(
+                                "stat failed for '{}': {e}",
+                                cur.display()
+                            )));
+                        }
+                    }
+                }
+            }
+
+            if rel_components.is_empty() {
+                return Err(MonarrError::Storage(format!(
+                    "symlink escape blocked during import ({role}): '{}' does not name a child under root '{}'",
+                    path.display(),
+                    root.display()
+                )));
+            }
+
+            if let Some(existing) = deepest_existing {
+                let canon_existing = fs::canonicalize(&existing).map_err(|e| {
+                    MonarrError::Storage(format!(
+                        "symlink escape blocked during import ({role}): canonicalize failed for '{}': {e}",
+                        existing.display()
+                    ))
+                })?;
+                if !canon_existing.starts_with(&resolved_root) {
+                    return Err(MonarrError::Storage(format!(
+                        "symlink escape blocked during import ({role}): canonical path '{}' escapes root '{}'",
+                        canon_existing.display(),
+                        resolved_root.display()
+                    )));
+                }
+            }
+
+            return Ok(ValidatedRootPath {
+                matched_root,
+                rel_components,
+            });
+        }
+
+        Err(MonarrError::Storage(format!(
+            "import ({role}) path '{}' is outside allowed roots",
+            path.display()
+        )))
+    }
+
+    #[cfg(unix)]
+    fn create_dest_parent_under_root(validated: &ValidatedRootPath) -> Result<()> {
+        use rustix::fs::{mkdirat, openat, Mode, OFlags, CWD};
+        use rustix::io::Errno;
+
+        if validated.rel_components.len() <= 1 {
+            fs::create_dir_all(&validated.matched_root)?;
+            return Ok(());
+        }
+        fs::create_dir_all(&validated.matched_root)?;
+        let mut cur_fd = openat(
+            CWD,
+            &validated.matched_root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            MonarrError::Storage(format!(
+                "open failed for destination root '{}': {e}",
+                validated.matched_root.display()
+            ))
+        })?;
+
+        for comp in &validated.rel_components[..validated.rel_components.len() - 1] {
+            cur_fd = match openat(
+                &cur_fd,
+                comp,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(e) if e == Errno::NOENT => {
+                    match mkdirat(&cur_fd, comp, Mode::from_raw_mode(0o755)) {
+                        Ok(()) => {}
+                        Err(err) if err == Errno::EXIST => {}
+                        Err(err) => {
+                            return Err(
+                                std::io::Error::from_raw_os_error(err.raw_os_error()).into()
+                            );
+                        }
+                    }
+                    openat(
+                        &cur_fd,
+                        comp,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|err| {
+                        if err == Errno::LOOP || err == Errno::NOTDIR {
+                            MonarrError::Storage(format!(
+                                "symlink escape blocked during import (dest) at '{}'",
+                                Path::new(comp).display()
+                            ))
+                        } else {
+                            MonarrError::Io(std::io::Error::from_raw_os_error(err.raw_os_error()))
+                        }
+                    })?
+                }
+                Err(e) if e == Errno::LOOP || e == Errno::NOTDIR => {
+                    return Err(MonarrError::Storage(format!(
+                        "symlink escape blocked during import (dest) at '{}'",
+                        Path::new(comp).display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(std::io::Error::from_raw_os_error(e.raw_os_error()).into());
+                }
+            };
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn create_dest_parent_under_root(validated: &ValidatedRootPath) -> Result<()> {
+        let mut parent = validated.matched_root.clone();
+        for comp in &validated.rel_components[..validated.rel_components.len().saturating_sub(1)] {
+            parent.push(comp);
+        }
+        fs::create_dir_all(parent)?;
+        Ok(())
+    }
+
+    fn open_nofollow_opts(read: bool, write: bool, create_new: bool) -> fs::OpenOptions {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(read).write(write).create_new(create_new);
+        #[cfg(unix)]
+        {
+            #[allow(clippy::unnecessary_cast)]
+            opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        }
+        opts
+    }
+
+    fn open_source_for_read(src: &Path, nofollow: bool) -> Result<File> {
+        let opts = if nofollow {
+            Self::open_nofollow_opts(true, false, false)
+        } else {
+            let mut o = fs::OpenOptions::new();
+            o.read(true);
+            o
+        };
+
+        match opts.open(src) {
+            Ok(f) => {
+                let meta = f.metadata()?;
+                if !meta.is_file() {
+                    return Err(MonarrError::Storage(format!(
+                        "source '{}' is not a regular file",
+                        src.display()
+                    )));
+                }
+                Ok(f)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Err(MonarrError::NotFound(format!(
+                "source file '{}' does not exist",
+                src.display()
+            ))),
+            #[cfg(unix)]
+            Err(e)
+                if nofollow && e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) =>
+            {
+                Err(MonarrError::Storage(format!(
+                    "symlink escape blocked during import (source): refusing symlink '{}'",
+                    src.display()
+                )))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn check_copy_disk_headroom(
+        free_bytes: u64,
+        total_bytes: u64,
+        required_bytes: u64,
+        dest: &Path,
+    ) -> Result<()> {
+        if required_bytes == 0 || total_bytes == 0 {
+            return Ok(());
+        }
+        if free_bytes < required_bytes {
+            return Err(MonarrError::Storage(format!(
+                "insufficient disk space for copy to '{}': need {} bytes, only {} bytes available",
+                dest.display(),
+                required_bytes,
+                free_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    fn ensure_copy_disk_headroom(dest: &Path, required_bytes: u64) -> Result<()> {
+        if required_bytes == 0 {
+            return Ok(());
+        }
+        let probe_dir = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let space = Self::disk_space(probe_dir);
+        Self::check_copy_disk_headroom(
+            space.free_space_bytes,
+            space.total_space_bytes,
+            required_bytes,
+            dest,
+        )
+    }
+
+    fn copy_to_new_temp_and_sync(
+        src: &Path,
+        tmp_dest: &Path,
+        nofollow_src: bool,
+    ) -> Result<TempFileGuard> {
+        let mut src_file = Self::open_source_for_read(src, nofollow_src)?;
+        let src_meta = src_file.metadata()?;
+        Self::ensure_copy_disk_headroom(tmp_dest, src_meta.len())?;
+        let mut dst_file = Self::open_nofollow_opts(false, true, true).open(tmp_dest)?;
+        let guard = TempFileGuard::new(tmp_dest.to_path_buf());
+        std::io::copy(&mut src_file, &mut dst_file)?;
+        let _ = dst_file.set_permissions(src_meta.permissions());
+        dst_file.sync_data()?;
+        Ok(guard)
+    }
+
+    fn sync_existing_temp_file(tmp_dest: &Path) -> Result<()> {
+        let file = match Self::open_nofollow_opts(false, true, false).open(tmp_dest) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                Self::open_nofollow_opts(true, false, false).open(tmp_dest)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        file.sync_data()?;
+        Ok(())
+    }
+
+    fn reflink_to_new_temp_and_sync(
+        src: &Path,
+        dst: &Path,
+        tmp_dest: &Path,
+        nofollow_src: bool,
+    ) -> Result<TempFileGuard> {
+        let src_file = Self::open_source_for_read(src, nofollow_src)?;
+        reflink_copy::reflink_file_to_path(&src_file, tmp_dest).map_err(|e| {
+            MonarrError::Storage(format!(
+                "reflink '{}' -> '{}' failed: {e}",
+                src.display(),
+                dst.display()
+            ))
+        })?;
+        let guard = TempFileGuard::new(tmp_dest.to_path_buf());
+        Self::sync_existing_temp_file(tmp_dest)?;
+        Ok(guard)
+    }
+
+    fn sync_parent_dir(parent: &Path) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{openat, Mode, OFlags, CWD};
+            use rustix::io::Errno;
+            let dir_path = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            let fd = openat(
+                CWD,
+                dir_path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+            let dir_file = File::from(fd);
+            if let Err(err) = dir_file.sync_all() {
+                let raw = err.raw_os_error();
+                if raw != Some(Errno::INVAL.raw_os_error())
+                    && raw != Some(Errno::ROFS.raw_os_error())
+                {
+                    return Err(err.into());
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = parent;
+        }
+        Ok(())
+    }
+
+    fn finalize_temp_rename(
+        mut guard: TempFileGuard,
+        tmp_dest: &Path,
+        dst: &Path,
+        parent: &Path,
+        sync_parent: bool,
+    ) -> Result<()> {
+        fs::rename(tmp_dest, dst)?;
+        guard.disarm();
+        if sync_parent {
+            Self::sync_parent_dir(parent)?;
+        }
+        Ok(())
+    }
+
+    fn make_unique_tmp_dest(parent: &Path, dst: &Path) -> Result<PathBuf> {
+        let raw_name = dst
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                MonarrError::Storage(format!(
+                    "destination path '{}' must name a file",
+                    dst.display()
+                ))
+            })?;
+        // Keep unique sibling temp name within common 255-byte NAME_MAX limits.
+        let file_name = if raw_name.len() > 190 {
+            let mut end = 190;
+            while end > 0 && !raw_name.is_char_boundary(end) {
+                end -= 1;
+            }
+            &raw_name[..end]
+        } else {
+            raw_name.as_ref()
+        };
+        Ok(parent.join(format!(
+            ".{file_name}.monarr-tmp-{}",
+            uuid::Uuid::new_v4().simple()
+        )))
+    }
+
     /// Atomically import `source` to `dest` using the requested `ImportMode`.
     /// Records the resulting inode in `monarr-db` so hardlinks, cross-seeds, and
     /// safe-deletion policies stay synchronized.
@@ -281,32 +1032,98 @@ impl StorageEngine {
         mode: ImportMode,
         source_transfer_hash: Option<String>,
     ) -> Result<ImportOutcome> {
+        self.import_file_inner(source, dest, mode, source_transfer_hash, None)
+            .await
+    }
+
+    /// Atomically import `source` to `dest`, strictly confining both paths inside
+    /// `policy.allowed_source_roots` and `policy.allowed_dest_roots` (rejecting `..`,
+    /// symlinks, and canonical escapes before touching disk).
+    pub async fn import_file_under_roots(
+        &self,
+        source: &Path,
+        dest: &Path,
+        mode: ImportMode,
+        source_transfer_hash: Option<String>,
+        policy: ImportRootPolicy<'_>,
+    ) -> Result<ImportOutcome> {
+        let src_roots = policy.allowed_source_roots.to_vec();
+        let dst_roots = policy.allowed_dest_roots.to_vec();
+        self.import_file_inner(
+            source,
+            dest,
+            mode,
+            source_transfer_hash,
+            Some((src_roots, dst_roots, policy.sync_parent_dir)),
+        )
+        .await
+    }
+
+    async fn import_file_inner(
+        &self,
+        source: &Path,
+        dest: &Path,
+        mode: ImportMode,
+        source_transfer_hash: Option<String>,
+        root_policy: Option<(Vec<PathBuf>, Vec<PathBuf>, bool)>,
+    ) -> Result<ImportOutcome> {
         let src_owned = source.to_path_buf();
         let dst_owned = dest.to_path_buf();
         let has_transfer_hash = source_transfer_hash.is_some();
 
         let (hardlinked, copied, moved, identity, fp, src_identity_opt) =
             tokio::task::spawn_blocking(move || -> Result<_> {
-                if !src_owned.exists() {
+                let (strict_roots, sync_parent, validated_dest) =
+                    if let Some((src_roots, dst_roots, sync_dir)) = root_policy {
+                        let _ = Self::validate_path_under_roots(&src_owned, &src_roots, "source")?;
+                        let v_dst =
+                            Self::validate_path_under_roots(&dst_owned, &dst_roots, "dest")?;
+                        (true, sync_dir, Some(v_dst))
+                    } else {
+                        (false, false, None)
+                    };
+
+                if strict_roots {
+                    let src_meta = match fs::symlink_metadata(&src_owned) {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            return Err(MonarrError::NotFound(format!(
+                                "source file '{}' does not exist",
+                                src_owned.display()
+                            )));
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    if src_meta.file_type().is_symlink() {
+                        return Err(MonarrError::Storage(format!(
+                            "symlink escape blocked during import (source): refusing symlink '{}'",
+                            src_owned.display()
+                        )));
+                    }
+                    if !src_meta.is_file() {
+                        return Err(MonarrError::Storage(format!(
+                            "source '{}' is not a regular file",
+                            src_owned.display()
+                        )));
+                    }
+                } else if !src_owned.exists() {
                     return Err(MonarrError::NotFound(format!(
                         "source file '{}' does not exist",
                         src_owned.display()
                     )));
                 }
-                if let Some(parent) = dst_owned.parent() {
+
+                let parent = match dst_owned.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+                if let Some(ref v_dst) = validated_dest {
+                    Self::create_dest_parent_under_root(v_dst)?;
+                } else if !parent.as_os_str().is_empty() && parent != Path::new(".") {
                     fs::create_dir_all(parent)?;
                 }
 
-                let tmp_dest = dst_owned.with_extension(format!(
-                    "{}.monarr-tmp",
-                    dst_owned
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("part")
-                ));
-                if tmp_dest.exists() {
-                    let _ = fs::remove_file(&tmp_dest);
-                }
+                let tmp_dest = Self::make_unique_tmp_dest(parent, &dst_owned)?;
 
                 let effective_mode = if mode == ImportMode::Move && has_transfer_hash {
                     warn!(
@@ -329,50 +1146,108 @@ impl StorageEngine {
                                 dst_owned.display()
                             ))
                         })?;
-                        fs::rename(&tmp_dest, &dst_owned)?;
+                        let guard = TempFileGuard::new(tmp_dest.clone());
+                        Self::finalize_temp_rename(
+                            guard,
+                            &tmp_dest,
+                            &dst_owned,
+                            parent,
+                            sync_parent,
+                        )?;
                         hardlinked = true;
                     }
                     ImportMode::HardlinkOrCopy => match fs::hard_link(&src_owned, &tmp_dest) {
                         Ok(()) => {
-                            fs::rename(&tmp_dest, &dst_owned)?;
+                            let guard = TempFileGuard::new(tmp_dest.clone());
+                            Self::finalize_temp_rename(
+                                guard,
+                                &tmp_dest,
+                                &dst_owned,
+                                parent,
+                                sync_parent,
+                            )?;
                             hardlinked = true;
                         }
                         Err(_) => {
-                            fs::copy(&src_owned, &tmp_dest)?;
-                            fs::rename(&tmp_dest, &dst_owned)?;
+                            let guard = Self::copy_to_new_temp_and_sync(
+                                &src_owned,
+                                &tmp_dest,
+                                strict_roots,
+                            )?;
+                            Self::finalize_temp_rename(
+                                guard,
+                                &tmp_dest,
+                                &dst_owned,
+                                parent,
+                                sync_parent,
+                            )?;
                             copied = true;
                         }
                     },
                     ImportMode::Copy => {
-                        fs::copy(&src_owned, &tmp_dest)?;
-                        fs::rename(&tmp_dest, &dst_owned)?;
+                        let guard =
+                            Self::copy_to_new_temp_and_sync(&src_owned, &tmp_dest, strict_roots)?;
+                        Self::finalize_temp_rename(
+                            guard,
+                            &tmp_dest,
+                            &dst_owned,
+                            parent,
+                            sync_parent,
+                        )?;
                         copied = true;
                     }
                     ImportMode::Move => match fs::rename(&src_owned, &dst_owned) {
-                        Ok(()) => moved = true,
+                        Ok(()) => {
+                            if sync_parent {
+                                Self::sync_parent_dir(parent)?;
+                            }
+                            moved = true;
+                        }
                         Err(_) => {
-                            fs::copy(&src_owned, &tmp_dest)?;
-                            fs::rename(&tmp_dest, &dst_owned)?;
+                            let guard = Self::copy_to_new_temp_and_sync(
+                                &src_owned,
+                                &tmp_dest,
+                                strict_roots,
+                            )?;
+                            Self::finalize_temp_rename(
+                                guard,
+                                &tmp_dest,
+                                &dst_owned,
+                                parent,
+                                sync_parent,
+                            )?;
                             fs::remove_file(&src_owned)?;
                             moved = true;
                         }
                     },
                     ImportMode::Reflink => {
-                        reflink_copy::reflink(&src_owned, &tmp_dest).map_err(|e| {
-                            MonarrError::Storage(format!(
-                                "reflink '{}' -> '{}' failed: {e}",
-                                src_owned.display(),
-                                dst_owned.display()
-                            ))
-                        })?;
-                        fs::rename(&tmp_dest, &dst_owned)?;
+                        let guard = Self::reflink_to_new_temp_and_sync(
+                            &src_owned,
+                            &dst_owned,
+                            &tmp_dest,
+                            strict_roots,
+                        )?;
+                        Self::finalize_temp_rename(
+                            guard,
+                            &tmp_dest,
+                            &dst_owned,
+                            parent,
+                            sync_parent,
+                        )?;
                         copied = true;
                     }
                     ImportMode::Symlink => {
                         #[cfg(unix)]
                         {
                             std::os::unix::fs::symlink(&src_owned, &tmp_dest)?;
-                            fs::rename(&tmp_dest, &dst_owned)?;
+                            let guard = TempFileGuard::new(tmp_dest.clone());
+                            Self::finalize_temp_rename(
+                                guard,
+                                &tmp_dest,
+                                &dst_owned,
+                                parent,
+                                sync_parent,
+                            )?;
                             hardlinked = false;
                         }
                         #[cfg(not(unix))]
@@ -437,8 +1312,8 @@ impl StorageEngine {
 
     /// Evaluate and execute file deletion according to the operator's `DeletePolicy`.
     /// Under `SafeHardlink`, refuses to unlink files that share an inode (`nlink > 1`)
-    /// or are referenced by multiple DB records. Inspects the leaf with `symlink_metadata`
-    /// and refuses symlinks without following them.
+    /// or are referenced by multiple DB records. Inspects the leaf with `SYMLINK_NOFOLLOW`
+    /// and holds the parent dirfd across the DB check before re-verifying and unlinking.
     pub async fn delete_with_policy(
         &self,
         path: &Path,
@@ -451,7 +1326,8 @@ impl StorageEngine {
 
     /// Evaluate and execute file deletion confined strictly inside `save_root`.
     /// Rejects any path outside `save_root`, any `..` traversal (even after missing segments),
-    /// any symlinked parent directory or symlinked leaf inside `save_root`, and any canonical escape.
+    /// and any symlinked parent directory or symlinked leaf inside `save_root` via FD-relative
+    /// `openat(O_NOFOLLOW)` + `statat(SYMLINK_NOFOLLOW)` + `unlinkat`.
     pub async fn delete_with_policy_under_root(
         &self,
         save_root: &Path,
@@ -463,23 +1339,142 @@ impl StorageEngine {
             .await
     }
 
-    async fn unlink_verified(&self, save_root: Option<&Path>, path: &Path) -> Result<()> {
-        let rm_path = path.to_path_buf();
-        let root_guard = save_root.map(Path::to_path_buf);
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            if let Some(ref root) = root_guard {
-                Self::ensure_delete_path_under_root(root, &rm_path)?;
+    async fn unlink_verified(
+        &self,
+        target: DeleteTarget,
+        path: &Path,
+        expected: &FileIdentity,
+        policy: DeletePolicy,
+    ) -> Result<DeleteOutcome> {
+        let path_owned = path.to_path_buf();
+        let expected_dev = expected.dev;
+        let expected_ino = expected.ino;
+        enum Verdict {
+            Deleted,
+            AlreadyAbsent,
+            Aborted { reason: String, nlink_before: u64 },
+        }
+
+        let verdict = tokio::task::spawn_blocking(move || -> Result<Verdict> {
+            match target {
+                #[cfg(unix)]
+                DeleteTarget::Unix { parent_dirfd, leaf } => {
+                    use rustix::fs::{statat, unlinkat, AtFlags, FileType, RawMode};
+                    use rustix::io::Errno;
+
+                    let st = match statat(&parent_dirfd, &leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(st) => st,
+                        Err(e) if e == Errno::NOENT => return Ok(Verdict::AlreadyAbsent),
+                        Err(e) => {
+                            return Err(MonarrError::Storage(format!(
+                                "stat failed for '{}': {e}",
+                                path_owned.display()
+                            )));
+                        }
+                    };
+
+                    #[allow(clippy::unnecessary_cast)]
+                    if FileType::from_raw_mode(st.st_mode as RawMode) == FileType::Symlink {
+                        return Err(MonarrError::Storage(format!(
+                            "symlink escape blocked during delete: refusing symlink '{}'",
+                            path_owned.display()
+                        )));
+                    }
+
+                    let live = Self::identity_from_stat(&st);
+                    if (live.dev, live.ino) != (expected_dev, expected_ino) {
+                        return Ok(Verdict::Aborted {
+                            reason: "concurrent link/inode change detected".into(),
+                            nlink_before: live.nlink,
+                        });
+                    }
+                    if policy == DeletePolicy::SafeHardlink && live.nlink != 1 {
+                        return Ok(Verdict::Aborted {
+                            reason: format!(
+                                "concurrent link/inode change detected (nlink={})",
+                                live.nlink
+                            ),
+                            nlink_before: live.nlink,
+                        });
+                    }
+
+                    match unlinkat(&parent_dirfd, &leaf, AtFlags::empty()) {
+                        Ok(()) => Ok(Verdict::Deleted),
+                        Err(e) if e == Errno::NOENT => Ok(Verdict::AlreadyAbsent),
+                        Err(e) => Err(std::io::Error::from_raw_os_error(e.raw_os_error()).into()),
+                    }
+                }
+                #[cfg(not(unix))]
+                DeleteTarget::Path { save_root } => {
+                    if let Some(ref root) = save_root {
+                        Self::ensure_delete_path_under_root(root, &path_owned)?;
+                    }
+                    let Some(live) = Self::inspect_file_nofollow(&path_owned)? else {
+                        return Ok(Verdict::AlreadyAbsent);
+                    };
+                    if policy == DeletePolicy::SafeHardlink && live.nlink != 1 {
+                        return Ok(Verdict::Aborted {
+                            reason: format!(
+                                "concurrent link/inode change detected (nlink={})",
+                                live.nlink
+                            ),
+                            nlink_before: live.nlink,
+                        });
+                    }
+                    match fs::remove_file(&path_owned) {
+                        Ok(()) => Ok(Verdict::Deleted),
+                        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Verdict::AlreadyAbsent),
+                        Err(e) => Err(e.into()),
+                    }
+                }
             }
-            let _ = Self::inspect_file_nofollow(&rm_path)?;
-            fs::remove_file(&rm_path)?;
-            Ok(())
         })
         .await
         .map_err(|e| {
             MonarrError::Storage(format!("delete_with_policy remove task failed: {e}"))
         })??;
-        self.db.remove_inode(path).await?;
-        Ok(())
+
+        match verdict {
+            Verdict::AlreadyAbsent => {
+                let _ = self.db.remove_inode(path).await;
+                Ok(DeleteOutcome {
+                    path: path.to_path_buf(),
+                    deleted: false,
+                    policy_applied: policy,
+                    reason: "file already absent".into(),
+                    nlink_before: 0,
+                })
+            }
+            Verdict::Aborted {
+                reason,
+                nlink_before,
+            } => Ok(DeleteOutcome {
+                path: path.to_path_buf(),
+                deleted: false,
+                policy_applied: policy,
+                reason,
+                nlink_before,
+            }),
+            Verdict::Deleted => {
+                self.db.remove_inode(path).await?;
+                let reason = match policy {
+                    DeletePolicy::SafeHardlink => "deleted unshared file (nlink=1)".to_string(),
+                    DeletePolicy::ForceDelete => {
+                        format!("force_delete unlinked path (nlink was {})", expected.nlink)
+                    }
+                    DeletePolicy::TorrentOnly => {
+                        "policy=torrent_only preserves file on disk".into()
+                    }
+                };
+                Ok(DeleteOutcome {
+                    path: path.to_path_buf(),
+                    deleted: true,
+                    policy_applied: policy,
+                    reason,
+                    nlink_before: expected.nlink,
+                })
+            }
+        }
     }
 
     async fn delete_with_policy_inner(
@@ -491,16 +1486,40 @@ impl StorageEngine {
     ) -> Result<DeleteOutcome> {
         let path_owned = path.to_path_buf();
         let save_root_owned = save_root.map(Path::to_path_buf);
-        let id_opt = tokio::task::spawn_blocking(move || -> Result<Option<FileIdentity>> {
-            if let Some(ref root) = save_root_owned {
-                Self::ensure_delete_path_under_root(root, &path_owned)?;
-            }
-            Self::inspect_file_nofollow(&path_owned)
-        })
-        .await
-        .map_err(|e| MonarrError::Storage(format!("delete_with_policy stat task failed: {e}")))??;
+        let opened =
+            tokio::task::spawn_blocking(move || -> Result<Option<(DeleteTarget, FileIdentity)>> {
+                #[cfg(unix)]
+                {
+                    let res = if let Some(ref root) = save_root_owned {
+                        Self::open_parent_dirfd_under_root(root, &path_owned)?
+                    } else {
+                        Self::open_parent_dirfd_unscoped(&path_owned)?
+                    };
+                    Ok(res.map(|(parent_dirfd, leaf, id)| {
+                        (DeleteTarget::Unix { parent_dirfd, leaf }, id)
+                    }))
+                }
+                #[cfg(not(unix))]
+                {
+                    if let Some(ref root) = save_root_owned {
+                        Self::ensure_delete_path_under_root(root, &path_owned)?;
+                    }
+                    Ok(Self::inspect_file_nofollow(&path_owned)?.map(|id| {
+                        (
+                            DeleteTarget::Path {
+                                save_root: save_root_owned,
+                            },
+                            id,
+                        )
+                    }))
+                }
+            })
+            .await
+            .map_err(|e| {
+                MonarrError::Storage(format!("delete_with_policy stat task failed: {e}"))
+            })??;
 
-        let Some(id) = id_opt else {
+        let Some((target, id)) = opened else {
             let _ = self.db.remove_inode(path).await;
             return Ok(DeleteOutcome {
                 path: path.to_path_buf(),
@@ -547,14 +1566,7 @@ impl StorageEngine {
                         nlink_before: id.nlink,
                     });
                 }
-                self.unlink_verified(save_root, path).await?;
-                Ok(DeleteOutcome {
-                    path: path.to_path_buf(),
-                    deleted: true,
-                    policy_applied: policy,
-                    reason: "deleted unshared file (nlink=1)".into(),
-                    nlink_before: id.nlink,
-                })
+                self.unlink_verified(target, path, &id, policy).await
             }
             DeletePolicy::ForceDelete => {
                 if dry_run {
@@ -569,14 +1581,7 @@ impl StorageEngine {
                         nlink_before: id.nlink,
                     });
                 }
-                self.unlink_verified(save_root, path).await?;
-                Ok(DeleteOutcome {
-                    path: path.to_path_buf(),
-                    deleted: true,
-                    policy_applied: policy,
-                    reason: format!("force_delete unlinked path (nlink was {})", id.nlink),
-                    nlink_before: id.nlink,
-                })
+                self.unlink_verified(target, path, &id, policy).await
             }
         }
     }
@@ -1123,5 +2128,434 @@ mod tests {
         assert!(force_res.deleted);
         assert!(!dl_file.exists());
         assert_eq!(fs::read(&lib_file).unwrap(), b"shared-bytes");
+    }
+
+    #[tokio::test]
+    async fn concurrent_import_file_same_target_uses_unique_tmp_without_race() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db);
+
+        let src_dir = dir.path().join("downloads");
+        let dest_dir = dir.path().join("media/Movie (2024)");
+        fs::create_dir_all(&src_dir).unwrap();
+        let dest = dest_dir.join("Movie (2024).mkv");
+
+        let mut sources = Vec::with_capacity(8);
+        for idx in 0..8usize {
+            let p = src_dir.join(format!("source_{idx}.mkv"));
+            let payload = vec![b'A' + idx as u8; 128 * 1024];
+            fs::write(&p, &payload).unwrap();
+            sources.push((p, payload));
+        }
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for (src, _) in &sources {
+            let st = storage.clone();
+            let src_p = src.clone();
+            let dst_p = dest.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                st.import_file(&src_p, &dst_p, ImportMode::Copy, None).await
+            }));
+        }
+
+        for h in handles {
+            let res = h.await.unwrap();
+            assert!(res.is_ok(), "concurrent import_file failed: {res:?}");
+        }
+
+        assert!(dest.exists());
+        let final_bytes = fs::read(&dest).unwrap();
+        assert!(
+            sources.iter().any(|(_, expected)| *expected == final_bytes),
+            "destination bytes corrupted by concurrent import race"
+        );
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&dest_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("monarr-tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "leftover temp files found: {leftover_tmps:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn import_file_under_roots_blocks_escape_and_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db);
+
+        let src_root = dir.path().join("downloads");
+        let dst_root = dir.path().join("library");
+        let outside = dir.path().join("outside");
+        let prefix_trap_dst = dir.path().join("library_other");
+        let prefix_trap_src = dir.path().join("downloads_other");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&dst_root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&prefix_trap_src).unwrap();
+
+        let valid_src = src_root.join("Movie.2024.mkv");
+        let valid_payload = b"valid-movie-payload";
+        fs::write(&valid_src, valid_payload).unwrap();
+
+        let outside_src = outside.join("secret.txt");
+        fs::write(&outside_src, b"top-secret").unwrap();
+        let prefix_src = prefix_trap_src.join("trap.mkv");
+        fs::write(&prefix_src, b"trap").unwrap();
+
+        let policy = ImportRootPolicy {
+            allowed_source_roots: std::slice::from_ref(&src_root),
+            allowed_dest_roots: std::slice::from_ref(&dst_root),
+            sync_parent_dir: true,
+        };
+
+        // 1. Empty root slices must fail closed without creating destination directories.
+        let uncreated_dest = dst_root.join("EmptyRootsShouldNotCreate/movie.mkv");
+        assert!(storage
+            .import_file_under_roots(
+                &valid_src,
+                &uncreated_dest,
+                ImportMode::Copy,
+                None,
+                ImportRootPolicy {
+                    allowed_source_roots: &[],
+                    allowed_dest_roots: std::slice::from_ref(&dst_root),
+                    sync_parent_dir: false,
+                },
+            )
+            .await
+            .is_err());
+        assert!(!uncreated_dest.parent().unwrap().exists());
+
+        assert!(storage
+            .import_file_under_roots(
+                &valid_src,
+                &uncreated_dest,
+                ImportMode::Copy,
+                None,
+                ImportRootPolicy {
+                    allowed_source_roots: std::slice::from_ref(&src_root),
+                    allowed_dest_roots: &[],
+                    sync_parent_dir: false,
+                },
+            )
+            .await
+            .is_err());
+        assert!(!uncreated_dest.parent().unwrap().exists());
+
+        // 2. Source outside roots (including prefix-trap sibling dir) rejected before creating dest.
+        let untouched_sub = dst_root.join("ShouldNotExist/movie.mkv");
+        assert!(storage
+            .import_file_under_roots(&outside_src, &untouched_sub, ImportMode::Copy, None, policy)
+            .await
+            .is_err());
+        assert!(!untouched_sub.parent().unwrap().exists());
+
+        assert!(storage
+            .import_file_under_roots(&prefix_src, &untouched_sub, ImportMode::Copy, None, policy)
+            .await
+            .is_err());
+        assert!(!untouched_sub.parent().unwrap().exists());
+
+        // 3. Dest outside roots (including prefix-trap sibling dir) rejected before disk mutation.
+        let outside_dst = outside.join("NewDir/evil.mkv");
+        assert!(storage
+            .import_file_under_roots(&valid_src, &outside_dst, ImportMode::Copy, None, policy)
+            .await
+            .is_err());
+        assert!(!outside_dst.parent().unwrap().exists());
+
+        let prefix_dst = prefix_trap_dst.join("Show/ep.mkv");
+        assert!(storage
+            .import_file_under_roots(&valid_src, &prefix_dst, ImportMode::Copy, None, policy)
+            .await
+            .is_err());
+        assert!(!prefix_trap_dst.exists());
+
+        // 4. `..` traversal in source or dest (even after missing segments) rejected before touching disk.
+        let trav_src = src_root.join("missing/../../outside/secret.txt");
+        let err_trav_src = storage
+            .import_file_under_roots(&trav_src, &untouched_sub, ImportMode::Copy, None, policy)
+            .await
+            .unwrap_err();
+        assert!(err_trav_src.to_string().contains("symlink escape blocked"));
+        assert!(!untouched_sub.parent().unwrap().exists());
+
+        let trav_dst = dst_root.join("NewFolder/../../outside/stolen.mkv");
+        let err_trav_dst = storage
+            .import_file_under_roots(&valid_src, &trav_dst, ImportMode::Copy, None, policy)
+            .await
+            .unwrap_err();
+        assert!(err_trav_dst.to_string().contains("symlink escape blocked"));
+        assert!(!dst_root.join("NewFolder").exists());
+        assert!(!outside.join("stolen.mkv").exists());
+
+        // 5. Symlinked directory inside dest root pointing outside must be blocked.
+        let sym_dst_dir = dst_root.join("EvilLinkDir");
+        symlink(&outside, &sym_dst_dir).unwrap();
+        let err_sym_dst = storage
+            .import_file_under_roots(
+                &valid_src,
+                &sym_dst_dir.join("Nested/escaped.mkv"),
+                ImportMode::Copy,
+                None,
+                policy,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_sym_dst.to_string().contains("symlink escape blocked"));
+        assert!(!outside.join("Nested").exists());
+
+        // 6. Live, broken, and internal symlinks inside source root must be blocked.
+        let live_sym_src = src_root.join("live_secret.mkv");
+        let broken_sym_src = src_root.join("broken_secret.mkv");
+        let internal_sym_dir = src_root.join("alias_dir");
+        let real_src_sub = src_root.join("real_sub");
+        fs::create_dir_all(&real_src_sub).unwrap();
+        fs::write(real_src_sub.join("inner.mkv"), b"inner").unwrap();
+        symlink(&outside_src, &live_sym_src).unwrap();
+        symlink(outside.join("does_not_exist.mkv"), &broken_sym_src).unwrap();
+        symlink(&real_src_sub, &internal_sym_dir).unwrap();
+
+        for bad_src in [
+            live_sym_src,
+            broken_sym_src,
+            internal_sym_dir.join("inner.mkv"),
+        ] {
+            let err = storage
+                .import_file_under_roots(&bad_src, &untouched_sub, ImportMode::Copy, None, policy)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("symlink escape blocked"),
+                "expected symlink escape error for '{}', got: {err}",
+                bad_src.display()
+            );
+            assert!(!untouched_sub.parent().unwrap().exists());
+        }
+
+        // 7. Missing regular source inside root returns NotFound without creating dest dir.
+        let err_missing = storage
+            .import_file_under_roots(
+                &src_root.join("missing.mkv"),
+                &untouched_sub,
+                ImportMode::Copy,
+                None,
+                policy,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_missing, MonarrError::NotFound(_)));
+        assert!(!untouched_sub.parent().unwrap().exists());
+
+        // 8. Valid confined import creates missing nested dirs and succeeds with zero temp leftovers.
+        let valid_dst = dst_root.join("Movie (2024)/Movie (2024).mkv");
+        let outcome = storage
+            .import_file_under_roots(&valid_src, &valid_dst, ImportMode::Copy, None, policy)
+            .await
+            .unwrap();
+        assert!(outcome.copied);
+        assert_eq!(fs::read(&valid_dst).unwrap(), valid_payload);
+        let leftovers: Vec<_> = fs::read_dir(valid_dst.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("monarr-tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // Also exercise Move under roots without transfer hash.
+        let move_src = src_root.join("MoveMe.mkv");
+        let move_dst = dst_root.join("Moved (2024)/Moved (2024).mkv");
+        fs::write(&move_src, b"move-bytes").unwrap();
+        let moved = storage
+            .import_file_under_roots(&move_src, &move_dst, ImportMode::Move, None, policy)
+            .await
+            .unwrap();
+        assert!(moved.moved);
+        assert!(!move_src.exists());
+        assert_eq!(fs::read(&move_dst).unwrap(), b"move-bytes");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_with_policy_under_root_rechecks_nlink_and_blocks_fd_swap() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db);
+
+        let save_root = dir.path().join("downloads");
+        let outside = dir.path().join("outside");
+        let sub_dir = save_root.join("ReleaseOne");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let outside_secret = outside.join("secret.mkv");
+        fs::write(&outside_secret, b"must-not-touch").unwrap();
+
+        // 1. Concurrent hardlink added after initial openat/statat must abort SafeHardlink unlink.
+        let target = sub_dir.join("movie.mkv");
+        fs::write(&target, b"original-payload").unwrap();
+        let (parent_dirfd, leaf, id) =
+            StorageEngine::open_parent_dirfd_under_root(&save_root, &target)
+                .unwrap()
+                .expect("target must open");
+        assert_eq!(id.nlink, 1);
+
+        let race_link = outside.join("concurrent_hardlink.mkv");
+        fs::hard_link(&target, &race_link).unwrap();
+
+        let aborted_nlink = storage
+            .unlink_verified(
+                DeleteTarget::Unix { parent_dirfd, leaf },
+                &target,
+                &id,
+                DeletePolicy::SafeHardlink,
+            )
+            .await
+            .unwrap();
+        assert!(!aborted_nlink.deleted);
+        assert_eq!(aborted_nlink.nlink_before, 2);
+        assert!(
+            aborted_nlink
+                .reason
+                .contains("concurrent link/inode change detected"),
+            "unexpected abort reason: {}",
+            aborted_nlink.reason
+        );
+        assert!(target.exists());
+        fs::remove_file(&race_link).unwrap();
+
+        // 2. Concurrent inode replacement at the same path must abort unlink.
+        let (parent_dirfd, leaf, id) =
+            StorageEngine::open_parent_dirfd_under_root(&save_root, &target)
+                .unwrap()
+                .expect("target must open");
+        fs::remove_file(&target).unwrap();
+        fs::write(&target, b"replacement-different-inode").unwrap();
+
+        let aborted_ino = storage
+            .unlink_verified(
+                DeleteTarget::Unix { parent_dirfd, leaf },
+                &target,
+                &id,
+                DeletePolicy::ForceDelete,
+            )
+            .await
+            .unwrap();
+        assert!(!aborted_ino.deleted);
+        assert!(aborted_ino
+            .reason
+            .contains("concurrent link/inode change detected"));
+        assert_eq!(fs::read(&target).unwrap(), b"replacement-different-inode");
+
+        // 3. Concurrent leaf symlink swap must fail closed without touching outside target.
+        let (parent_dirfd, leaf, id) =
+            StorageEngine::open_parent_dirfd_under_root(&save_root, &target)
+                .unwrap()
+                .expect("target must open");
+        fs::remove_file(&target).unwrap();
+        symlink(&outside_secret, &target).unwrap();
+
+        let err_leaf_swap = storage
+            .unlink_verified(
+                DeleteTarget::Unix { parent_dirfd, leaf },
+                &target,
+                &id,
+                DeletePolicy::ForceDelete,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_leaf_swap.to_string().contains("symlink escape blocked"));
+        assert_eq!(fs::read(&outside_secret).unwrap(), b"must-not-touch");
+        fs::remove_file(&target).unwrap();
+
+        // 4. Directory symlink swap between open and unlink stays pinned to original dirfd,
+        //    never traversing the attacker's newly swapped symlink pointing outside save_root.
+        let swap_dir = save_root.join("SwapDir");
+        let moved_dir = save_root.join("MovedDir");
+        let outside_swap_dir = outside.join("victim_dir");
+        fs::create_dir_all(&swap_dir).unwrap();
+        fs::create_dir_all(&outside_swap_dir).unwrap();
+        let swap_target = swap_dir.join("ep.mkv");
+        let outside_victim = outside_swap_dir.join("ep.mkv");
+        fs::write(&swap_target, b"legit-to-delete").unwrap();
+        fs::write(&outside_victim, b"precious-outside-data").unwrap();
+
+        let (parent_dirfd, leaf, id) =
+            StorageEngine::open_parent_dirfd_under_root(&save_root, &swap_target)
+                .unwrap()
+                .expect("swap_target must open");
+        fs::rename(&swap_dir, &moved_dir).unwrap();
+        symlink(&outside_swap_dir, &swap_dir).unwrap();
+
+        let pinned_res = storage
+            .unlink_verified(
+                DeleteTarget::Unix { parent_dirfd, leaf },
+                &swap_target,
+                &id,
+                DeletePolicy::ForceDelete,
+            )
+            .await
+            .unwrap();
+        assert!(pinned_res.deleted);
+        assert!(!moved_dir.join("ep.mkv").exists());
+        assert_eq!(fs::read(&outside_victim).unwrap(), b"precious-outside-data");
+
+        // 5. Unscoped delete_with_policy also uses dirfd + statat recheck and aborts on nlink race.
+        let unscoped = sub_dir.join("unscoped.mkv");
+        fs::write(&unscoped, b"unscoped-bytes").unwrap();
+        let (parent_dirfd, leaf, id) = StorageEngine::open_parent_dirfd_unscoped(&unscoped)
+            .unwrap()
+            .expect("unscoped must open");
+        let unscoped_link = outside.join("unscoped_link.mkv");
+        fs::hard_link(&unscoped, &unscoped_link).unwrap();
+
+        let unscoped_abort = storage
+            .unlink_verified(
+                DeleteTarget::Unix { parent_dirfd, leaf },
+                &unscoped,
+                &id,
+                DeletePolicy::SafeHardlink,
+            )
+            .await
+            .unwrap();
+        assert!(!unscoped_abort.deleted);
+        assert_eq!(unscoped_abort.nlink_before, 2);
+        assert!(unscoped.exists());
+    }
+
+    #[test]
+    fn copy_disk_headroom_precheck_rejects_insufficient_free_space() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("movie.mkv");
+
+        assert!(StorageEngine::check_copy_disk_headroom(0, 1024, 0, &target).is_ok());
+        assert!(StorageEngine::check_copy_disk_headroom(1024, 2048, 1024, &target).is_ok());
+        assert!(StorageEngine::check_copy_disk_headroom(0, 0, 4096, &target).is_ok());
+
+        let err = StorageEngine::check_copy_disk_headroom(512, 2048, 1024, &target).unwrap_err();
+        assert!(
+            err.to_string().contains("insufficient disk space"),
+            "unexpected headroom error: {err}"
+        );
+
+        #[cfg(unix)]
+        {
+            let real_err = StorageEngine::ensure_copy_disk_headroom(&target, u64::MAX).unwrap_err();
+            assert!(real_err.to_string().contains("insufficient disk space"));
+            assert!(!target.exists());
+        }
     }
 }

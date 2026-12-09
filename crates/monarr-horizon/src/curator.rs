@@ -4,13 +4,116 @@ use monarr_core::config::HorizonCuratorConfig;
 use monarr_core::{MonarrError, Result};
 use monarr_db::horizon::{HorizonConflictRow, HorizonObservationRow, HorizonTitleRow};
 use monarr_db::Database;
+use monarr_kernel::http::{
+    read_bounded_bytes, redact_error, validate_http_url_with_policy, IpScopePolicy,
+    SsrfValidatingResolver,
+};
+use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::path::{Component, Path};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 const MAX_CURATOR_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Strictly allowlisted CLI curator binary basenames (case-insensitive, optional `.exe`).
+pub const ALLOWED_CURATOR_CLI_PROGRAMS: &[&str] = &[
+    "agy", "claude", "codex", "gemini", "ollama", "llm", "aichat", "opencode",
+];
+
+const FORBIDDEN_SHELL_BASENAMES: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "ksh",
+    "csh",
+    "tcsh",
+    "cmd",
+    "powershell",
+    "pwsh",
+];
+
+/// Validate a configured curator CLI binary path/name fail-closed against
+/// [`ALLOWED_CURATOR_CLI_PROGRAMS`], rejecting control chars, shell metacharacters,
+/// `..` traversal segments, and symlinks pointing to shells.
+pub fn validate_curator_cli_program(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MonarrError::Config(
+            "horizon.curator.cli_program cannot be empty".into(),
+        ));
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ';' | '|' | '&' | '$' | '`' | '<' | '>' | '\'' | '"' | '(' | ')' | '{' | '}'
+            )
+    }) {
+        return Err(MonarrError::Policy(
+            "horizon.curator.cli_program contains forbidden control or shell metacharacters".into(),
+        ));
+    }
+    let path = Path::new(trimmed);
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(MonarrError::Policy(format!(
+                "horizon.curator.cli_program '{trimmed}' contains forbidden '..' traversal segment"
+            )));
+        }
+    }
+    let basename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| {
+            let low = s.to_ascii_lowercase();
+            low.strip_suffix(".exe").unwrap_or(&low).to_string()
+        })
+        .unwrap_or_default();
+    if !ALLOWED_CURATOR_CLI_PROGRAMS.contains(&basename.as_str()) {
+        return Err(MonarrError::Policy(format!(
+            "horizon.curator.cli_program '{trimmed}' is not in the allowlisted CLI curator set ({})",
+            ALLOWED_CURATOR_CLI_PROGRAMS.join(", ")
+        )));
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if let Some(target_base) = canon.file_name().and_then(|s| s.to_str()) {
+            let low = target_base.to_ascii_lowercase();
+            let clean = low.strip_suffix(".exe").unwrap_or(&low);
+            if FORBIDDEN_SHELL_BASENAMES.contains(&clean) {
+                return Err(MonarrError::Policy(format!(
+                    "horizon.curator.cli_program '{trimmed}' resolves to forbidden shell '{target_base}'"
+                )));
+            }
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_curator_model(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MonarrError::Config(
+            "horizon.curator.model cannot be empty".into(),
+        ));
+    }
+    if trimmed.len() > 128
+        || trimmed.starts_with('-')
+        || !trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'@' | b'+')
+        })
+    {
+        return Err(MonarrError::Policy(format!(
+            "horizon.curator.model '{trimmed}' contains invalid characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CuratorDecision {
@@ -65,7 +168,8 @@ impl CliCuratorBackend {
         let timeout = Duration::from_secs(cfg.timeout_secs.clamp(5, 300));
         match preset {
             "agy" => {
-                let program = cfg.cli_program.clone().unwrap_or_else(|| "agy".to_string());
+                let raw_program = cfg.cli_program.clone().unwrap_or_else(|| "agy".to_string());
+                let program = validate_curator_cli_program(&raw_program)?;
                 let mut args = vec![
                     "-p".to_string(),
                     "--disable-slash-commands".to_string(),
@@ -74,8 +178,9 @@ impl CliCuratorBackend {
                 ];
                 if let Some(ref model) = cfg.model {
                     if !model.trim().is_empty() {
+                        let safe_model = validate_curator_model(model)?;
                         args.push("--model".to_string());
-                        args.push(model.trim().to_string());
+                        args.push(safe_model);
                     }
                 }
                 args.extend(cfg.cli_args.clone());
@@ -87,10 +192,11 @@ impl CliCuratorBackend {
                 })
             }
             "claude" => {
-                let program = cfg
+                let raw_program = cfg
                     .cli_program
                     .clone()
                     .unwrap_or_else(|| "claude".to_string());
+                let program = validate_curator_cli_program(&raw_program)?;
                 let mut args = vec![
                     "-p".to_string(),
                     "--output-format".to_string(),
@@ -99,8 +205,9 @@ impl CliCuratorBackend {
                 ];
                 if let Some(ref model) = cfg.model {
                     if !model.trim().is_empty() {
+                        let safe_model = validate_curator_model(model)?;
                         args.push("--model".to_string());
-                        args.push(model.trim().to_string());
+                        args.push(safe_model);
                     }
                 }
                 args.extend(cfg.cli_args.clone());
@@ -112,15 +219,20 @@ impl CliCuratorBackend {
                 })
             }
             "codex" => {
-                let program = cfg
+                let raw_program = cfg
                     .cli_program
                     .clone()
                     .unwrap_or_else(|| "codex".to_string());
+                let program = validate_curator_cli_program(&raw_program)?;
                 let mut args = vec!["exec".to_string()];
                 if let Some(ref model) = cfg.model {
                     if !model.trim().is_empty() {
+                        let safe_model = validate_curator_model(model)?;
+                        let quoted = serde_json::to_string(&safe_model).map_err(|e| {
+                            MonarrError::Config(format!("failed encoding codex model: {e}"))
+                        })?;
                         args.push("-c".to_string());
-                        args.push(format!("model=\"{}\"", model.trim()));
+                        args.push(format!("model={quoted}"));
                     }
                 }
                 args.extend(cfg.cli_args.clone());
@@ -133,11 +245,12 @@ impl CliCuratorBackend {
                 })
             }
             "cli" => {
-                let program = cfg.cli_program.clone().ok_or_else(|| {
+                let raw_program = cfg.cli_program.clone().ok_or_else(|| {
                     MonarrError::Config(
                         "horizon.curator.cli_program must be set when backend = 'cli'".into(),
                     )
                 })?;
+                let program = validate_curator_cli_program(&raw_program)?;
                 Ok(Self {
                     label: "llm:cli".to_string(),
                     program,
@@ -150,15 +263,8 @@ impl CliCuratorBackend {
             ))),
         }
     }
-}
 
-#[async_trait]
-impl CuratorBackend for CliCuratorBackend {
-    fn backend_label(&self) -> String {
-        self.label.clone()
-    }
-
-    async fn adjudicate(&self, prompt: &str) -> Result<String> {
+    async fn spawn_and_adjudicate(&self, prompt: &str) -> Result<String> {
         // Direct argv spawn (NEVER sh -c)
         let mut child = Command::new(&self.program)
             .args(&self.args)
@@ -174,16 +280,7 @@ impl CuratorBackend for CliCuratorBackend {
                 ))
             })?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(prompt.as_bytes()).await.map_err(|e| {
-                MonarrError::Internal(format!("failed writing prompt to curator stdin: {e}"))
-            })?;
-            stdin
-                .shutdown()
-                .await
-                .map_err(|e| MonarrError::Internal(format!("failed closing curator stdin: {e}")))?;
-        }
-
+        let stdin_opt = child.stdin.take();
         let mut stdout = child
             .stdout
             .take()
@@ -193,12 +290,30 @@ impl CuratorBackend for CliCuratorBackend {
             .take()
             .ok_or_else(|| MonarrError::Internal("curator stderr pipe missing".into()))?;
 
+        let prompt_bytes = prompt.as_bytes();
         let fut = async {
+            let write_fut = async {
+                if let Some(mut stdin) = stdin_opt {
+                    // Ignore BrokenPipe if child exited early after writing stdout/stderr.
+                    if let Err(e) = stdin.write_all(prompt_bytes).await {
+                        if e.kind() != std::io::ErrorKind::BrokenPipe {
+                            return Err(e);
+                        }
+                    }
+                    if let Err(e) = stdin.shutdown().await {
+                        if e.kind() != std::io::ErrorKind::BrokenPipe {
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok::<_, std::io::Error>(())
+            };
             let mut out_buf = Vec::new();
             let mut err_buf = Vec::new();
             let mut limited_out = (&mut stdout).take((MAX_CURATOR_OUTPUT_BYTES + 1) as u64);
             let mut limited_err = (&mut stderr).take(16 * 1024);
             tokio::try_join!(
+                write_fut,
                 limited_out.read_to_end(&mut out_buf),
                 limited_err.read_to_end(&mut err_buf)
             )?;
@@ -235,6 +350,23 @@ impl CuratorBackend for CliCuratorBackend {
 
         Ok(String::from_utf8_lossy(&out_buf).into_owned())
     }
+
+    #[cfg(test)]
+    pub(crate) async fn adjudicate_raw_for_test(&self, prompt: &str) -> Result<String> {
+        self.spawn_and_adjudicate(prompt).await
+    }
+}
+
+#[async_trait]
+impl CuratorBackend for CliCuratorBackend {
+    fn backend_label(&self) -> String {
+        self.label.clone()
+    }
+
+    async fn adjudicate(&self, prompt: &str) -> Result<String> {
+        let _ = validate_curator_cli_program(&self.program)?;
+        self.spawn_and_adjudicate(prompt).await
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -259,13 +391,20 @@ impl OllamaHttpBackend {
                 ));
             }
         };
+        let _ = validate_http_url_with_policy(&url, IpScopePolicy::AllowPrivateButBlockMetadata)?;
         let model = cfg
             .model
             .clone()
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| "qwen2.5:7b".to_string());
         let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(timeout)
+            .redirect(Policy::none())
+            .dns_resolver(Arc::new(
+                SsrfValidatingResolver::allow_private_block_metadata(),
+            ))
             .build()
             .map_err(|e| {
                 MonarrError::Network(format!("failed to build curator HTTP client: {e}"))
@@ -318,10 +457,9 @@ impl CuratorBackend for OllamaHttpBackend {
         if let Some(ref key) = self.api_key {
             req = req.bearer_auth(key);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| MonarrError::Network(format!("curator HTTP request failed: {e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            MonarrError::Network(format!("curator HTTP request failed: {}", redact_error(&e)))
+        })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Network(format!(
                 "curator HTTP {} from {}",
@@ -329,15 +467,9 @@ impl CuratorBackend for OllamaHttpBackend {
                 self.url
             )));
         }
-        let bytes = resp
-            .bytes()
+        let bytes = read_bounded_bytes(resp, MAX_CURATOR_OUTPUT_BYTES * 4)
             .await
             .map_err(|e| MonarrError::Network(format!("curator HTTP body error: {e}")))?;
-        if bytes.len() > MAX_CURATOR_OUTPUT_BYTES * 4 {
-            return Err(MonarrError::Network(
-                "curator HTTP response exceeded size cap".into(),
-            ));
-        }
         let val: Value = serde_json::from_slice(&bytes)
             .map_err(|e| MonarrError::Parse(format!("curator HTTP invalid JSON: {e}")))?;
 

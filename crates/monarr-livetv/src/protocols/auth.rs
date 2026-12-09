@@ -73,7 +73,7 @@ pub fn generate_xc_password(vault: &SecretVault) -> Result<(String, String)> {
 /// Compute `HMAC-SHA256(livetv_pepper, salt || password)` encoded as `<salt_hex>:<mac_hex>`.
 pub fn hash_xc_password(vault: &SecretVault, salt: &[u8], password: &str) -> String {
     let pepper = derive_livetv_pepper(vault);
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &pepper);
+    let key = hmac::Key::new(hmac::HMAC_SHA256, pepper.as_slice());
     let mut msg = Vec::with_capacity(salt.len() + password.len());
     msg.extend_from_slice(salt);
     msg.extend_from_slice(password.as_bytes());
@@ -90,7 +90,7 @@ pub fn verify_xc_password(vault: &SecretVault, stored_hash: &str, candidate: &st
         return false;
     };
     let pepper = derive_livetv_pepper(vault);
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &pepper);
+    let key = hmac::Key::new(hmac::HMAC_SHA256, pepper.as_slice());
     let mut msg = Vec::with_capacity(salt.len() + candidate.len());
     msg.extend_from_slice(&salt);
     msg.extend_from_slice(candidate.as_bytes());
@@ -149,9 +149,16 @@ pub fn is_direct_lan_peer(peer_ip: Option<IpAddr>, headers: &HeaderMap) -> bool 
 }
 
 /// Evaluate whether `ip` is permitted by a JSON array of CIDR blocks or single IPs.
-/// An empty allowlist (`[]`) permits any IP; a non-empty allowlist fails closed if `ip` is `None`.
+/// An empty allowlist (`[]` or empty string) permits any IP; malformed JSON or a non-empty
+/// allowlist with `ip == None` fails **closed** (`false`).
 pub fn ip_allowed_by_cidrs(ip: Option<IpAddr>, allowed_cidrs_json: &str) -> bool {
-    let entries: Vec<String> = serde_json::from_str(allowed_cidrs_json).unwrap_or_default();
+    let raw = allowed_cidrs_json.trim();
+    if raw.is_empty() {
+        return true;
+    }
+    let Ok(entries) = serde_json::from_str::<Vec<String>>(raw) else {
+        return false;
+    };
     let trimmed: Vec<&str> = entries
         .iter()
         .map(|s| s.trim())
@@ -207,7 +214,7 @@ pub fn ip_matches_cidr(ip: IpAddr, cidr: &str) -> bool {
     }
 }
 
-fn is_token_active_and_scoped(
+pub fn is_token_active_and_scoped(
     row: &LiveTvClientTokenRow,
     scope: ClientProtocolScope,
     peer_ip: Option<IpAddr>,
@@ -216,10 +223,12 @@ fn is_token_active_and_scoped(
         return false;
     }
     if let Some(exp_s) = row.expires_at.as_deref().filter(|s| !s.trim().is_empty()) {
-        if let Ok(exp_dt) = DateTime::parse_from_rfc3339(exp_s) {
-            if exp_dt.with_timezone(&Utc) <= Utc::now() {
-                return false;
-            }
+        let Ok(exp_dt) = DateTime::parse_from_rfc3339(exp_s.trim()) else {
+            // Fail closed on corrupt non-empty expires_at timestamps.
+            return false;
+        };
+        if exp_dt.with_timezone(&Utc) <= Utc::now() {
+            return false;
         }
     }
     let scope_ok = match scope {
@@ -307,8 +316,57 @@ pub fn normalize_base_url(configured: Option<&str>, headers: &HeaderMap) -> Stri
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("127.0.0.1:8787");
-    let clean_host = normalize_host_header(raw_host);
+    let clean_host = sanitize_host_header(raw_host).unwrap_or_else(|| "127.0.0.1:8787".to_string());
     format!("{scheme}://{clean_host}")
+}
+
+/// Strictly validate and normalize an HTTP `Host` header (`hostname[:port]`, `ipv4[:port]`, or
+/// `[ipv6][:port]`), rejecting CR/LF, whitespace, quotes, userinfo, and path/query characters.
+pub fn sanitize_host_header(raw_host: &str) -> Option<String> {
+    let normalized = normalize_host_header(raw_host);
+    if normalized.is_empty() || normalized.len() > 255 {
+        return None;
+    }
+    if !normalized
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    {
+        return None;
+    }
+    if let Some(rest) = normalized.strip_prefix('[') {
+        let (ip_part, after) = rest.split_once(']')?;
+        let _v6: Ipv6Addr = ip_part.parse().ok()?;
+        if !after.is_empty() {
+            let port_s = after.strip_prefix(':')?;
+            let port: u16 = port_s.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+        }
+        return Some(normalized);
+    }
+    if normalized.contains('[') || normalized.contains(']') {
+        return None;
+    }
+    if let Some((host, port_s)) = normalized.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            // Bare unbracketed IPv6 without port
+            let v6: Ipv6Addr = normalized.parse().ok()?;
+            return Some(format!("[{v6}]"));
+        }
+        let port: u16 = port_s.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+            return None;
+        }
+        return Some(normalized);
+    }
+    if normalized.starts_with('.') || normalized.ends_with('.') || normalized.contains("..") {
+        return None;
+    }
+    Some(normalized)
 }
 
 pub fn normalize_host_header(raw_host: &str) -> String {
@@ -450,11 +508,151 @@ pub async fn resolve_effective_stream_profile(
         .ok_or_else(|| MonarrError::Config("no stream profiles configured".into()))
 }
 
+/// Constant-time equality comparison for bearer/Jellyfin secret tokens via SHA-256 digests
+/// so neither token content nor token length leaks via early exit.
+pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
+    let mut diff = 0u8;
+    for (x, y) in da.iter().zip(db.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Resolve a single channel by ID or slug strictly within `(profile_id, allow_adult_groups)`
+/// scope. Returns `Ok(None)` when missing, disabled, hidden, adult-blocked, or outside profile.
+pub async fn load_authorized_channel_for_token(
+    db: &Database,
+    channel_id_or_slug: &str,
+    profile_id: Option<&str>,
+    allow_adult_groups: bool,
+) -> Result<Option<LiveTvChannelRow>> {
+    if let Some(ch) = db.get_livetv_channel(channel_id_or_slug).await? {
+        if !ch.enabled {
+            return Ok(None);
+        }
+        if let Some(pid) = profile_id {
+            let allowed = db
+                .list_livetv_channel_profile_items(pid)
+                .await?
+                .into_iter()
+                .any(|it| it.channel_id == ch.id);
+            if !allowed {
+                return Ok(None);
+            }
+        }
+        if let Some(gid) = ch.group_id.as_deref() {
+            let groups = db.list_livetv_channel_groups(true, true).await?;
+            if let Some(grp) = groups.into_iter().find(|g| g.id == gid) {
+                if grp.hidden {
+                    return Ok(None);
+                }
+                if !allow_adult_groups
+                    && (grp.is_adult || crate::curation::is_adult_group_name(&grp.name))
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        return Ok(Some(ch));
+    }
+
+    let scoped = load_scoped_channels(db, profile_id, allow_adult_groups).await?;
+    Ok(scoped
+        .into_iter()
+        .find(|sc| sc.channel.id == channel_id_or_slug || sc.channel.slug == channel_id_or_slug)
+        .map(|sc| sc.channel))
+}
+
 pub fn format_channel_number(num: f64) -> String {
     if (num.fract()).abs() < 1e-6 {
         format!("{}", num.round() as i64)
     } else {
         let s = format!("{num:.2}");
         s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn ip_allowed_by_cidrs_and_expiry_fail_closed_on_malformed_values() {
+        let loopback = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(ip_allowed_by_cidrs(loopback, "[]"));
+        assert!(ip_allowed_by_cidrs(loopback, ""));
+        assert!(!ip_allowed_by_cidrs(loopback, "[not-valid-json"));
+        assert!(!ip_allowed_by_cidrs(loopback, r#"{"bad":true}"#));
+        assert!(!ip_allowed_by_cidrs(loopback, r#"["not-a-cidr"]"#));
+        assert!(ip_allowed_by_cidrs(loopback, r#"["127.0.0.0/8"]"#));
+
+        let mut row = LiveTvClientTokenRow {
+            id: "tok-1".into(),
+            name: "Test".into(),
+            user_id: None,
+            token_prefix: "ltv_test".into(),
+            token_hash: "h".into(),
+            xc_username: None,
+            xc_password_hash: None,
+            profile_id: None,
+            stream_profile_id: None,
+            max_concurrent_streams: 2,
+            allow_hdhr: true,
+            allow_xc: true,
+            allow_m3u: true,
+            allow_vod: true,
+            allow_adult_groups: false,
+            allowed_cidrs_json: "[]".into(),
+            enabled: true,
+            expires_at: Some("not-an-rfc3339-timestamp".into()),
+            revoked_at: None,
+            last_used_at: None,
+            last_ip: None,
+            created_at: "2025-01-01T00:00:00Z".into(),
+        };
+        assert!(
+            !is_token_active_and_scoped(&row, ClientProtocolScope::M3u, loopback),
+            "malformed non-empty expires_at must fail closed"
+        );
+        row.expires_at = None;
+        row.allowed_cidrs_json = "[corrupt".into();
+        assert!(
+            !is_token_active_and_scoped(&row, ClientProtocolScope::M3u, loopback),
+            "corrupt allowed_cidrs_json must fail closed"
+        );
+    }
+
+    #[test]
+    fn normalize_base_url_sanitizes_malicious_host_headers() {
+        for bad in [
+            "evil.com\" url-tvg=\"x",
+            "evil.com/injected",
+            "user@evil.com:8787",
+            "evil.com?x=1",
+            "evil.com#frag",
+            "evil.com:0",
+            "bad host:8787",
+        ] {
+            let mut h = HeaderMap::new();
+            if let Ok(v) = HeaderValue::from_str(bad) {
+                h.insert(axum::http::header::HOST, v);
+                assert_eq!(
+                    normalize_base_url(None, &h),
+                    "http://127.0.0.1:8787",
+                    "malicious Host '{bad}' must fall back safely"
+                );
+            }
+            assert!(sanitize_host_header(bad).is_none());
+        }
+        assert!(sanitize_host_header("evil.com\r\nX-Injected: 1").is_none());
+        let mut ok_h = HeaderMap::new();
+        ok_h.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("[::ffff:192.168.1.5]:8787"),
+        );
+        assert_eq!(normalize_base_url(None, &ok_h), "http://192.168.1.5:8787");
     }
 }

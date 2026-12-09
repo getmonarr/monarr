@@ -18,7 +18,6 @@ flate2.workspace = true
 futures.workspace = true
 monarr-core.workspace = true
 monarr-kernel.workspace = true
-monarr-qbit-compat.workspace = true
 monarr-scoring.workspace = true
 reqwest.workspace = true
 rustix.workspace = true

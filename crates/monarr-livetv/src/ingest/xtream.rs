@@ -6,7 +6,10 @@ use chrono::{TimeZone, Utc};
 use monarr_core::{EventBus, MonarrError, MonarrEvent, Result, SecretVault};
 use monarr_db::livetv::{LiveTvSourceRow, LiveTvStreamRow, LiveTvVodMappingRow};
 use monarr_db::Database;
-use monarr_kernel::{send_with_ssrf_redirects, HttpClientPool, MAX_SSRF_REDIRECT_HOPS};
+use monarr_kernel::{
+    read_bounded_json, send_with_ssrf_redirects_with_policy, HttpClientPool, IpScopePolicy,
+    MAX_SSRF_REDIRECT_HOPS,
+};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -14,6 +17,7 @@ use std::time::Instant;
 use url::Url;
 use zeroize::Zeroizing;
 
+pub const MAX_XTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
 const EXPIRY_ALERT_WINDOW_SECS: i64 = 7 * 86_400;
 
 /// Transiently assemble an Xtream Codes upstream dial URL in `Zeroizing<String>` from Vault
@@ -573,11 +577,16 @@ async fn fetch_xc_json(
 
     let ua = source.user_agent.clone();
     let headers = creds.headers.clone();
-    let resp = send_with_ssrf_redirects(
+    let policy = if source.allow_private_ip {
+        IpScopePolicy::AllowPrivateButBlockMetadata
+    } else {
+        IpScopePolicy::PublicOnly
+    };
+    let resp = send_with_ssrf_redirects_with_policy(
         http,
         Method::GET,
         url.as_str(),
-        source.allow_private_ip,
+        policy,
         false,
         MAX_SSRF_REDIRECT_HOPS,
         move |mut rb, is_same_origin| {
@@ -603,7 +612,7 @@ async fn fetch_xc_json(
         )));
     }
 
-    resp.json::<Value>()
+    read_bounded_json::<Value>(resp, MAX_XTREAM_JSON_BYTES)
         .await
         .map_err(|e| MonarrError::Parse(format!("invalid xtream JSON response: {e}")))
 }

@@ -2,9 +2,6 @@ pub mod kit;
 pub mod model;
 mod views;
 
-use self::kit::{
-    btn_dyn, checkbox_row, chip_bar_static, el, empty, empty_state, input_sig, segmented_cb, span_t,
-};
 use self::model::{
     build_ics_feed, current_local_hm, filter_events_with_premiere, local_today, month_grid_days,
     normalize_card_size, parse_calendar_event, parse_premieres_response, week_days, CalDate,
@@ -18,10 +15,13 @@ use self::views::{
 use crate::api::{
     api_get, api_post, arr_field, download_text_file, get_stored, set_stored, window,
 };
-use crate::components::icons::{Icon, IconKind};
+use crate::components::dom::{
+    btn_dyn, checkbox_row, chip_bar_static, el, empty, empty_state, input_sig, segmented_cb,
+    span_t, IconKind,
+};
+use crate::json_lite::{json, Value};
 use crate::state::AppState;
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use std::sync::Arc;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -59,22 +59,29 @@ fn element_is_editable(el: &web_sys::Element) -> bool {
 
 fn format_date_range_title(start: CalDate, end: CalDate) -> String {
     if start.year == end.year {
-        format!(
-            "{} {} – {} {}, {}",
+        crate::api::sbuf!(
             start.month_short(),
+            " ",
             start.day,
+            " – ",
             end.month_short(),
+            " ",
             end.day,
+            ", ",
             end.year
         )
     } else {
-        format!(
-            "{} {}, {} – {} {}, {}",
+        crate::api::sbuf!(
             start.month_short(),
+            " ",
             start.day,
+            ", ",
             start.year,
+            " – ",
             end.month_short(),
+            " ",
             end.day,
+            ", ",
             end.year
         )
     }
@@ -91,7 +98,8 @@ fn any_global_overlay_open(app: AppState, radar_drawer_open: RwSignal<bool>) -> 
         || app.delete_target.get_untracked().is_some()
         || app.transfer_remove_target.get_untracked().is_some()
         || app.transfer_add_open.get_untracked()
-        || app.transfer_dials_open.get_untracked()
+        || app.qbit_drawer_open.get_untracked()
+        || app.qbit_cats_open.get_untracked()
         || app.help_ctx.get_untracked().is_some()
         || app.pr_merge_target.get_untracked().is_some()
         || app.mobile_rail_open.get_untracked()
@@ -112,7 +120,7 @@ fn legend_filter_item(
             "cal-legend-item clickable"
         }
     };
-    let swatch_cls = format!("cal-legend-swatch {}", st.css_modifier());
+    let swatch_cls = crate::api::fmt_pre("cal-legend-swatch ", &(st.css_modifier()));
     view! {
         <button
             type="button"
@@ -211,8 +219,7 @@ fn render_legend_groups(
     el("cal-legend-groups", vec![lib_legend, disc_legend])
 }
 
-#[component]
-pub fn ScheduleView() -> impl IntoView {
+pub fn schedule_view() -> AnyView {
     let app = expect_context::<AppState>();
     let initial_today = local_today();
     let initial_ws = WeekStart::from_str(&get_stored("monarr_cal_week_start").unwrap_or_default());
@@ -289,9 +296,11 @@ pub fn ScheduleView() -> impl IntoView {
                 });
                 return;
             }
-            let ep = format!(
-                "/api/v1/horizon/premieres?month={:04}-{:02}",
-                cur_anchor.year, cur_anchor.month
+            let ep = crate::api::sbuf!(
+                "/api/v1/horizon/premieres?month=",
+                crate::api::PadVal(&(cur_anchor.year), 4),
+                "-",
+                crate::api::PadVal(&(cur_anchor.month), 2)
             );
             spawn_local(async move {
                 let res = api_get(&ep).await;
@@ -330,11 +339,14 @@ pub fn ScheduleView() -> impl IntoView {
             }
         };
 
-        let ep = format!(
-            "/api/v1/calendar?start={}&end={}&include_unmonitored={}&horizon_overlay={}",
+        let ep = crate::api::sbuf!(
+            "/api/v1/calendar?start=",
             start.format_iso(),
+            "&end=",
             end.format_iso(),
+            "&include_unmonitored=",
             unmon,
+            "&horizon_overlay=",
             h_mode.as_str()
         );
         spawn_local(async move {
@@ -408,7 +420,7 @@ pub fn ScheduleView() -> impl IntoView {
         recent_gen.set(gen);
         let ep = match rf.as_str() {
             "series_premiere" | "season_premiere" | "movie" => {
-                format!("/api/v1/horizon/recent?limit=48&premiere_kind={rf}")
+                crate::api::fmt_pre("/api/v1/horizon/recent?limit=48&premiere_kind=", &(rf))
             }
             _ => "/api/v1/horizon/recent?limit=48".to_string(),
         };
@@ -587,7 +599,7 @@ pub fn ScheduleView() -> impl IntoView {
         let ws = week_start.get();
         match CalViewMode::from_str(&view_mode.get()) {
             CalViewMode::Month | CalViewMode::Premieres => {
-                format!("{} {}", cur.month_name(), cur.year)
+                crate::api::sbuf!(cur.month_name(), " ", cur.year)
             }
             CalViewMode::Week => {
                 let wd = week_days(cur, ws);
@@ -661,7 +673,7 @@ pub fn ScheduleView() -> impl IntoView {
                             <span class="cal-fetch-pill loading" role="status">"Loading..."</span>
                         }.into_any(),
                         FetchState::Loaded { synced_hm } => view! {
-                            <span class="cal-fetch-pill">{format!("Synced {synced_hm}")}</span>
+                            <span class="cal-fetch-pill">{crate::api::fmt_pre("Synced ", &(synced_hm))}</span>
                         }.into_any(),
                         FetchState::Error(_) => view! {
                             <span class="cal-fetch-pill error">"Sync error"</span>
@@ -691,8 +703,8 @@ pub fn ScheduleView() -> impl IntoView {
                     status_filter,
                 )}
                 {checkbox_row("check-row", "Unmonitored", include_unmonitored)}
-                <div class="flex" style="gap:6px;">
-                    <span class="field-hint" style="font-weight:600;">"Premieres"</span>
+                <div class="flex g-6">
+                    <span class="field-hint fw-600">"Premieres"</span>
                     {segmented_cb(
                         vec![
                             ("all", "All"),
@@ -703,8 +715,8 @@ pub fn ScheduleView() -> impl IntoView {
                         move |s| premiere_filter.set(s.to_string()),
                     )}
                 </div>
-                <div class="flex" style="gap:6px;">
-                    <span class="field-hint" style="font-weight:600;">"Horizon"</span>
+                <div class="flex g-6">
+                    <span class="field-hint fw-600">"Horizon"</span>
                     {segmented_cb(
                         vec![("off", "Off"), ("premieres", "Premieres"), ("all", "All")],
                         horizon_mode,
@@ -714,7 +726,6 @@ pub fn ScheduleView() -> impl IntoView {
                 {input_sig(
                     "search",
                     "input-sm cal-search",
-                    "",
                     "Filter title, episode, network...",
                     search,
                 )}
@@ -749,7 +760,7 @@ pub fn ScheduleView() -> impl IntoView {
                     {btn_dyn(
                         || "btn sm",
                         move || !app.module_active("horizon"),
-                        move || format!("Radar Ops ({})", conflict_count.get()),
+                        move || crate::api::fmt_wrap("Radar Ops (", &(conflict_count.get()), ")"),
                         move || radar_drawer_open.set(true),
                     )}
                     <button type="button" class="btn sm" on:click=move |_| export_ics()>
@@ -781,7 +792,7 @@ pub fn ScheduleView() -> impl IntoView {
                                     class="btn xs"
                                     on:click=move |_| status_filter.set("All".to_string())
                                 >
-                                    {format!("Filter: {cur} ×")}
+                                    {crate::api::fmt_wrap("Filter: ", &(cur), " ×")}
                                 </button>
                             }.into_any()
                         } else if legend_open.get() {
@@ -805,9 +816,9 @@ pub fn ScheduleView() -> impl IntoView {
     let error_banner = move || match fetch_state.get() {
         FetchState::Error(msg) => view! {
             <div class="banner danger" role="alert">
-                <span class="flex" style="gap:8px;">
-                    <Icon kind=IconKind::Alert size=16 />
-                    <span>{format!("Failed to load schedule: {msg}")}</span>
+                <span class="flex g-8">
+                    {kit::icon(IconKind::Alert, 16)}
+                    <span>{crate::api::fmt_pre("Failed to load schedule: ", &(msg))}</span>
                 </span>
                 <button
                     type="button"
@@ -919,9 +930,9 @@ pub fn ScheduleView() -> impl IntoView {
                 if matches!(f_state, FetchState::Loading) && !loaded {
                     return view! {
                         <div class="card stack">
-                            <div class="skeleton" style="width:40%;"></div>
-                            <div class="skeleton" style="width:100%;height:42px;"></div>
-                            <div class="skeleton" style="width:100%;height:42px;"></div>
+                            <div class="skeleton w-40p"></div>
+                            <div class="skeleton w-full h-42"></div>
+                            <div class="skeleton w-full h-42"></div>
                         </div>
                     }
                     .into_any();
@@ -939,9 +950,9 @@ pub fn ScheduleView() -> impl IntoView {
                 if matches!(f_state, FetchState::Loading) && !loaded {
                     return view! {
                         <div class="card stack">
-                            <div class="skeleton" style="width:35%;"></div>
-                            <div class="skeleton" style="width:100%;height:72px;"></div>
-                            <div class="skeleton" style="width:100%;height:72px;"></div>
+                            <div class="skeleton w-35p"></div>
+                            <div class="skeleton w-full h-72"></div>
+                            <div class="skeleton w-full h-72"></div>
                         </div>
                     }
                     .into_any();
@@ -984,4 +995,5 @@ pub fn ScheduleView() -> impl IntoView {
             {radar_drawer}
         </div>
     }
+    .into_any()
 }

@@ -1153,7 +1153,7 @@ impl MultiLineAssembler {
             return out;
         }
 
-        if let Some(ref mut pending) = self.pending {
+        if let Some(mut pending) = self.pending.take() {
             pending.lines.push(clean.to_string());
             enrich_announce_metadata(&mut pending.metadata, clean);
             let sz = parse_size_to_bytes(clean);
@@ -1162,7 +1162,7 @@ impl MultiLineAssembler {
             }
             if !is_non_release_irc_message(clean) {
                 if let Some(id) = extract_torrent_id(clean) {
-                    let finished = self.pending.take().unwrap();
+                    let finished = pending;
                     let title = if finished.title.is_empty() {
                         finished.lines.first().cloned().unwrap_or_default()
                     } else {
@@ -1199,11 +1199,12 @@ impl MultiLineAssembler {
                 }
             }
             if pending.lines.len() >= pending.max_lines {
-                let finished = self.pending.take().unwrap();
-                let joined = finished.lines.join(" | ");
+                let joined = pending.lines.join(" | ");
                 if let Some(parsed) = parse_with_compiled_definition(tracker_label, def, &joined) {
                     out.push(parsed);
                 }
+            } else {
+                self.pending = Some(pending);
             }
             return out;
         }
@@ -1258,9 +1259,10 @@ impl MultiLineAssembler {
             return emitted;
         }
 
-        if let Some(ref mut p) = self.pending {
+        if let Some(mut p) = self.pending.take() {
             if line2_re.is_match(clean) {
                 enrich_announce_metadata(&mut p.metadata, clean);
+                self.pending = Some(p);
                 return emitted;
             }
             if !is_non_release_irc_message(clean)
@@ -1270,16 +1272,15 @@ impl MultiLineAssembler {
             {
                 enrich_announce_metadata(&mut p.metadata, clean);
                 if let Some(id) = extract_torrent_id(clean) {
-                    let mut finished = self.pending.take().unwrap();
-                    finished.metadata.torrent_id = Some(id.clone());
+                    p.metadata.torrent_id = Some(id.clone());
                     emitted.push(ParsedAnnounce {
                         announce: IrcAnnounce {
-                            tracker: finished.tracker_label,
-                            title: finished.title,
+                            tracker: p.tracker_label,
+                            title: p.title,
                             download_url: format!("irc://btn/torrent/{id}"),
-                            size_bytes: finished.size_bytes,
+                            size_bytes: p.size_bytes,
                             is_freeleech: true,
-                            metadata: Some(finished.metadata),
+                            metadata: Some(p.metadata),
                         },
                         tracker_key: "btn".to_string(),
                         raw_secret_url: None,
@@ -1292,6 +1293,7 @@ impl MultiLineAssembler {
             if sz > 0 {
                 p.size_bytes = sz;
             }
+            self.pending = Some(p);
             return emitted;
         }
 
@@ -1799,4 +1801,29 @@ pub fn parse_announce_body(
         is_freeleech,
         metadata: Some(metadata),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiline_assembler_emits_btn_block_without_unwraps() {
+        let mut assembler = MultiLineAssembler::new();
+        assert!(assembler
+            .feed_btn_block("BTN", "NOW BROADCASTING! [Show.S01E01.1080p.WEB-DL-NTb]")
+            .is_empty());
+        assert!(assembler.has_pending());
+        assert!(assembler
+            .feed_btn_block("BTN", "[ Title: Pilot ] [ Series: Show ]")
+            .is_empty());
+        assert!(assembler.has_pending());
+        let emitted = assembler.feed_btn_block(
+            "BTN",
+            "https://broadcasthe.net/torrents.php?action=download&id=987654",
+        );
+        assert_eq!(emitted.len(), 1);
+        assert!(!assembler.has_pending());
+        assert_eq!(emitted[0].announce.download_url, "irc://btn/torrent/987654");
+    }
 }

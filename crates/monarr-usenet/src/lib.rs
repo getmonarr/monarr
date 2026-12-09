@@ -9,6 +9,7 @@ use monarr_core::{
     TransferBackend, TransferBackendKind, TransferFile, TransferInfo, TransferSource,
     TransferState,
 };
+use monarr_db::Database;
 use nntp::{NntpClient, NntpError};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::{Reader, XmlVersion};
@@ -17,6 +18,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::fs::OpenOptions;
@@ -51,15 +53,30 @@ pub struct NzbDocument {
     pub total_bytes: u64,
 }
 
+pub const MAX_NZB_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_NZB_FILES: usize = 10_000;
 pub const MAX_NZB_SEGMENTS: usize = 250_000;
+pub const MAX_NZB_FIELD_BYTES: usize = 4 * 1024;
+pub const MAX_NZB_GROUPS_PER_FILE: usize = 64;
 
 pub fn parse_nzb_bytes(raw: &[u8]) -> Result<NzbDocument> {
+    if raw.len() > MAX_NZB_BYTES {
+        return Err(MonarrError::Parse(format!(
+            "NZB exceeds maximum raw size cap ({} > {MAX_NZB_BYTES} bytes)",
+            raw.len()
+        )));
+    }
     let xml = yenc::decode_utf8_or_latin1(raw);
     parse_nzb(&xml)
 }
 
 pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
+    if xml.len() > MAX_NZB_BYTES {
+        return Err(MonarrError::Parse(format!(
+            "NZB exceeds maximum raw size cap ({} > {MAX_NZB_BYTES} bytes)",
+            xml.len()
+        )));
+    }
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
@@ -93,8 +110,18 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
                                 String::from_utf8_lossy(attr.value.as_ref()).to_string()
                             });
                         if k == "subject" {
+                            if v.len() > MAX_NZB_FIELD_BYTES {
+                                return Err(MonarrError::Parse(format!(
+                                    "NZB file subject exceeds {MAX_NZB_FIELD_BYTES} byte cap"
+                                )));
+                            }
                             subject = v;
                         } else if k == "poster" {
+                            if v.len() > MAX_NZB_FIELD_BYTES {
+                                return Err(MonarrError::Parse(format!(
+                                    "NZB file poster exceeds {MAX_NZB_FIELD_BYTES} byte cap"
+                                )));
+                            }
                             poster = v;
                         }
                     }
@@ -135,9 +162,19 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
                 let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
                 if !text.is_empty() {
                     if cur_tag == "group" {
+                        if group_buf.len().saturating_add(text.len()) > MAX_NZB_FIELD_BYTES {
+                            return Err(MonarrError::Parse(format!(
+                                "NZB group name exceeds {MAX_NZB_FIELD_BYTES} byte cap"
+                            )));
+                        }
                         group_buf.push_str(&text);
                     } else if cur_tag == "segment" {
                         if let Some(ref mut s) = cur_seg {
+                            if s.message_id.len().saturating_add(text.len()) > MAX_NZB_FIELD_BYTES {
+                                return Err(MonarrError::Parse(format!(
+                                    "NZB segment message-id exceeds {MAX_NZB_FIELD_BYTES} byte cap"
+                                )));
+                            }
                             s.message_id.push_str(&text);
                         }
                     }
@@ -154,9 +191,21 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
                 };
                 if !resolved.is_empty() {
                     if cur_tag == "group" {
+                        if group_buf.len().saturating_add(resolved.len()) > MAX_NZB_FIELD_BYTES {
+                            return Err(MonarrError::Parse(format!(
+                                "NZB group name exceeds {MAX_NZB_FIELD_BYTES} byte cap"
+                            )));
+                        }
                         group_buf.push_str(&resolved);
                     } else if cur_tag == "segment" {
                         if let Some(ref mut s) = cur_seg {
+                            if s.message_id.len().saturating_add(resolved.len())
+                                > MAX_NZB_FIELD_BYTES
+                            {
+                                return Err(MonarrError::Parse(format!(
+                                    "NZB segment message-id exceeds {MAX_NZB_FIELD_BYTES} byte cap"
+                                )));
+                            }
                             s.message_id.push_str(&resolved);
                         }
                     }
@@ -168,6 +217,11 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
                     if let Some(ref mut f) = cur_file {
                         let g = group_buf.trim().to_string();
                         if !g.is_empty() {
+                            if f.groups.len() >= MAX_NZB_GROUPS_PER_FILE {
+                                return Err(MonarrError::Parse(format!(
+                                    "NZB file exceeds maximum group cap ({MAX_NZB_GROUPS_PER_FILE})"
+                                )));
+                            }
                             f.groups.push(g);
                         }
                     }
@@ -299,7 +353,24 @@ impl ServerPool {
     }
 }
 
-#[derive(Debug, Clone)]
+pub const USENET_JOBS_KV_KEY: &str = "usenet.jobs";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsenetEngineStatus {
+    pub maturity: String,
+    pub experimental: bool,
+    pub par2_repair: bool,
+    pub archive_extract: bool,
+    pub bandwidth_limit: bool,
+    pub persistence_enabled: bool,
+    pub configured_servers: usize,
+    pub total_jobs: usize,
+    pub queued_jobs: usize,
+    pub active_jobs: usize,
+    pub completed_jobs: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct FileState {
     sanitized_name: Option<String>,
     expected_size: u64,
@@ -308,6 +379,14 @@ struct FileState {
     completed_segments: usize,
     part_truncated: bool,
     finalized: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedUsenetJob {
+    info: TransferInfo,
+    doc: NzbDocument,
+    completed_segments: BTreeSet<(usize, usize)>,
+    file_states: Vec<FileState>,
 }
 
 struct JobRecord {
@@ -447,6 +526,9 @@ struct EngineInner {
     jobs: RwLock<BTreeMap<String, JobRecord>>,
     servers: Vec<Arc<ServerPool>>,
     wake: Notify,
+    db: RwLock<Option<Database>>,
+    jobs_loaded: AtomicBool,
+    persist_lock: Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -469,7 +551,142 @@ impl UsenetEngine {
                 jobs: RwLock::new(BTreeMap::new()),
                 servers,
                 wake: Notify::new(),
+                db: RwLock::new(None),
+                jobs_loaded: AtomicBool::new(false),
+                persist_lock: Mutex::new(()),
             }),
+        }
+    }
+
+    pub fn with_db(self, db: Database) -> Self {
+        if let Ok(mut guard) = self.inner.db.try_write() {
+            *guard = Some(db);
+        }
+        self.inner.jobs_loaded.store(false, AtomicOrdering::Release);
+        self
+    }
+
+    pub fn new_with_db(cfg: UsenetConfig, db: Database) -> Self {
+        Self::new(cfg).with_db(db)
+    }
+
+    pub async fn attach_db(&self, db: Database) -> Result<()> {
+        *self.inner.db.write().await = Some(db);
+        self.inner.jobs_loaded.store(false, AtomicOrdering::Release);
+        self.ensure_jobs_loaded().await
+    }
+
+    pub async fn reload_persisted_jobs(&self) -> Result<()> {
+        self.inner.jobs_loaded.store(false, AtomicOrdering::Release);
+        self.ensure_jobs_loaded().await
+    }
+
+    async fn ensure_jobs_loaded(&self) -> Result<()> {
+        if self.inner.jobs_loaded.load(AtomicOrdering::Acquire) {
+            return Ok(());
+        }
+        let _persist_guard = self.inner.persist_lock.lock().await;
+        if self.inner.jobs_loaded.load(AtomicOrdering::Acquire) {
+            return Ok(());
+        }
+        let db_opt = self.inner.db.read().await.clone();
+        if let Some(db) = db_opt {
+            if let Some(val) = db.get_kv(USENET_JOBS_KV_KEY).await? {
+                match serde_json::from_value::<Vec<PersistedUsenetJob>>(val) {
+                    Ok(rows) => {
+                        let mut wake_needed = false;
+                        let mut jobs = self.inner.jobs.write().await;
+                        for mut persisted in rows {
+                            if persisted.info.state == TransferState::Downloading {
+                                persisted.info.state = TransferState::Queued;
+                                persisted.info.download_rate_bps = 0;
+                            }
+                            if persisted.info.state == TransferState::Queued {
+                                wake_needed = true;
+                            }
+                            let id = persisted.info.id.clone();
+                            jobs.entry(id).or_insert_with(|| JobRecord {
+                                info: persisted.info,
+                                doc: persisted.doc,
+                                completed_segments: persisted.completed_segments,
+                                file_states: persisted.file_states,
+                                job_cancel: CancellationToken::new(),
+                                done_notify: Arc::new(Notify::new()),
+                                active: false,
+                            });
+                        }
+                        drop(jobs);
+                        if wake_needed {
+                            self.inner.wake.notify_one();
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "failed to deserialize persisted usenet.jobs; skipping reload");
+                    }
+                }
+            }
+        }
+        self.inner.jobs_loaded.store(true, AtomicOrdering::Release);
+        Ok(())
+    }
+
+    pub async fn status(&self) -> UsenetEngineStatus {
+        let _ = self.ensure_jobs_loaded().await;
+        let persistence_enabled = self.inner.db.read().await.is_some();
+        let jobs = self.inner.jobs.read().await;
+        let mut queued_jobs = 0usize;
+        let mut active_jobs = 0usize;
+        let mut completed_jobs = 0usize;
+        for rec in jobs.values() {
+            if rec.active || rec.info.state == TransferState::Downloading {
+                active_jobs += 1;
+            }
+            match rec.info.state {
+                TransferState::Queued => queued_jobs += 1,
+                TransferState::Completed => completed_jobs += 1,
+                _ => {}
+            }
+        }
+        UsenetEngineStatus {
+            maturity: "experimental".to_string(),
+            experimental: true,
+            par2_repair: false,
+            archive_extract: false,
+            bandwidth_limit: false,
+            persistence_enabled,
+            configured_servers: self.inner.servers.len(),
+            total_jobs: jobs.len(),
+            queued_jobs,
+            active_jobs,
+            completed_jobs,
+        }
+    }
+}
+
+async fn persist_jobs(inner: &EngineInner) {
+    let Some(db) = inner.db.read().await.clone() else {
+        return;
+    };
+    let _persist_guard = inner.persist_lock.lock().await;
+    let snapshot: Vec<PersistedUsenetJob> = {
+        let jobs = inner.jobs.read().await;
+        jobs.values()
+            .map(|rec| PersistedUsenetJob {
+                info: rec.info.clone(),
+                doc: rec.doc.clone(),
+                completed_segments: rec.completed_segments.clone(),
+                file_states: rec.file_states.clone(),
+            })
+            .collect()
+    };
+    match serde_json::to_value(&snapshot) {
+        Ok(val) => {
+            if let Err(e) = db.set_kv(USENET_JOBS_KV_KEY, &val).await {
+                warn!(error = %e, "failed to persist usenet.jobs to kv_settings");
+            }
+        }
+        Err(e) => {
+            warn!(error = %e, "failed to serialize usenet.jobs");
         }
     }
 }
@@ -485,6 +702,7 @@ impl TransferBackend for UsenetEngine {
     }
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+        self.ensure_jobs_loaded().await?;
         Ok(self
             .inner
             .jobs
@@ -496,6 +714,7 @@ impl TransferBackend for UsenetEngine {
     }
 
     async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+        self.ensure_jobs_loaded().await?;
         Ok(self
             .inner
             .jobs
@@ -506,6 +725,7 @@ impl TransferBackend for UsenetEngine {
     }
 
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
+        self.ensure_jobs_loaded().await?;
         let TransferSource::NzbBytes(raw) = req.source else {
             return Err(MonarrError::Transfer {
                 backend: "usenet".into(),
@@ -582,6 +802,7 @@ impl TransferBackend for UsenetEngine {
             seeding_time_limit_mins: req.seeding_time_limit_mins,
             inactive_seeding_time_limit_mins: None,
             client_state: None,
+            ..TransferInfo::default()
         };
 
         let record = JobRecord {
@@ -595,6 +816,7 @@ impl TransferBackend for UsenetEngine {
         };
 
         self.inner.jobs.write().await.insert(id, record);
+        persist_jobs(&self.inner).await;
         if !req.paused {
             self.inner.wake.notify_one();
         }
@@ -607,32 +829,52 @@ impl TransferBackend for UsenetEngine {
         action: TransferAction,
         delete_policy: DeletePolicy,
     ) -> Result<()> {
+        if action == TransferAction::Recheck {
+            return Err(MonarrError::Policy(
+                "usenet Recheck unsupported without PAR2".into(),
+            ));
+        }
+        self.ensure_jobs_loaded().await?;
         match action {
             TransferAction::Pause => {
-                let mut guard = self.inner.jobs.write().await;
-                if let Some(j) = guard.get_mut(info_hash) {
-                    j.job_cancel.cancel();
-                    if !matches!(
-                        j.info.state,
-                        TransferState::Completed | TransferState::Error
-                    ) {
-                        j.info.state = TransferState::Paused;
-                        j.info.download_rate_bps = 0;
+                let mut changed = false;
+                {
+                    let mut guard = self.inner.jobs.write().await;
+                    if let Some(j) = guard.get_mut(info_hash) {
+                        j.job_cancel.cancel();
+                        if !matches!(
+                            j.info.state,
+                            TransferState::Completed | TransferState::Error
+                        ) {
+                            j.info.state = TransferState::Paused;
+                            j.info.download_rate_bps = 0;
+                            changed = true;
+                        }
                     }
+                }
+                if changed {
+                    persist_jobs(&self.inner).await;
                 }
             }
             TransferAction::Resume => {
-                let mut guard = self.inner.jobs.write().await;
-                if let Some(j) = guard.get_mut(info_hash) {
-                    if matches!(j.info.state, TransferState::Paused | TransferState::Error) {
-                        j.job_cancel = CancellationToken::new();
-                        j.info.state = TransferState::Queued;
-                        j.info.tracker_status = Some("queued".into());
-                        self.inner.wake.notify_one();
+                let mut changed = false;
+                {
+                    let mut guard = self.inner.jobs.write().await;
+                    if let Some(j) = guard.get_mut(info_hash) {
+                        if matches!(j.info.state, TransferState::Paused | TransferState::Error) {
+                            j.job_cancel = CancellationToken::new();
+                            j.info.state = TransferState::Queued;
+                            j.info.tracker_status = Some("queued".into());
+                            changed = true;
+                        }
                     }
                 }
+                if changed {
+                    persist_jobs(&self.inner).await;
+                    self.inner.wake.notify_one();
+                }
             }
-            TransferAction::Recheck => {}
+            TransferAction::Recheck => unreachable!(),
             TransferAction::Remove => {
                 let removed = {
                     let mut guard = self.inner.jobs.write().await;
@@ -651,6 +893,7 @@ impl TransferBackend for UsenetEngine {
                         .await;
                     }
                     cleanup_job_files(&rec.tracked_paths(), delete_policy).await;
+                    persist_jobs(&self.inner).await;
                 }
             }
         }
@@ -673,10 +916,13 @@ impl Module for UsenetEngine {
     }
 
     fn description(&self) -> &'static str {
-        "NNTP/NZB parser, pure-Rust yEnc decoder, and Usenet download queue"
+        "Experimental NNTP/NZB parser, pure-Rust yEnc decoder, and Usenet download queue (PAR2 repair, archive extraction, and bandwidth limiting unsupported)"
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
+        if let Err(e) = self.ensure_jobs_loaded().await {
+            warn!(error = %e, "failed to reload persisted usenet jobs on startup");
+        }
         debug!(servers = self.inner.servers.len(), "usenet module active");
         let mut workers = JoinSet::new();
 
@@ -716,12 +962,17 @@ impl UsenetEngine {
             items
         };
 
-        for (job_id, job_cancel) in to_spawn {
+        for (job_id, job_cancel) in &to_spawn {
             let inner = Arc::clone(&self.inner);
             let mod_cancel = module_cancel.clone();
+            let jid = job_id.clone();
+            let jcan = job_cancel.clone();
             workers.spawn(async move {
-                run_download_job(inner, job_id, job_cancel, mod_cancel).await;
+                run_download_job(inner, jid, jcan, mod_cancel).await;
             });
+        }
+        if !to_spawn.is_empty() {
+            persist_jobs(&self.inner).await;
         }
     }
 }
@@ -785,6 +1036,7 @@ async fn run_download_job(
     if let Some(notify) = done_notify {
         notify.notify_waiters();
     }
+    persist_jobs(&inner).await;
     if rewake {
         inner.wake.notify_one();
     }
@@ -983,6 +1235,7 @@ async fn execute_download_job(
                 rec.rebuild_transfer_files();
             }
         }
+        persist_jobs(inner).await;
     }
 
     if cancel.is_cancelled() {
@@ -1346,6 +1599,7 @@ mod tests {
                 initial_file_priorities: None,
                 ratio_limit: None,
                 seeding_time_limit_mins: None,
+                ..AddTransferRequest::from_source(TransferSource::NzbBytes(Vec::new()))
             })
             .await
             .unwrap();
@@ -1437,6 +1691,7 @@ mod tests {
                 initial_file_priorities: None,
                 ratio_limit: None,
                 seeding_time_limit_mins: None,
+                ..AddTransferRequest::from_source(TransferSource::NzbBytes(Vec::new()))
             })
             .await
             .unwrap();
@@ -1513,6 +1768,7 @@ mod tests {
                 initial_file_priorities: None,
                 ratio_limit: None,
                 seeding_time_limit_mins: None,
+                ..AddTransferRequest::from_source(TransferSource::NzbBytes(Vec::new()))
             })
             .await
             .unwrap();
@@ -1541,6 +1797,7 @@ mod tests {
                 initial_file_priorities: None,
                 ratio_limit: None,
                 seeding_time_limit_mins: None,
+                ..AddTransferRequest::from_source(TransferSource::NzbBytes(Vec::new()))
             })
             .await
             .unwrap();
@@ -1670,6 +1927,7 @@ mod tests {
                 initial_file_priorities: None,
                 ratio_limit: None,
                 seeding_time_limit_mins: None,
+                ..AddTransferRequest::from_source(TransferSource::NzbBytes(Vec::new()))
             })
             .await
             .unwrap();
@@ -1844,6 +2102,7 @@ mod tests {
                 initial_file_priorities: None,
                 ratio_limit: None,
                 seeding_time_limit_mins: None,
+                ..AddTransferRequest::from_source(TransferSource::NzbBytes(Vec::new()))
             })
             .await
             .unwrap();
@@ -2012,6 +2271,7 @@ mod tests {
                 initial_file_priorities: None,
                 ratio_limit: None,
                 seeding_time_limit_mins: None,
+                ..AddTransferRequest::from_source(TransferSource::NzbBytes(Vec::new()))
             })
             .await
             .unwrap();
@@ -2062,6 +2322,7 @@ mod tests {
                 initial_file_priorities: None,
                 ratio_limit: None,
                 seeding_time_limit_mins: None,
+                ..AddTransferRequest::from_source(TransferSource::NzbBytes(Vec::new()))
             })
             .await
             .unwrap();
@@ -2148,6 +2409,7 @@ mod tests {
                     initial_file_priorities: None,
                     ratio_limit: None,
                     seeding_time_limit_mins: None,
+                    ..AddTransferRequest::from_source(TransferSource::NzbBytes(Vec::new()))
                 })
                 .await
                 .unwrap_err();
@@ -2174,6 +2436,7 @@ mod tests {
                 initial_file_priorities: None,
                 ratio_limit: None,
                 seeding_time_limit_mins: None,
+                ..AddTransferRequest::from_source(TransferSource::NzbBytes(Vec::new()))
             })
             .await
             .unwrap();
@@ -2225,5 +2488,201 @@ mod tests {
 
         stop1.cancel();
         stop2.cancel();
+    }
+
+    #[tokio::test]
+    async fn usenet_jobs_persist_and_reload_across_restart_and_recheck_returns_policy_err() {
+        let dir = tempdir().unwrap();
+        let db_dir = tempdir().unwrap();
+        let db_path = db_dir.path().join("monarr.db");
+
+        let data = b"FIRST_PART_DATA_SECOND_PART_DATA";
+        let split = 16usize;
+        let p1 = make_yenc_part("resume.bin", data.len(), 1, 2, 1, &data[..split]);
+        let p2 = make_yenc_part("resume.bin", data.len(), 2, 2, split + 1, &data[split..]);
+
+        // Server 1 has ONLY p1@test so p2@test fails with 430 after p1 completes and persists.
+        let mut arts1 = HashMap::new();
+        arts1.insert("p1@test".to_string(), p1);
+        let (port1, calls1, _, stop1) = spawn_mock_nntp_server(arts1, None).await;
+
+        let cfg1 = UsenetConfig {
+            servers: vec![NntpServerConfig {
+                name: "s1".into(),
+                host: "127.0.0.1".into(),
+                port: port1,
+                use_tls: false,
+                username: None,
+                password: None,
+                connections: 1,
+                priority: 0,
+            }],
+            download_dir: dir.path().to_path_buf(),
+            verify_par2: false,
+        };
+
+        let db1 = Database::open(&db_path).unwrap();
+        let engine1 = UsenetEngine::new(cfg1).with_db(db1.clone());
+
+        let status = engine1.status().await;
+        assert_eq!(status.maturity, "experimental");
+        assert!(status.experimental);
+        assert!(!status.par2_repair);
+        assert!(!status.archive_extract);
+        assert!(!status.bandwidth_limit);
+        assert!(status.persistence_enabled);
+
+        let nzb = make_nzb(
+            "Resume Test",
+            &[(1, split, "p1@test"), (2, data.len() - split, "p2@test")],
+        );
+        let added = engine1
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::NzbBytes(nzb),
+                save_path: None,
+                category: Some("tv".into()),
+                tags: vec!["usenet".into()],
+                paused: false,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+                ..AddTransferRequest::from_source(TransferSource::NzbBytes(Vec::new()))
+            })
+            .await
+            .unwrap();
+
+        let recheck_err = engine1
+            .control_transfer(
+                &added.id,
+                TransferAction::Recheck,
+                DeletePolicy::TorrentOnly,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(recheck_err, MonarrError::Policy(ref m) if m == "usenet Recheck unsupported without PAR2"),
+            "unexpected Recheck error: {recheck_err:?}"
+        );
+
+        let mod_cancel1 = CancellationToken::new();
+        let eng1_run = engine1.clone();
+        let run_tok1 = mod_cancel1.clone();
+        let h1 = tokio::spawn(async move { eng1_run.run(run_tok1).await });
+
+        let err_state = wait_for_state(&engine1, &added.id, TransferState::Error).await;
+        assert_eq!(err_state.downloaded_bytes, split as u64);
+        assert_eq!(calls1.load(Ordering::SeqCst), 2);
+        mod_cancel1.cancel();
+        let _ = h1.await;
+        stop1.cancel();
+        drop(engine1);
+        drop(db1);
+
+        // Restart: reopen DB and attach to a fresh UsenetEngine backed by Server 2 which ONLY has p2@test!
+        let mut arts2 = HashMap::new();
+        arts2.insert("p2@test".to_string(), p2);
+        let (port2, calls2, _, stop2) = spawn_mock_nntp_server(arts2, None).await;
+
+        let cfg2 = UsenetConfig {
+            servers: vec![NntpServerConfig {
+                name: "s2".into(),
+                host: "127.0.0.1".into(),
+                port: port2,
+                use_tls: false,
+                username: None,
+                password: None,
+                connections: 1,
+                priority: 0,
+            }],
+            download_dir: dir.path().to_path_buf(),
+            verify_par2: false,
+        };
+        let db2 = Database::open(&db_path).unwrap();
+        let engine2 = UsenetEngine::new(cfg2);
+        engine2.attach_db(db2).await.unwrap();
+
+        let reloaded = engine2.get_transfer(&added.id).await.unwrap().unwrap();
+        assert_eq!(reloaded.state, TransferState::Error);
+        assert_eq!(reloaded.downloaded_bytes, split as u64);
+
+        engine2
+            .control_transfer(&added.id, TransferAction::Resume, DeletePolicy::TorrentOnly)
+            .await
+            .unwrap();
+
+        let mod_cancel2 = CancellationToken::new();
+        let eng2_run = engine2.clone();
+        let run_tok2 = mod_cancel2.clone();
+        let h2 = tokio::spawn(async move { eng2_run.run(run_tok2).await });
+
+        let done = wait_for_state(&engine2, &added.id, TransferState::Completed).await;
+        assert_eq!(done.progress, 1.0);
+        // Only p2@test was fetched on server 2 (p1@test came from persisted completed_segments)!
+        assert_eq!(calls2.load(Ordering::SeqCst), 1);
+        let on_disk = tokio::fs::read(dir.path().join("resume.bin"))
+            .await
+            .unwrap();
+        assert_eq!(on_disk, data);
+
+        mod_cancel2.cancel();
+        let _ = h2.await;
+        stop2.cancel();
+    }
+
+    #[test]
+    fn parse_nzb_enforces_raw_size_and_field_length_caps() {
+        // 1. Raw NZB exceeding MAX_NZB_BYTES is rejected before XML parsing.
+        let oversized = vec![b' '; MAX_NZB_BYTES + 1];
+        let err_raw = parse_nzb_bytes(&oversized).unwrap_err();
+        assert!(
+            err_raw.to_string().contains("raw size cap"),
+            "got {err_raw}"
+        );
+
+        // 2. Oversized subject rejected.
+        let big_subject = "A".repeat(MAX_NZB_FIELD_BYTES + 1);
+        let nzb_sub = format!(
+            r#"<nzb><file poster="u@test" subject="{big_subject}"><segments><segment bytes="10" number="1">m1@test</segment></segments></file></nzb>"#
+        );
+        assert!(parse_nzb(&nzb_sub)
+            .unwrap_err()
+            .to_string()
+            .contains("subject"));
+
+        // 3. Oversized poster rejected.
+        let big_poster = "p".repeat(MAX_NZB_FIELD_BYTES + 1);
+        let nzb_poster = format!(
+            r#"<nzb><file poster="{big_poster}" subject="ok.bin"><segments><segment bytes="10" number="1">m1@test</segment></segments></file></nzb>"#
+        );
+        assert!(parse_nzb(&nzb_poster)
+            .unwrap_err()
+            .to_string()
+            .contains("poster"));
+
+        // 4. Oversized group rejected.
+        let big_group = "g".repeat(MAX_NZB_FIELD_BYTES + 1);
+        let nzb_group = format!(
+            r#"<nzb><file poster="u@test" subject="ok.bin"><groups><group>{big_group}</group></groups><segments><segment bytes="10" number="1">m1@test</segment></segments></file></nzb>"#
+        );
+        assert!(parse_nzb(&nzb_group)
+            .unwrap_err()
+            .to_string()
+            .contains("group"));
+
+        // 5. Oversized segment message-id rejected.
+        let big_mid = "m".repeat(MAX_NZB_FIELD_BYTES + 1);
+        let nzb_mid = format!(
+            r#"<nzb><file poster="u@test" subject="ok.bin"><segments><segment bytes="10" number="1">{big_mid}</segment></segments></file></nzb>"#
+        );
+        assert!(parse_nzb(&nzb_mid)
+            .unwrap_err()
+            .to_string()
+            .contains("message-id"));
     }
 }

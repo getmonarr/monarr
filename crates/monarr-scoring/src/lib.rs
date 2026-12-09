@@ -15,9 +15,10 @@ pub use btn_taxonomy::{
 };
 
 pub use custom_formats::{
-    calculate_matching_custom_formats, custom_format_names_for_renaming, regex_cache_len,
-    CanonicalCustomFormat, CustomFormat, CustomFormatInput, CustomFormatSpecKind,
-    CustomFormatSpecification, MAX_REGEX_CACHE_ENTRIES, MAX_REGEX_COMPILED_SIZE_BYTES,
+    calculate_matching_custom_formats, custom_format_names_for_renaming,
+    fancy_regex_backtrack_exceeded_count, regex_cache_len, CanonicalCustomFormat, CustomFormat,
+    CustomFormatInput, CustomFormatSpecKind, CustomFormatSpecification,
+    MAX_FANCY_REGEX_BACKTRACK_LIMIT, MAX_REGEX_CACHE_ENTRIES, MAX_REGEX_COMPILED_SIZE_BYTES,
     MAX_REGEX_PATTERN_BYTES,
 };
 pub use decision::{

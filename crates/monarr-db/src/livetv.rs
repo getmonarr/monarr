@@ -23,7 +23,7 @@ static CLIENT_TOKEN_TOUCH_CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = Onc
 
 /// Deterministically derive the 32-byte Live TV pepper from `SecretVault` via
 /// `HKDF-SHA256` (`info = "monarr-livetv-pepper-v1"`).
-pub fn derive_livetv_pepper(vault_key: &VaultKey) -> [u8; 32] {
+pub fn derive_livetv_pepper(vault_key: &VaultKey) -> monarr_core::Zeroizing<[u8; 32]> {
     vault_key.derive_subkey(LIVETV_PEPPER_INFO)
 }
 
@@ -1420,7 +1420,7 @@ impl Database {
         }
         for chunk in rows.chunks(EPG_UPSERT_CHUNK_SIZE) {
             let chunk = chunk.to_vec();
-            self.with_conn(move |conn| {
+            self.with_conn_background(move |conn| {
                 let tx = conn
                     .unchecked_transaction()
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -2042,7 +2042,7 @@ impl Database {
         for chunk in channels.chunks(EPG_UPSERT_CHUNK_SIZE) {
             let chunk = chunk.to_vec();
             let count = self
-                .with_conn(move |conn| {
+                .with_conn_background(move |conn| {
                     let tx = conn
                         .unchecked_transaction()
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -2142,7 +2142,7 @@ impl Database {
         for chunk in programmes.chunks(EPG_UPSERT_CHUNK_SIZE) {
             let chunk = chunk.to_vec();
             let count = self
-                .with_conn(move |conn| {
+                .with_conn_background(move |conn| {
                     let tx = conn
                         .transaction()
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -2202,7 +2202,7 @@ impl Database {
         let mut total_deleted = 0usize;
         loop {
             let deleted = self
-                .with_conn(move |conn| {
+                .with_conn_background(move |conn| {
                     let n = conn
                         .execute(
                             "DELETE FROM livetv_epg_programmes
@@ -2679,6 +2679,32 @@ impl Database {
         .await
     }
 
+    pub async fn get_livetv_vod_mapping_by_external_id(
+        &self,
+        vod_kind: &str,
+        external_id: &str,
+    ) -> Result<Option<LiveTvVodMappingRow>> {
+        let vod_kind = vod_kind.to_string();
+        let external_id = external_id.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT id, source_id, stream_id, vod_kind, external_id, title, year, tmdb_id,
+                            catalog_item_id, category_name, container_ext, metadata_json, enabled,
+                            created_at, updated_at
+                     FROM livetv_vod_mappings
+                     WHERE vod_kind = ?1 AND external_id = ?2 AND enabled = 1
+                     ORDER BY title COLLATE NOCASE ASC, id ASC
+                     LIMIT 1",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            stmt.query_row(params![vod_kind, external_id], map_vod_mapping)
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
     pub async fn upsert_livetv_vod_mappings_batch(
         &self,
         mappings: &[LiveTvVodMappingRow],
@@ -2690,7 +2716,7 @@ impl Database {
         for chunk in mappings.chunks(EPG_UPSERT_CHUNK_SIZE) {
             let chunk = chunk.to_vec();
             let count = self
-                .with_conn(move |conn| {
+                .with_conn_background(move |conn| {
                     let tx = conn
                         .transaction()
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -3164,5 +3190,94 @@ mod tests {
         // Pepper derivation is deterministic.
         let v = VaultKey::from_raw_key([0x77; 32]);
         assert_eq!(derive_livetv_pepper(&v), derive_livetv_pepper(&v));
+    }
+
+    #[tokio::test]
+    async fn get_livetv_vod_mapping_by_external_id_returns_enabled_match() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        db.upsert_livetv_source(&LiveTvSourceRow {
+            id: "src-vod".into(),
+            name: "VOD Source".into(),
+            kind: "xtream".into(),
+            enabled: true,
+            priority: 1,
+            host_hint: None,
+            vault_secret_key: None,
+            user_agent: None,
+            max_connections: 1,
+            allow_private_ip: false,
+            refresh_interval_secs: 3600,
+            filter_groups_json: "[]".into(),
+            max_streams_cap: 1000,
+            account_status: None,
+            account_expires_at: None,
+            upstream_max_conns: None,
+            last_sync_at: None,
+            last_sync_streams: 0,
+            last_error: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .await
+        .unwrap();
+
+        db.upsert_livetv_vod_mappings_batch(&[
+            LiveTvVodMappingRow {
+                id: "vod-505".into(),
+                source_id: "src-vod".into(),
+                stream_id: None,
+                vod_kind: "movie".into(),
+                external_id: "505".into(),
+                title: "Enabled Movie".into(),
+                year: Some(2024),
+                tmdb_id: Some(12345),
+                catalog_item_id: None,
+                category_name: Some("Action".into()),
+                container_ext: Some("mp4".into()),
+                metadata_json: "{}".into(),
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            LiveTvVodMappingRow {
+                id: "vod-506".into(),
+                source_id: "src-vod".into(),
+                stream_id: None,
+                vod_kind: "movie".into(),
+                external_id: "506".into(),
+                title: "Disabled Movie".into(),
+                year: Some(2023),
+                tmdb_id: None,
+                catalog_item_id: None,
+                category_name: None,
+                container_ext: Some("mkv".into()),
+                metadata_json: "{}".into(),
+                enabled: false,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        ])
+        .await
+        .unwrap();
+
+        let hit = db
+            .get_livetv_vod_mapping_by_external_id("movie", "505")
+            .await
+            .unwrap()
+            .expect("enabled VOD mapping must resolve");
+        assert_eq!(hit.id, "vod-505");
+        assert_eq!(hit.title, "Enabled Movie");
+
+        assert!(db
+            .get_livetv_vod_mapping_by_external_id("series", "505")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .get_livetv_vod_mapping_by_external_id("movie", "506")
+            .await
+            .unwrap()
+            .is_none());
     }
 }

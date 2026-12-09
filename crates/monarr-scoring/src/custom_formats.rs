@@ -7,6 +7,7 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{LazyLock, Mutex};
 
 /// Upstream Sonarr v4 & Radarr v5 Custom Format specification kinds.
@@ -184,6 +185,14 @@ fn eval_language_spec(
 pub const MAX_REGEX_CACHE_ENTRIES: usize = 512;
 pub const MAX_REGEX_PATTERN_BYTES: usize = 4096;
 pub const MAX_REGEX_COMPILED_SIZE_BYTES: usize = 256 * 1024;
+pub const MAX_FANCY_REGEX_BACKTRACK_LIMIT: usize = 10_000;
+
+static FANCY_REGEX_BACKTRACK_EXCEEDED_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Return how many times `fancy_regex` aborted due to exceeding `MAX_FANCY_REGEX_BACKTRACK_LIMIT`.
+pub fn fancy_regex_backtrack_exceeded_count() -> u64 {
+    FANCY_REGEX_BACKTRACK_EXCEEDED_COUNT.load(AtomicOrdering::Relaxed)
+}
 
 #[derive(Clone)]
 enum CiRegex {
@@ -259,8 +268,16 @@ fn compile_ci_regex_checked(pat: &str) -> Result<CiRegex, String> {
         .map(CiRegex::Standard)
         .ok()
         .or_else(|| {
-            fancy_regex::Regex::new(&normalized)
-                .or_else(|_| fancy_regex::Regex::new(pat))
+            fancy_regex::RegexBuilder::new(&normalized)
+                .backtrack_limit(MAX_FANCY_REGEX_BACKTRACK_LIMIT)
+                .delegate_size_limit(MAX_REGEX_COMPILED_SIZE_BYTES)
+                .build()
+                .or_else(|_| {
+                    fancy_regex::RegexBuilder::new(pat)
+                        .backtrack_limit(MAX_FANCY_REGEX_BACKTRACK_LIMIT)
+                        .delegate_size_limit(MAX_REGEX_COMPILED_SIZE_BYTES)
+                        .build()
+                })
                 .map(|r| CiRegex::Fancy(std::sync::Arc::new(r)))
                 .ok()
         });
@@ -277,7 +294,21 @@ fn compile_ci_regex(pat: &str) -> Option<CiRegex> {
 fn ci_regex_is_match(pat: &str, text: &str) -> bool {
     match compile_ci_regex(pat) {
         Some(CiRegex::Standard(re)) => re.is_match(text),
-        Some(CiRegex::Fancy(re)) => re.is_match(text).unwrap_or(false),
+        Some(CiRegex::Fancy(re)) => match re.is_match(text) {
+            Ok(matched) => matched,
+            Err(fancy_regex::Error::RuntimeError(
+                fancy_regex::RuntimeError::BacktrackLimitExceeded,
+            )) => {
+                FANCY_REGEX_BACKTRACK_EXCEEDED_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+                tracing::warn!(
+                    backtrack_limit = MAX_FANCY_REGEX_BACKTRACK_LIMIT,
+                    pattern = pat,
+                    "monarr-scoring: fancy_regex exceeded backtrack_limit"
+                );
+                false
+            }
+            Err(_) => false,
+        },
         None => false,
     }
 }
@@ -1188,5 +1219,27 @@ mod tests {
             assert!(ci_regex_is_match(&pat, &format!("release_{pat}_test")));
         }
         assert!(regex_cache_len() <= MAX_REGEX_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn fancy_regex_evil_backtracking_pattern_bounded_under_50ms() {
+        // Lookahead forces compilation via fancy_regex while nested quantifiers trigger
+        // catastrophic backtracking on an unmatched string.
+        let evil_pattern = r"^(a+)+(?=[!])";
+        let input = "a".repeat(48);
+        let before_count = fancy_regex_backtrack_exceeded_count();
+        let started = std::time::Instant::now();
+        let matched = ci_regex_is_match(evil_pattern, &input);
+        let elapsed = started.elapsed();
+
+        assert!(!matched);
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "fancy_regex ReDoS guard took {elapsed:?} (expected < 50ms)"
+        );
+        assert!(
+            fancy_regex_backtrack_exceeded_count() > before_count,
+            "expected BacktrackLimitExceeded counter to increment"
+        );
     }
 }

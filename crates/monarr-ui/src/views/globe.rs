@@ -1,14 +1,33 @@
-use crate::api::{globe_mount, globe_pause};
+use crate::api::{fetch_qbit_instances, globe_mount, globe_pause, s_field};
+use crate::components::dom;
 use crate::state::AppState;
 use leptos::prelude::*;
 
-#[component]
-pub fn GlobeView() -> impl IntoView {
+#[inline(never)]
+fn globe_backend_btn(key: String, lbl: String) -> AnyView {
+    let kc = key.clone();
+    view! {
+        <button class="globe-seg-btn" type="button" role="tab" aria-selected="false" data-gbackend=key>
+            <span class="globe-dot"></span><span>{lbl}</span><span class="globe-seg-count" data-gcount=kc>"0"</span>
+        </button>
+    }
+    .into_any()
+}
+
+#[inline(never)]
+pub fn globe_view() -> AnyView {
     let app = expect_context::<AppState>();
+
+    Effect::new(move |_| {
+        if app.qbit_instances.get_untracked().is_empty() {
+            fetch_qbit_instances(app);
+        }
+    });
 
     Effect::new(move |_| {
         let hash = app.globe_hash_filter.get();
         let backend = app.globe_backend_filter.get();
+        let _inst_cnt = app.qbit_instances.with(Vec::len);
         let incog = app.incognito.get_untracked();
         // Mount on next microtask so DOM nodes exist in document.
         let cb = wasm_bindgen::closure::Closure::once(move || {
@@ -38,7 +57,7 @@ pub fn GlobeView() -> impl IntoView {
             <section id="tab-globe" class="globe-section" aria-label="Swarm Globe">
                 <div id="globe-stage" class="globe-stage">
                     <canvas id="globe-canvas"></canvas>
-                    <canvas id="globe-2d-canvas" style="display:none;"></canvas>
+                    <canvas id="globe-2d-canvas" class="hidden"></canvas>
                     <canvas id="globe-label-canvas"></canvas>
                     <div id="globe-a11y-live" class="sr-only" aria-live="polite"></div>
                     <div id="globe-tooltip" class="globe-tooltip hidden"></div>
@@ -54,12 +73,26 @@ pub fn GlobeView() -> impl IntoView {
                                     <button class="globe-seg-btn active" type="button" role="tab" aria-selected="true" data-gbackend="all">
                                         <span class="globe-dot ok"></span><span>"All"</span><span class="globe-seg-count" data-gcount="all">"0"</span>
                                     </button>
-                                    <button class="globe-seg-btn" type="button" role="tab" aria-selected="false" data-gbackend="qbittorrent">
-                                        <span class="globe-dot"></span><span>"qBittorrent"</span><span class="globe-seg-count" data-gcount="qbittorrent">"0"</span>
-                                    </button>
-                                    <button class="globe-seg-btn" type="button" role="tab" aria-selected="false" data-gbackend="native_bt">
-                                        <span class="globe-dot"></span><span>"Monarr BT"</span><span class="globe-seg-count" data-gcount="native_bt">"0"</span>
-                                    </button>
+                                    {dom::dyn_v_boxed(Box::new(move || {
+                                        let insts = app.qbit_instances.get();
+                                        let btns: Vec<AnyView> = if insts.len() > 1 {
+                                            insts
+                                                .iter()
+                                                .filter_map(|i| {
+                                                    let id = s_field(i, &["instance_id"]).to_string();
+                                                    if id.is_empty() {
+                                                        return None;
+                                                    }
+                                                    let name = s_field(i, &["display_name"]);
+                                                    let lbl = if name.is_empty() { id.clone() } else { name.to_string() };
+                                                    Some(globe_backend_btn(id, lbl))
+                                                })
+                                                .collect()
+                                        } else {
+                                            vec![globe_backend_btn("qbittorrent".to_string(), "qBittorrent".to_string())]
+                                        };
+                                        btns.into_any()
+                                    }))}
                                 </div>
                             </div>
 
@@ -121,62 +154,62 @@ pub fn GlobeView() -> impl IntoView {
 
                     <div id="globe-leaderboard" class="globe-leaderboard hidden">
                         <div class="globe-lb-head">"Top Sources (Inbound)"</div>
-                        <div id="globe-top-sources" class="stack" style="gap:3px;margin-bottom:10px;"></div>
+                        <div id="globe-top-sources" class="stack g-3 mb-10"></div>
                         <div class="globe-lb-head is-out">"Top Destinations (Outbound)"</div>
-                        <div id="globe-top-dests" class="stack" style="gap:3px;"></div>
+                        <div id="globe-top-dests" class="stack g-3"></div>
                     </div>
 
                     <aside id="globe-inspector" class="globe-drawer hidden" aria-label="Peer Inspector">
-                        <div class="row" style="margin-bottom:4px;">
-                            <strong id="globe-insp-title" style="font-size:14px;">"Peer"</strong>
+                        <div class="row mb-4">
+                            <strong id="globe-insp-title" class="fs-14">"Peer"</strong>
                             <button class="btn xs" type="button" data-gaction="clearSelection">"Close"</button>
                         </div>
-                        <div id="globe-insp-sub" class="field-hint" style="margin-bottom:10px;"></div>
-                        <div id="globe-insp-body" class="stack" style="gap:6px;"></div>
+                        <div id="globe-insp-sub" class="field-hint mb-10"></div>
+                        <div id="globe-insp-body" class="stack g-6"></div>
                     </aside>
 
                     <div id="globe-settings-popover" class="globe-popover hidden" role="dialog" aria-label="Globe Setup and Layers">
-                        <div class="row" style="margin-bottom:10px;">
-                            <strong style="font-size:14px;">"Swarm Globe Setup"</strong>
+                        <div class="row mb-10">
+                            <strong class="fs-14">"Swarm Globe Setup"</strong>
                             <button class="btn xs" type="button" data-gaction="toggleSettings">"Close"</button>
                         </div>
-                        <div class="subbox stack" style="gap:8px;margin-bottom:10px;">
-                            <div style="font-weight:600;font-size:12.5px;">"Offline City/District Atlas (Zero Peer Leaks)"</div>
+                        <div class="subbox stack g-8 mb-10">
+                            <div class="fw-600 fs-125">"Offline City/District Atlas (Zero Peer Leaks)"</div>
                             <div id="globe-atlas-status" class="field-hint">"Checking status..."</div>
-                            <div id="globe-atlas-install-wrap" class="stack" style="gap:6px;">
+                            <div id="globe-atlas-install-wrap" class="stack g-6">
                                 <button id="globe-atlas-dl-btn" class="btn sm primary" type="button" data-gaction="downloadAtlas">"Download Free City Atlas (DB-IP Lite)"</button>
                             </div>
                             <div id="globe-asn-status" class="field-hint"></div>
-                            <div id="globe-asn-install-wrap" class="stack" style="gap:6px;">
+                            <div id="globe-asn-install-wrap" class="stack g-6">
                                 <button id="globe-asn-dl-btn" class="btn sm" type="button" data-gaction="downloadAsnAtlas">"Download Free ASN/ISP Atlas"</button>
                             </div>
                         </div>
-                        <div class="subbox stack" style="gap:8px;margin-bottom:10px;">
+                        <div class="subbox stack g-8 mb-10">
                             <div class="row">
-                                <span style="font-weight:600;font-size:12.5px;">"Custom Location Override"</span>
-                                <div class="flex" style="gap:4px;">
+                                <span class="fw-600 fs-125">"Custom Location Override"</span>
+                                <div class="flex g-4">
                                     <button id="globe-reset-wan-btn" class="btn xs" type="button" data-gaction="resetHomeWan">"Use WAN"</button>
                                     <button id="globe-droppin-btn" class="btn xs" type="button" data-gaction="startDropPin">"Click Globe"</button>
                                 </div>
                             </div>
                             <div class="globe-search-wrap">
-                                <div class="flex" style="gap:6px;">
-                                    <input id="globe-home-search" class="sensitive-text" type="search" placeholder="Search city, state, ZIP, or country..." autocomplete="off" style="flex:1;" />
+                                <div class="flex g-6">
+                                    <input id="globe-home-search" class="sensitive-text f-1" type="search" placeholder="Search city, state, ZIP, or country..." autocomplete="off" />
                                     <button id="globe-home-search-btn" class="btn xs" type="button" data-gaction="searchHomeLocation">"Search"</button>
                                 </div>
                                 <div id="globe-home-search-results" class="globe-search-results hidden" role="listbox"></div>
                             </div>
-                            <div id="globe-home-presets" class="flex wrap" style="gap:4px;"></div>
-                            <div class="flex wrap" style="gap:6px;">
-                                <input id="globe-home-label" class="sensitive-text" type="text" placeholder="Label" style="flex:1;min-width:110px;" />
-                                <input id="globe-home-lat" class="sensitive-text" type="number" step="0.01" placeholder="Lat" style="width:76px;" />
-                                <input id="globe-home-lon" class="sensitive-text" type="number" step="0.01" placeholder="Lon" style="width:76px;" />
+                            <div id="globe-home-presets" class="flex wrap g-4"></div>
+                            <div class="flex wrap g-6">
+                                <input id="globe-home-label" class="sensitive-text f-110" type="text" placeholder="Label" />
+                                <input id="globe-home-lat" class="sensitive-text w-76" type="number" step="0.01" placeholder="Lat" />
+                                <input id="globe-home-lon" class="sensitive-text w-76" type="number" step="0.01" placeholder="Lon" />
                                 <button class="btn xs primary" type="button" data-gaction="saveHome">"Save"</button>
                             </div>
                         </div>
-                        <div class="subbox stack" style="gap:6px;">
-                            <div style="font-weight:600;font-size:12.5px;">"Cartographic Layers"</div>
-                            <div class="flex wrap" style="gap:10px;">
+                        <div class="subbox stack g-6">
+                            <div class="fw-600 fs-125">"Cartographic Layers"</div>
+                            <div class="flex wrap g-10">
                                 <label class="check-row"><input type="checkbox" checked=true data-glayer="subseaCables" />" Undersea Cables"</label>
                                 <label class="check-row"><input type="checkbox" checked=true data-glayer="overlandCables" />" Overland Backbones"</label>
                                 <label class="check-row"><input type="checkbox" checked=true data-glayer="satellites" />" Starlink LEO Satellites"</label>
@@ -194,8 +227,8 @@ pub fn GlobeView() -> impl IntoView {
                     </div>
 
                     <div id="globe-table-drawer" class="globe-table-drawer hidden">
-                        <div class="row" style="margin-bottom:6px;">
-                            <strong style="font-size:12.5px;">"Synchronized Peer List (Zero-IP Privacy)"</strong>
+                        <div class="row mb-6">
+                            <strong class="fs-125">"Synchronized Peer List (Zero-IP Privacy)"</strong>
                             <button class="btn xs" type="button" data-gaction="toggleTable">"Hide"</button>
                         </div>
                         <div class="table-wrap">
@@ -216,30 +249,30 @@ pub fn GlobeView() -> impl IntoView {
                     </div>
 
                     <div class="globe-dock">
-                        <div id="globe-live-bar" class="flex" style="gap:10px;">
+                        <div id="globe-live-bar" class="flex g-10">
                             <span id="globe-replay-label" class="globe-live-badge mono">"LIVE"</span>
                             <button id="globe-live-pause-btn" class="btn xs" type="button" data-gaction="toggleLivePause">"Pause"</button>
                             <span class="field-hint">"60s Buffer"</span>
-                            <input id="globe-replay-slider" type="range" min="0" max="0" value="0" style="width:150px;" />
+                            <input id="globe-replay-slider" class="w-150" type="range" min="0" max="0" value="0" />
                         </div>
-                        <div id="globe-tl-bar" class="stack hidden" style="gap:6px;min-width:320px;">
-                            <div id="globe-range-bar" class="flex" style="gap:4px;justify-content:center;">
+                        <div id="globe-tl-bar" class="stack hidden g-6 mw-320">
+                            <div id="globe-range-bar" class="flex g-4 jc-c">
                                 <button class="chip" type="button" data-grange="1h">"1h"</button>
                                 <button class="chip active" type="button" data-grange="24h">"24h"</button>
                                 <button class="chip" type="button" data-grange="7d">"7d"</button>
                                 <button class="chip" type="button" data-grange="30d">"30d"</button>
                                 <button class="chip" type="button" data-grange="all">"All"</button>
                             </div>
-                            <canvas id="globe-sparkline" width="340" height="28" style="width:100%;height:28px;border-radius:5px;"></canvas>
-                            <div class="flex" style="gap:6px;">
+                            <canvas id="globe-sparkline" class="h-28-r5" width="340" height="28"></canvas>
+                            <div class="flex g-6">
                                 <button id="globe-tl-play-btn" class="btn xs primary" type="button" data-gaction="toggleTimelapsePlay">"Play"</button>
                                 <button id="globe-tl-speed-btn" class="btn xs" type="button" data-gaction="cycleTimelapseSpeed">"1x"</button>
-                                <input id="globe-tl-slider" type="range" min="0" max="0" value="0" style="flex:1;" />
+                                <input id="globe-tl-slider" class="f-1" type="range" min="0" max="0" value="0" />
                             </div>
-                            <div id="globe-tl-ts" class="field-hint mono" style="text-align:center;"></div>
+                            <div id="globe-tl-ts" class="field-hint mono ta-c"></div>
                         </div>
-                        <div id="globe-cum-bar" class="stack hidden" style="gap:6px;align-items:center;">
-                            <div class="flex wrap" style="gap:4px;justify-content:center;">
+                        <div id="globe-cum-bar" class="stack hidden g-6 ai-c">
+                            <div class="flex wrap g-4 jc-c">
                                 <button class="chip" type="button" data-grange="1h">"1h"</button>
                                 <button class="chip active" type="button" data-grange="24h">"24h"</button>
                                 <button class="chip" type="button" data-grange="7d">"7d"</button>
@@ -271,4 +304,5 @@ pub fn GlobeView() -> impl IntoView {
             </section>
         </div>
     }
+    .into_any()
 }

@@ -22,8 +22,9 @@ use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use monarr_db::livetv::LiveTvClientTokenRow;
-use monarr_kernel::{send_with_ssrf_redirects, MAX_SSRF_REDIRECT_HOPS};
+use monarr_core::{MonarrError, Result};
+use monarr_db::livetv::{decrypt_livetv_stream_url, LiveTvClientTokenRow};
+use monarr_kernel::{send_with_ssrf_redirects_with_policy, IpScopePolicy, MAX_SSRF_REDIRECT_HOPS};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -903,6 +904,8 @@ async fn xc_live_stream(
         protocol: "xc".into(),
         max_concurrent_streams: u32::try_from(tok.max_concurrent_streams.max(1)).unwrap_or(2),
         is_admin: false,
+        requested_session_id: None,
+        owner_key: Some(format!("tok:{}", tok.id)),
     };
 
     match engine
@@ -989,20 +992,14 @@ async fn proxy_xc_vod(
         None => (stream_id_raw, None),
     };
 
-    let page = match engine
+    let mapping = match engine
         .db()
-        .list_livetv_vod_mappings(None, Some(vod_kind), 500, 0)
+        .get_livetv_vod_mapping_by_external_id(vod_kind, clean_id)
         .await
     {
-        Ok(p) => p,
+        Ok(Some(m)) if m.enabled => m,
+        Ok(_) => return (StatusCode::NOT_FOUND, "VOD item not found").into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(mapping) = page
-        .items
-        .into_iter()
-        .find(|m| m.enabled && m.external_id == clean_id)
-    else {
-        return (StatusCode::NOT_FOUND, "VOD item not found").into_response();
     };
     if !tok.allow_adult_groups
         && mapping
@@ -1037,12 +1034,112 @@ async fn proxy_xc_vod(
         return (StatusCode::BAD_GATEWAY, "invalid VOD upstream url").into_response();
     };
 
+    let client = ClientConnectMeta {
+        token_id: Some(tok.id.clone()),
+        client_name: tok.name.clone(),
+        client_ip: peer_ip
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        protocol: format!("xc-{vod_kind}"),
+        max_concurrent_streams: u32::try_from(tok.max_concurrent_streams.max(1)).unwrap_or(2),
+        is_admin: false,
+        requested_session_id: None,
+        owner_key: Some(format!("tok:{}", tok.id)),
+    };
+    let channel_id = format!("vod:{vod_kind}:{}", mapping.external_id);
     proxy_passthrough_http(
-        engine.http(),
+        &engine,
+        &source.id,
+        usize::try_from(source.max_connections.max(1)).unwrap_or(1),
+        &channel_id,
+        &mapping.title,
         upstream_url.as_str(),
         source.allow_private_ip,
+        client,
     )
     .await
+}
+
+fn validate_timeshift_duration(raw: &str) -> Result<u32> {
+    if raw.is_empty() || raw.len() > 4 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(MonarrError::Parse("invalid timeshift duration".into()));
+    }
+    let mins: u32 = raw
+        .parse()
+        .map_err(|_| MonarrError::Parse("invalid timeshift duration".into()))?;
+    if !(1..=1440).contains(&mins) {
+        return Err(MonarrError::Parse(
+            "timeshift duration out of range (1..=1440)".into(),
+        ));
+    }
+    Ok(mins)
+}
+
+fn parse_timeshift_start(raw: &str) -> Result<DateTime<Utc>> {
+    if (9..=11).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_digit()) {
+        let ts: i64 = raw
+            .parse()
+            .map_err(|_| MonarrError::Parse("invalid timeshift unix timestamp".into()))?;
+        return Utc
+            .timestamp_opt(ts, 0)
+            .single()
+            .ok_or_else(|| MonarrError::Parse("timeshift timestamp out of range".into()));
+    }
+
+    let b = raw.as_bytes();
+    let valid_shape = b.len() == 16
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10] == b':'
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b'-'
+        && b[14..16].iter().all(u8::is_ascii_digit);
+    if !valid_shape {
+        return Err(MonarrError::Parse(
+            "invalid timeshift start format (expected unix secs or YYYY-MM-DD:HH-MM)".into(),
+        ));
+    }
+
+    let ndt = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d:%H-%M")
+        .map_err(|_| MonarrError::Parse("invalid timeshift calendar date/time".into()))?;
+    Ok(Utc.from_utc_datetime(&ndt))
+}
+
+fn pct_encode_param(val: &str) -> String {
+    url::form_urlencoded::byte_serialize(val.as_bytes()).collect()
+}
+
+async fn resolve_timeshift_source_origin(
+    engine: &LiveTvEngine,
+    source: &monarr_db::livetv::LiveTvSourceRow,
+    stream: &monarr_db::livetv::LiveTvStreamRow,
+) -> Option<url::Origin> {
+    if let Some(vk) = source.vault_secret_key.as_deref() {
+        if let Ok(Some(creds)) = load_source_secret(engine.db(), engine.vault(), vk).await {
+            if let Some(base) = creds
+                .server_url
+                .as_deref()
+                .or(creds.url.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(u) = Url::parse(base) {
+                    return Some(u.origin());
+                }
+            }
+        }
+    }
+    if let (Some(ct), Some(nonce)) = (&stream.url_ciphertext, &stream.url_nonce) {
+        if let Ok(secret) = decrypt_livetv_stream_url(engine.vault(), &stream.id, ct, nonce) {
+            if let Ok(u) = Url::parse(monarr_core::SecretString::expose_secret(&secret)) {
+                return Some(u.origin());
+            }
+        }
+    }
+    None
 }
 
 async fn xc_timeshift_stream(
@@ -1072,6 +1169,13 @@ async fn xc_timeshift_stream(
     else {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     };
+
+    if let Err(e) = validate_timeshift_duration(&duration) {
+        return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
+    if let Err(e) = parse_timeshift_start(&start) {
+        return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
 
     let clean_id = stream_id_raw
         .split('.')
@@ -1128,7 +1232,12 @@ async fn xc_timeshift_stream(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        expand_catchup_template(tpl, &start, &duration)
+        match expand_catchup_template(tpl, &start, &duration) {
+            Ok(u) => u,
+            Err(MonarrError::Parse(msg)) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+            Err(MonarrError::Policy(msg)) => return (StatusCode::FORBIDDEN, msg).into_response(),
+            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        }
     } else if source.kind.eq_ignore_ascii_case("xtream") {
         let Some(vk) = source.vault_secret_key.as_deref() else {
             return (StatusCode::BAD_GATEWAY, "source credentials missing").into_response();
@@ -1141,12 +1250,12 @@ async fn xc_timeshift_stream(
             .as_deref()
             .unwrap_or("")
             .trim_end_matches('/');
-        let u = creds.username.as_deref().unwrap_or("");
-        let p = creds.password.as_deref().unwrap_or("");
-        format!(
-            "{base}/timeshift/{u}/{p}/{duration}/{start}/{}.ts",
-            primary.stream.external_id
-        )
+        let u = pct_encode_param(creds.username.as_deref().unwrap_or(""));
+        let p = pct_encode_param(creds.password.as_deref().unwrap_or(""));
+        let ext_id = pct_encode_param(&primary.stream.external_id);
+        let dur_enc = pct_encode_param(&duration);
+        let start_enc = pct_encode_param(&start);
+        format!("{base}/timeshift/{u}/{p}/{dur_enc}/{start_enc}/{ext_id}.ts")
     } else {
         return (
             StatusCode::NOT_FOUND,
@@ -1155,46 +1264,130 @@ async fn xc_timeshift_stream(
             .into_response();
     };
 
-    proxy_passthrough_http(engine.http(), &target_url, source.allow_private_ip).await
+    let Ok(target_parsed) = Url::parse(&target_url) else {
+        return (StatusCode::BAD_REQUEST, "invalid expanded catchup URL").into_response();
+    };
+    let Some(expected_origin) =
+        resolve_timeshift_source_origin(&engine, &source, &primary.stream).await
+    else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            "cannot establish catchup source origin",
+        )
+            .into_response();
+    };
+    if target_parsed.origin() != expected_origin {
+        return (StatusCode::FORBIDDEN, "catchup URL origin mismatch").into_response();
+    }
+
+    let client = ClientConnectMeta {
+        token_id: Some(tok.id.clone()),
+        client_name: tok.name.clone(),
+        client_ip: peer_ip
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        protocol: "xc-timeshift".into(),
+        max_concurrent_streams: u32::try_from(tok.max_concurrent_streams.max(1)).unwrap_or(2),
+        is_admin: false,
+        requested_session_id: None,
+        owner_key: Some(format!("tok:{}", tok.id)),
+    };
+    proxy_passthrough_http(
+        &engine,
+        &source.id,
+        usize::try_from(source.max_connections.max(1)).unwrap_or(1),
+        &ch.id,
+        &ch.name,
+        &target_url,
+        source.allow_private_ip,
+        client,
+    )
+    .await
 }
 
-/// Expand catch-up URL template tokens (`{utc}`, `{start}`, `{duration}`, `{Y}`, `{m}`, `{d}`, `{H}`, `{M}`).
-pub fn expand_catchup_template(template: &str, start: &str, duration: &str) -> String {
-    let parsed_ts = start
-        .parse::<i64>()
-        .ok()
-        .or_else(|| {
-            chrono::NaiveDateTime::parse_from_str(start, "%Y-%m-%d:%H-%M")
-                .ok()
-                .map(|ndt| Utc.from_utc_datetime(&ndt).timestamp())
-        })
-        .unwrap_or_else(|| Utc::now().timestamp());
-    let dt = Utc
-        .timestamp_opt(parsed_ts, 0)
-        .single()
-        .unwrap_or_else(Utc::now);
+/// Expand catch-up URL template tokens (`{utc}`, `{start}`, `{duration}`, `{Y}`, `{m}`, `{d}`, `{H}`, `{M}`),
+/// validating `start`/`duration` strictly (no silent `Utc::now()` fallback), percent-encoding
+/// interpolated values, and asserting the resulting URL preserves `template`'s origin.
+pub fn expand_catchup_template(template: &str, start: &str, duration: &str) -> Result<String> {
+    let dt = parse_timeshift_start(start)?;
+    let _mins = validate_timeshift_duration(duration)?;
+    let template_url = Url::parse(template.trim())
+        .map_err(|_| MonarrError::Parse("invalid catchup URL template".into()))?;
+    if !matches!(template_url.scheme(), "http" | "https") {
+        return Err(MonarrError::Parse(
+            "catchup template must use http or https".into(),
+        ));
+    }
 
-    template
-        .replace("{utc}", &parsed_ts.to_string())
-        .replace("{start}", start)
-        .replace("{duration}", duration)
-        .replace("{Y}", &dt.format("%Y").to_string())
-        .replace("{m}", &dt.format("%m").to_string())
-        .replace("{d}", &dt.format("%d").to_string())
-        .replace("{H}", &dt.format("%H").to_string())
-        .replace("{M}", &dt.format("%M").to_string())
+    let utc_s = dt.timestamp().to_string();
+    let y_s = dt.format("%Y").to_string();
+    let m_s = dt.format("%m").to_string();
+    let d_s = dt.format("%d").to_string();
+    let h_s = dt.format("%H").to_string();
+    let min_s = dt.format("%M").to_string();
+
+    let expanded = template
+        .trim()
+        .replace("{utc}", &pct_encode_param(&utc_s))
+        .replace("{start}", &pct_encode_param(start))
+        .replace("{duration}", &pct_encode_param(duration))
+        .replace("{Y}", &pct_encode_param(&y_s))
+        .replace("{m}", &pct_encode_param(&m_s))
+        .replace("{d}", &pct_encode_param(&d_s))
+        .replace("{H}", &pct_encode_param(&h_s))
+        .replace("{M}", &pct_encode_param(&min_s));
+
+    let out_url = Url::parse(&expanded)
+        .map_err(|_| MonarrError::Parse("expanded catchup URL is malformed".into()))?;
+    if out_url.scheme() != template_url.scheme() || out_url.origin() != template_url.origin() {
+        return Err(MonarrError::Policy(
+            "expanded catchup URL origin mismatch".into(),
+        ));
+    }
+    Ok(expanded)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_passthrough_http(
-    http: &monarr_kernel::HttpClientPool,
+    engine: &LiveTvEngine,
+    source_id: &str,
+    max_connections: usize,
+    channel_id: &str,
+    channel_name: &str,
     url: &str,
     allow_private: bool,
+    client: ClientConnectMeta,
 ) -> Response {
-    let resp = match send_with_ssrf_redirects(
-        http,
+    let guard = match engine
+        .hub()
+        .acquire_passthrough_guard(source_id, max_connections, channel_id, channel_name, client)
+        .await
+    {
+        Ok(g) => g,
+        Err(MonarrError::RateLimited { retry_after_ms }) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("rate limited; retry after {retry_after_ms}ms"),
+            )
+                .into_response();
+        }
+        Err(MonarrError::Policy(msg)) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, msg).into_response();
+        }
+        Err(MonarrError::Parse(msg)) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+        Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    };
+
+    let policy = if allow_private {
+        IpScopePolicy::AllowPrivateButBlockMetadata
+    } else {
+        IpScopePolicy::PublicOnly
+    };
+    let resp = match send_with_ssrf_redirects_with_policy(
+        engine.http(),
         reqwest::Method::GET,
         url,
-        allow_private,
+        policy,
         true,
         MAX_SSRF_REDIRECT_HOPS,
         |rb, _| rb,
@@ -1202,7 +1395,7 @@ async fn proxy_passthrough_http(
     .await
     {
         Ok(r) => r,
-        Err(monarr_core::MonarrError::Policy(msg)) => {
+        Err(MonarrError::Policy(msg)) => {
             return (StatusCode::FORBIDDEN, msg).into_response();
         }
         Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
@@ -1223,10 +1416,18 @@ async fn proxy_passthrough_http(
         .unwrap_or("video/mp2t")
         .to_string();
 
-    let stream = futures::stream::unfold(resp, |mut r| async move {
-        match r.chunk().await {
-            Ok(Some(bytes)) => Some((Ok::<_, std::io::Error>(bytes), r)),
-            _ => None,
+    let stream = futures::stream::unfold((resp, guard), |(mut r, g)| async move {
+        let kick = g.kick_token();
+        tokio::select! {
+            biased;
+            _ = kick.cancelled() => None,
+            chunk = r.chunk() => match chunk {
+                Ok(Some(bytes)) => {
+                    g.record_bytes(bytes.len() as u64);
+                    Some((Ok::<_, std::io::Error>(bytes), (r, g)))
+                }
+                _ => None,
+            }
         }
     });
     let mut out = Response::new(Body::from_stream(stream));

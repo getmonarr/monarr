@@ -67,22 +67,33 @@ impl PathMapper {
     }
 
     pub fn map_to_monarr(&self, plex_path: &str) -> String {
+        let mut best: Option<(usize, String)> = None;
         for m in &self.mappings {
             let src = m.monarr_prefix.trim_end_matches('/');
             let dst = m.plex_prefix.trim_end_matches('/');
             if src.is_empty() || dst.is_empty() {
                 continue;
             }
-            if plex_path == dst {
-                return src.to_string();
-            }
-            if let Some(rest) = plex_path.strip_prefix(dst) {
+            let mapped = if plex_path == dst {
+                Some(src.to_string())
+            } else if let Some(rest) = plex_path.strip_prefix(dst) {
                 if rest.starts_with('/') || rest.starts_with('\\') {
-                    return format!("{src}{rest}");
+                    Some(format!("{src}{rest}"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(candidate) = mapped {
+                let len = dst.len();
+                if best.as_ref().is_none_or(|(best_len, _)| len > *best_len) {
+                    best = Some((len, candidate));
                 }
             }
         }
-        plex_path.to_string()
+        best.map(|(_, s)| s)
+            .unwrap_or_else(|| plex_path.to_string())
     }
 
     pub fn resolve_section<'a>(
@@ -464,6 +475,31 @@ mod tests {
         assert_eq!(
             fallback,
             vec![("3".to_string(), Some("/unmapped/channel".to_string()))]
+        );
+    }
+
+    #[test]
+    fn map_to_monarr_picks_longest_plex_prefix_even_when_monarr_prefix_is_shorter() {
+        // monarr_prefix length order is intentionally opposite to plex_prefix length order:
+        // "/mnt/very/long/root/media" (25) -> "/data" (5)
+        // "/tv" (3) -> "/data/tv" (8)
+        let mapper = PathMapper::new(vec![
+            PlexPathMapping {
+                monarr_prefix: "/mnt/very/long/root/media".into(),
+                plex_prefix: "/data".into(),
+            },
+            PlexPathMapping {
+                monarr_prefix: "/tv".into(),
+                plex_prefix: "/data/tv".into(),
+            },
+        ]);
+        assert_eq!(
+            mapper.map_to_monarr("/data/tv/Show/Ep01.mkv"),
+            "/tv/Show/Ep01.mkv"
+        );
+        assert_eq!(
+            mapper.map_to_monarr("/data/movies/Film.mkv"),
+            "/mnt/very/long/root/media/movies/Film.mkv"
         );
     }
 }

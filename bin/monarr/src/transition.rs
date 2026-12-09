@@ -12,7 +12,6 @@ use monarr_db::{
     feature = "media-tv",
     feature = "media-movies",
     feature = "plex",
-    feature = "bt-native",
     feature = "bt-external",
     feature = "usenet",
     feature = "crossseed",
@@ -106,6 +105,7 @@ fn is_allowed_transition_secret_key(key: &str) -> bool {
         "plex.token"
             | "jellyfin.api_key"
             | "qbit.password"
+            | "qbit.api_key"
             | "prowlarr.api_key"
             | "irc.nickserv_password"
     ) {
@@ -327,30 +327,12 @@ fn write_toml_safely_within_exports(exports_dir: &Path, dest: &Path, content: &s
 
 #[cfg(unix)]
 fn libc_o_nofollow() -> i32 {
-    // O_NOFOLLOW is 0x0100 on macOS and 0x20000 on Linux x86_64/aarch64;
-    // target_os explicit constants avoid adding a direct `libc` crate dependency.
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-    {
-        0x0100
-    }
-    #[cfg(target_os = "linux")]
-    {
-        0x20000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "linux"
-    )))]
-    {
-        0
-    }
+    rustix::fs::OFlags::NOFOLLOW.bits() as i32
 }
 
 fn is_empty_secret(s: &SecretString) -> bool {
     let v = s.expose_secret().trim();
-    v.is_empty() || v == "[REDACTED]" || v.starts_with("VAULT:")
+    v.is_empty() || v == "[REDACTED]" || v.starts_with("VAULT:") || v.starts_with("${secret:")
 }
 
 fn is_empty_opt_secret(opt: &Option<SecretString>) -> bool {
@@ -438,45 +420,53 @@ pub(crate) async fn rehydrate_vault_secrets_with_keys(
         }
     }
     if let Some(ref mut qb) = cfg.clients.qbittorrent {
-        let slot = qb
-            .id
-            .as_deref()
-            .map(|id| format!("clients.qbittorrent.{}.password", sanitize_slot_id(id)))
-            .unwrap_or_else(|| "clients.qbittorrent.password".to_string());
-        if is_empty_secret(&qb.password)
-            || should_force_key(
-                force_keys,
-                &[&slot, "clients.qbittorrent.password", "qbit.password"],
-            )
-        {
-            if let Some(s) = open_vault_secret(db, vault, &slot).await {
-                qb.password = s;
-            } else if let Some(s) =
-                open_vault_secret(db, vault, "clients.qbittorrent.password").await
-            {
-                qb.password = s;
-            } else if let Some(s) = open_vault_secret(db, vault, "qbit.password").await {
-                qb.password = s;
+        let keys = qb.vault_password_keys();
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        if is_empty_secret(&qb.password) || should_force_key(force_keys, &key_refs) {
+            for k in &keys {
+                if let Some(s) = open_vault_secret(db, vault, k).await {
+                    qb.password = s;
+                    break;
+                }
+            }
+        }
+        let mut api_keys = qb.vault_api_key_keys();
+        let explicit_api = format!("clients.qbittorrent.{}.api_key", qb.effective_instance_id());
+        if !api_keys.iter().any(|k| k == &explicit_api) {
+            api_keys.push(explicit_api);
+        }
+        let api_key_refs: Vec<&str> = api_keys.iter().map(String::as_str).collect();
+        if is_empty_opt_secret(&qb.api_key) || should_force_key(force_keys, &api_key_refs) {
+            for k in &api_keys {
+                if let Some(s) = open_vault_secret(db, vault, k).await {
+                    qb.api_key = Some(s);
+                    break;
+                }
             }
         }
     }
     for qb in &mut cfg.clients.qbittorrent_instances {
-        if let Some(ref id) = qb.id {
-            let slot = format!("clients.qbittorrent.{}.password", sanitize_slot_id(id));
-            if is_empty_secret(&qb.password)
-                || should_force_key(
-                    force_keys,
-                    &[&slot, "clients.qbittorrent.password", "qbit.password"],
-                )
-            {
-                if let Some(s) = open_vault_secret(db, vault, &slot).await {
+        let keys = qb.vault_password_keys();
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        if is_empty_secret(&qb.password) || should_force_key(force_keys, &key_refs) {
+            for k in &keys {
+                if let Some(s) = open_vault_secret(db, vault, k).await {
                     qb.password = s;
-                } else if let Some(s) =
-                    open_vault_secret(db, vault, "clients.qbittorrent.password").await
-                {
-                    qb.password = s;
-                } else if let Some(s) = open_vault_secret(db, vault, "qbit.password").await {
-                    qb.password = s;
+                    break;
+                }
+            }
+        }
+        let mut api_keys = qb.vault_api_key_keys();
+        let explicit_api = format!("clients.qbittorrent.{}.api_key", qb.effective_instance_id());
+        if !api_keys.iter().any(|k| k == &explicit_api) {
+            api_keys.push(explicit_api);
+        }
+        let api_key_refs: Vec<&str> = api_keys.iter().map(String::as_str).collect();
+        if is_empty_opt_secret(&qb.api_key) || should_force_key(force_keys, &api_key_refs) {
+            for k in &api_keys {
+                if let Some(s) = open_vault_secret(db, vault, k).await {
+                    qb.api_key = Some(s);
+                    break;
                 }
             }
         }
@@ -520,9 +510,6 @@ fn default_compiled_transfer_backend_with_discovery(
     cfg: &MonarrConfig,
     discovery: Option<&DiscoveryReport>,
 ) -> TransferBackendKind {
-    if cfg!(feature = "bt-native") {
-        return cfg.clients.default_backend;
-    }
     if cfg.clients.qbittorrent.is_some() || !cfg.clients.qbittorrent_instances.is_empty() {
         TransferBackendKind::Qbittorrent
     } else if cfg.clients.transmission.is_some() {
@@ -530,7 +517,7 @@ fn default_compiled_transfer_backend_with_discovery(
     } else if cfg!(feature = "usenet") && !cfg.usenet.servers.is_empty() {
         TransferBackendKind::Usenet
     } else if let Some(disc) = discovery {
-        let inferred = preferred_default_backend(disc, false);
+        let inferred = preferred_default_backend(disc);
         if inferred == TransferBackendKind::Usenet && !cfg!(feature = "usenet") {
             TransferBackendKind::Qbittorrent
         } else {
@@ -614,7 +601,6 @@ impl MonarrRuntime {
     async fn transition_plan_options(&self) -> TransitionPlanOptions {
         let bind_addr = self.config.read().await.web.bind_addr.clone();
         TransitionPlanOptions {
-            bt_native_compiled: cfg!(feature = "bt-native"),
             compiled_modules: Some(self.compiled_module_ids().await),
             bind_addr: Some(bind_addr),
             container_mode: Some(is_running_in_container()),
@@ -623,7 +609,6 @@ impl MonarrRuntime {
 
     async fn transition_cutover_options(&self) -> CutoverOptions {
         CutoverOptions {
-            bt_native_compiled: cfg!(feature = "bt-native"),
             compiled_modules: Some(self.compiled_module_ids().await),
         }
     }
@@ -960,24 +945,11 @@ impl MonarrRuntime {
             .await?;
 
         // 2. Apply shadow_config_patch (read_only / dry_run / listen_only) & hydrate secrets from vault
-        let mut effective_shadow_patch = plan.shadow_config_patch.clone();
+        let effective_shadow_patch = plan.shadow_config_patch.clone();
         let cfg_snap = {
             let mut cfg = self.config.write().await;
             cfg.apply_json_patch(&effective_shadow_patch)?;
             hydrate_vault_secrets_into_config(&self.db, &self.vault, &mut cfg).await;
-            if !cfg!(feature = "bt-native")
-                && cfg.clients.default_backend == TransferBackendKind::NativeBt
-            {
-                let compiled_default =
-                    default_compiled_transfer_backend_with_discovery(&cfg, Some(&discovery));
-                cfg.clients.default_backend = compiled_default;
-                if let Some(clients_map) = effective_shadow_patch
-                    .get_mut("clients")
-                    .and_then(Value::as_object_mut)
-                {
-                    clients_map.insert("default_backend".into(), json!(compiled_default));
-                }
-            }
             cfg.clone()
         };
         self.sync_live_subsystems_from_config(&cfg_snap).await;
@@ -1266,12 +1238,6 @@ impl MonarrRuntime {
 
             cfg.apply_json_patch(&effective_patch)?;
             hydrate_vault_secrets_into_config(&self.db, &self.vault, &mut cfg).await;
-            if !cfg!(feature = "bt-native")
-                && cfg.clients.default_backend == TransferBackendKind::NativeBt
-            {
-                let compiled_default = default_compiled_transfer_backend(&cfg);
-                cfg.clients.default_backend = compiled_default;
-            }
             for &m in &cut_plan.enable_modules {
                 cfg.modules.set_enabled(m, true);
             }
@@ -1323,33 +1289,12 @@ impl MonarrRuntime {
         self.sync_live_subsystems_from_config(&final_cfg).await;
         self.persist_overlay_patch(&effective_patch).await;
 
-        // Optional non-whitelist transfer migration (requires both bt-native and bt-external)
+        // External BitTorrent transfer migration is performed explicitly via `monarr bt-migrate`
+        // or the `/api/v1/transfers/migrate` control plane.
         let transfer_migration = if req.migrate_non_whitelist_transfers {
-            #[cfg(all(feature = "bt-native", feature = "bt-external"))]
-            {
-                let mig_req = monarr_core::TransferMigrationRequest {
-                    source_backend: monarr_core::TransferBackendKind::Qbittorrent,
-                    target_backend: monarr_core::TransferBackendKind::NativeBt,
-                    tracker_filter: None,
-                    info_hashes: Vec::new(),
-                    remove_source: false,
-                    start_paused: false,
-                    skip_hash_check: true,
-                    flip_tracker_route: false,
-                    settle_ms: 250,
-                    dry_run: false,
-                };
-                match monarr_clients::migrate::migrate_transfers(&self.transfers, &mig_req).await {
-                    Ok(rep) => serde_json::to_value(rep).ok(),
-                    Err(e) => Some(json!({ "error": e.to_string() })),
-                }
-            }
-            #[cfg(not(all(feature = "bt-native", feature = "bt-external")))]
-            {
-                Some(
-                    json!({ "skipped": "transfer migration requires both bt-native and bt-external features" }),
-                )
-            }
+            Some(json!({
+                "skipped": "qBittorrent is the primary BitTorrent engine; no native BT migration is required"
+            }))
         } else {
             None
         };
@@ -1540,7 +1485,6 @@ impl MonarrRuntime {
             "web": {
                 "enable_sonarr_compat": false,
                 "enable_radarr_compat": false,
-                "enable_qbit_compat": false,
             }
         });
 
@@ -1577,11 +1521,6 @@ impl MonarrRuntime {
                 snap.modules_json.clone(),
             ) {
                 next.modules = restored_mods;
-            }
-            if !cfg!(feature = "bt-native")
-                && next.clients.default_backend == TransferBackendKind::NativeBt
-            {
-                next.clients.default_backend = default_compiled_transfer_backend(&next);
             }
             hydrate_vault_secrets_into_config(&self.db, &self.vault, &mut next).await;
 
@@ -1828,10 +1767,9 @@ impl MonarrRuntime {
             }
         }
 
-        // 7. TransferRouter default backend, tracker routes (pruned + updated), approved trackers, and external clients
+        // 7. TransferRouter default backend, tracker routes (pruned + updated), and external clients
         let compiled_default = default_compiled_transfer_backend(cfg);
         #[cfg(any(
-            feature = "bt-native",
             feature = "bt-external",
             feature = "usenet",
             feature = "crossseed",
@@ -1855,39 +1793,12 @@ impl MonarrRuntime {
             for (domain, backend) in &cfg.clients.tracker_routes {
                 self.transfers.set_tracker_route(domain.clone(), *backend);
             }
-            self.transfers
-                .set_approved_native_trackers(cfg.bt_native.approved_private_trackers.clone());
         }
 
         #[cfg(feature = "bt-external")]
         {
-            let mut next_ext: Vec<std::sync::Arc<dyn monarr_core::TransferBackend>> = Vec::new();
-            if let Some(ref qb_cfg) = cfg.clients.qbittorrent {
-                if let Ok(qb) = monarr_clients::QbittorrentBackend::new(qb_cfg.clone()) {
-                    next_ext.push(std::sync::Arc::new(qb));
-                }
-            }
-            for qb_cfg in &cfg.clients.qbittorrent_instances {
-                if let Ok(qb) = monarr_clients::QbittorrentBackend::new(qb_cfg.clone()) {
-                    next_ext.push(std::sync::Arc::new(qb));
-                }
-            }
-            if let Some(ref tr_cfg) = cfg.clients.transmission {
-                if let Ok(tr) = monarr_clients::TransmissionBackend::new(tr_cfg.clone()) {
-                    next_ext.push(std::sync::Arc::new(tr));
-                }
-            }
-            *self.bt_external_backends.write().await = next_ext.clone();
-            self.transfers
-                .unregister_backend_kind(monarr_core::TransferBackendKind::Qbittorrent)
-                .await;
-            self.transfers
-                .unregister_backend_kind(monarr_core::TransferBackendKind::Transmission)
-                .await;
-            if self.registry.is_enabled_sync(ModuleId::BtExternal) {
-                for b in next_ext {
-                    self.transfers.register_backend(b).await;
-                }
+            if let Err(err) = self.reconcile_external_transfer_backends(cfg).await {
+                tracing::warn!(error = %err, "failed reconciling external transfer backends from config");
             }
         }
 
@@ -1981,7 +1892,6 @@ impl MonarrRuntime {
         let indexers_total = native_indexers;
 
         #[cfg(any(
-            feature = "bt-native",
             feature = "bt-external",
             feature = "usenet",
             feature = "crossseed",
@@ -1996,7 +1906,6 @@ impl MonarrRuntime {
             (t, q)
         };
         #[cfg(not(any(
-            feature = "bt-native",
             feature = "bt-external",
             feature = "usenet",
             feature = "crossseed",
@@ -2061,7 +1970,6 @@ mod tests {
     fn test_monarr_config(dir: &Path) -> MonarrConfig {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = dir.to_path_buf();
-        cfg.bt_native.listen_addr = "127.0.0.1:0".to_string();
         cfg
     }
 
@@ -2286,6 +2194,7 @@ mod tests {
             read_only: true,
             allowed_write_categories: Vec::new(),
             audit_concurrency: 4,
+            ..Default::default()
         });
         let rt = MonarrRuntime::build(cfg).await.unwrap();
 
@@ -2855,10 +2764,6 @@ download_roots = ["/data/downloads"]
 media_roots = ["/data/media"]
 staging_dir = "{data}/staging"
 
-[bt_native]
-download_dir = "/data/downloads/bt"
-resume_dir = "{data}/bt-resume"
-
 [usenet]
 download_dir = "/data/downloads/usenet"
 
@@ -2890,9 +2795,8 @@ root_path = "/data/media/feeds"
         );
         let cfg_path = data_dir.join("monarr.toml");
         std::fs::write(&cfg_path, &bootstrap_toml).unwrap();
-        let mut cfg =
+        let cfg =
             MonarrConfig::load_from_path(&cfg_path).expect("Dockerfile bootstrap TOML parses");
-        cfg.bt_native.listen_addr = "127.0.0.1:0".to_string();
         assert_eq!(cfg.web.bind_addr, "0.0.0.0:9797");
         assert!(cfg.web.allow_unauthenticated_non_loopback);
 
@@ -2956,5 +2860,29 @@ root_path = "/data/media/feeds"
             .as_str()
             .unwrap()
             .contains("bind_addr = \"0.0.0.0:9797\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn o_nofollow_matches_platform_rustix_constant() {
+        assert_eq!(
+            libc_o_nofollow(),
+            rustix::fs::OFlags::NOFOLLOW.bits() as i32
+        );
+        assert_ne!(libc_o_nofollow(), 0);
+    }
+
+    #[test]
+    fn is_empty_secret_treats_vault_templates_and_redacted_markers_as_empty() {
+        assert!(is_empty_secret(&SecretString::new("")));
+        assert!(is_empty_secret(&SecretString::new("   ")));
+        assert!(is_empty_secret(&SecretString::new("[REDACTED]")));
+        assert!(is_empty_secret(&SecretString::new("VAULT:qbit.api_key")));
+        assert!(is_empty_secret(&SecretString::new(
+            "${secret:clients.qbittorrent.primary.api_key}"
+        )));
+        assert!(!is_empty_secret(&SecretString::new(
+            "qbt_ABCDEFGHJKLMNPQRSTUVWXYZ2345"
+        )));
     }
 }

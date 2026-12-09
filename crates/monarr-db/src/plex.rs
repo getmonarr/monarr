@@ -4,7 +4,7 @@ use monarr_core::{MonarrError, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlexSectionRow {
@@ -121,7 +121,7 @@ impl Database {
                 )
             })
             .collect();
-        self.with_conn(move |conn| {
+        self.with_conn_background(move |conn| {
             let tx = conn
                 .unchecked_transaction()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -219,7 +219,7 @@ impl Database {
                 )
             })
             .collect();
-        self.with_conn(move |conn| {
+        self.with_conn_background(move |conn| {
             let tx = conn
                 .unchecked_transaction()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -458,6 +458,61 @@ impl Database {
         .await
     }
 
+    /// Resolve `rating_key -> catalog_item_id` for a set of Plex rating keys using
+    /// chunked `IN (...)` queries instead of scanning the full `plex_items` table.
+    pub async fn resolve_plex_catalog_ids_by_rating_keys(
+        &self,
+        keys: &[String],
+    ) -> Result<HashMap<String, String>> {
+        const CHUNK_SIZE: usize = 500;
+        let mut unique = HashSet::with_capacity(keys.len());
+        let mut deduped = Vec::with_capacity(keys.len());
+        for key in keys {
+            if !key.is_empty() && unique.insert(key.as_str()) {
+                deduped.push(key.clone());
+            }
+        }
+        if deduped.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut resolved = HashMap::new();
+        for chunk in deduped.chunks(CHUNK_SIZE) {
+            let chunk_owned = chunk.to_vec();
+            let pairs = self
+                .with_conn(move |conn| {
+                    let placeholders: String = (1..=chunk_owned.len())
+                        .map(|i| format!("?{i}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let sql = format!(
+                        "SELECT rating_key, catalog_item_id
+                         FROM plex_items
+                         WHERE rating_key IN ({placeholders})
+                           AND catalog_item_id IS NOT NULL"
+                    );
+                    let mut stmt = conn
+                        .prepare(&sql)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(rusqlite::params_from_iter(chunk_owned.iter()), |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut out = Vec::new();
+                    for row in rows {
+                        out.push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    }
+                    Ok(out)
+                })
+                .await?;
+            for (rk, cid) in pairs {
+                resolved.insert(rk, cid);
+            }
+        }
+        Ok(resolved)
+    }
+
     /// Returns `true` only if `dedup_key` was newly inserted (idempotent guard for watch history sync).
     pub async fn record_plex_watch_ingested_if_new(
         &self,
@@ -693,5 +748,55 @@ mod tests {
             )
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn resolve_plex_catalog_ids_by_rating_keys_chunks_and_filters_nulls() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let mut items = Vec::with_capacity(605);
+        let mut keys = Vec::with_capacity(610);
+        for i in 0..605usize {
+            let rk = format!("rk-{i}");
+            let cid = if i % 5 == 0 {
+                None
+            } else {
+                Some(format!("cat-{i}"))
+            };
+            items.push(PlexItemRow {
+                rating_key: rk.clone(),
+                section_key: "1".into(),
+                item_type: "movie".into(),
+                parent_rating_key: None,
+                title: format!("Movie {i}"),
+                year: Some(2024),
+                catalog_item_id: cid,
+                catalog_node_id: None,
+                match_confidence: None,
+                file_path: None,
+                guids: vec![],
+                thumb_path: None,
+                art_path: None,
+                view_count: 0,
+                last_viewed_at: None,
+                added_at: None,
+                updated_at: now,
+            });
+            keys.push(rk);
+        }
+        db.upsert_plex_items_batch(&items).await.unwrap();
+        keys.push(String::new());
+        keys.push("rk-1".into());
+        keys.push("missing-rk".into());
+
+        let resolved = db
+            .resolve_plex_catalog_ids_by_rating_keys(&keys)
+            .await
+            .unwrap();
+        assert_eq!(resolved.len(), 484);
+        assert_eq!(resolved.get("rk-1").map(String::as_str), Some("cat-1"));
+        assert_eq!(resolved.get("rk-604").map(String::as_str), Some("cat-604"));
+        assert!(!resolved.contains_key("rk-0"));
+        assert!(!resolved.contains_key("missing-rk"));
     }
 }

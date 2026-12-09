@@ -1169,48 +1169,6 @@ pub(crate) async fn download_clients_list(
         }
     }
 
-    let bt_native_enabled = cfg_val
-        .pointer("/modules/bt_native")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || status_val
-            .get("clients")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter().any(|c| {
-                    c.get("kind")
-                        .and_then(Value::as_str)
-                        .is_some_and(|k| k.eq_ignore_ascii_case("native_bt"))
-                })
-            });
-    if bt_native_enabled {
-        let listen_port = cfg_val
-            .pointer("/bt_native/listen_addr")
-            .and_then(Value::as_str)
-            .and_then(|a| a.rsplit_once(':'))
-            .and_then(|(_, p)| p.parse::<u16>().ok())
-            .unwrap_or(6881);
-        clients_out.push(json!({
-            "id": next_id,
-            "enable": true,
-            "protocol": "torrent",
-            "priority": 1,
-            "removeCompletedDownloads": false,
-            "removeFailedDownloads": true,
-            "name": "Monarr Native BT",
-            "fields": [
-                { "name": "host", "value": "127.0.0.1" },
-                { "name": "port", "value": listen_port },
-                { "name": category_field, "value": default_category },
-            ],
-            "implementationName": "Monarr Native BT",
-            "implementation": "MonarrNativeBt",
-            "configContract": "MonarrNativeBtSettings",
-            "tags": [],
-        }));
-        next_id += 1;
-    }
-
     let usenet_servers = cfg_val
         .pointer("/usenet/servers")
         .and_then(Value::as_array)

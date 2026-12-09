@@ -1,10 +1,8 @@
 use crate::api::{api_get, api_post, api_req, arr_field, b_field, s_field, url_encode};
-use crate::components::icons::IconKind;
+use crate::components::dom::{self, IconKind};
+use crate::json_lite::Value;
 use crate::state::AppState;
-use crate::views::schedule::kit as sk;
-use crate::views::settings_setup::set_kit as hk;
 use leptos::prelude::*;
-use serde_json::Value;
 use wasm_bindgen_futures::spawn_local;
 
 #[inline(never)]
@@ -40,29 +38,29 @@ fn confirm_backdrop(on_close: Box<dyn Fn()>, body: Vec<AnyView>) -> AnyView {
 fn toast_card(cls: String, icon_kind: IconKind, msg: String, on_dismiss: Box<dyn Fn()>) -> AnyView {
     view! {
         <div class=cls role="status">
-            <div class="flex" style="align-items:flex-start;">
-                {sk::icon(icon_kind, 16)}
+            <div class="flex ai-start">
+                {dom::icon(icon_kind, 16)}
                 <span>{msg}</span>
             </div>
             <button class="btn xs ghost" type="button" aria-label="Dismiss notification" on:click=move |_| on_dismiss()>
-                {sk::icon(IconKind::Close, 13)}
+                {dom::icon(IconKind::Close, 13)}
             </button>
         </div>
     }
     .into_any()
 }
 
-#[component]
-pub fn ToastStack() -> impl IntoView {
+#[inline(never)]
+pub fn toast_stack() -> AnyView {
     let app = expect_context::<AppState>();
     view! {
         <div class="toast-stack" aria-live="polite">
-            {sk::dyn_v(move || {
+            {dom::dyn_v(move || {
                 app.toasts
                     .get()
                     .into_iter()
                     .map(|t| {
-                        let cls = format!("toast {}", t.kind);
+                        let cls = crate::api::fmt_pre("toast ", &(t.kind));
                         let id = t.id;
                         let icon = match t.kind.as_str() {
                             "ok" => IconKind::Check,
@@ -82,17 +80,18 @@ pub fn ToastStack() -> impl IntoView {
             })}
         </div>
     }
+    .into_any()
 }
 
-#[component]
-pub fn DangerConfirmModal() -> impl IntoView {
+#[inline(never)]
+pub fn danger_confirm_modal() -> AnyView {
     let app = expect_context::<AppState>();
-    let ack = hk::sig_bool(false);
-    let busy = hk::sig_bool(false);
+    let ack = RwSignal::new(false);
+    let busy = RwSignal::new(false);
 
-    sk::dyn_v(move || {
+    dom::dyn_v(move || {
         let Some(req) = app.danger_confirm.get() else {
-            return sk::empty();
+            return dom::empty();
         };
         ack.set(false);
         let title = req.title.clone();
@@ -129,7 +128,7 @@ pub fn DangerConfirmModal() -> impl IntoView {
                         app.toast("ok", req.on_done_msg.clone());
                         app.trigger_refresh();
                     }
-                    Err(e) => app.toast("danger", format!("Action failed: {e}")),
+                    Err(e) => app.toast("danger", crate::api::fmt_pre("Action failed: ", &(e))),
                 }
             });
         };
@@ -138,9 +137,9 @@ pub fn DangerConfirmModal() -> impl IntoView {
         if payload_policy.is_some() || payload_target_count.is_some() {
             let mut badges = Vec::<AnyView>::new();
             if let Some(n) = payload_target_count {
-                badges.push(sk::span_t(
+                badges.push(dom::span_t(
                     "badge accent mono",
-                    format!("Targets: {n} selected"),
+                    crate::api::fmt_wrap("Targets: ", &(n), " selected"),
                 ));
             }
             if let Some(p) = payload_policy {
@@ -149,49 +148,51 @@ pub fn DangerConfirmModal() -> impl IntoView {
                     "torrent_only" => "badge info mono",
                     _ => "badge warn mono",
                 };
-                badges.push(sk::span_t(cls, format!("DeletePolicy: {p}")));
+                badges.push(dom::span_t(
+                    cls,
+                    crate::api::fmt_pre("DeletePolicy: ", &(p)),
+                ));
             }
-            body_kids.push(sk::el_s("flex wrap", "gap:6px;", badges));
+            body_kids.push(dom::el("flex wrap g-6", badges));
         }
-        body_kids.push(sk::el("banner warn", vec![sk::span_t("", blast)]));
+        body_kids.push(dom::el("banner warn", vec![dom::span_t("", blast)]));
         body_kids.push(check_str(ack, ack_label));
 
-        let head = sk::el(
+        let head = dom::el(
             "modal-head",
             vec![
-                sk::el(
+                dom::el(
                     "",
                     vec![
-                        sk::el(
+                        dom::el(
                             "flex",
                             vec![
-                                sk::icon(IconKind::Warn, 18),
-                                sk::strong_s("font-size:15.5px;", title),
+                                dom::icon(IconKind::Warn, 18),
+                                dom::strong_cls("fs-155", title),
                             ],
                         ),
-                        sk::div_t("card-sub", subtitle),
+                        dom::div_t("card-sub", subtitle),
                     ],
                 ),
-                hk::btn_kids(
+                dom::btn_kids(
                     "btn sm ghost",
-                    "",
                     String::new(),
                     String::new(),
                     Box::new(move || app.danger_confirm.set(None)),
-                    vec![sk::icon(IconKind::Close, 15)],
+                    vec![dom::icon(IconKind::Close, 15)],
                 ),
             ],
         );
-        let foot = sk::el(
+        let foot = dom::el(
             "modal-foot",
             vec![
-                sk::btn_dyn(
+                dom::btn_dyn(
                     || "btn",
                     move || busy.get(),
                     || "Cancel".to_string(),
                     move || app.danger_confirm.set(None),
                 ),
-                sk::btn_dyn(
+                dom::btn_dyn(
                     || "btn danger",
                     move || !ack.get() || busy.get(),
                     move || {
@@ -211,7 +212,7 @@ pub fn DangerConfirmModal() -> impl IntoView {
                     app.danger_confirm.set(None);
                 }
             }),
-            vec![head, sk::el("modal-body", body_kids), foot],
+            vec![head, dom::el("modal-body", body_kids), foot],
         )
     })
 }
@@ -229,16 +230,16 @@ fn alert_key(a: &Value) -> String {
     if !id.is_empty() {
         id.to_string()
     } else {
-        format!(
-            "{}\0{}",
+        crate::api::sbuf!(
             s_field(a, &["title", "kind"]),
+            "\0",
             s_field(a, &["message", "summary"])
         )
     }
 }
 
-#[component]
-pub fn TvNagBanner() -> impl IntoView {
+#[inline(never)]
+pub fn tv_nag_banner() -> AnyView {
     let app = expect_context::<AppState>();
     let snoozed_ids = RwSignal::new(Vec::<String>::new());
 
@@ -256,14 +257,14 @@ pub fn TvNagBanner() -> impl IntoView {
         }
     });
 
-    sk::dyn_v(move || {
+    dom::dyn_v(move || {
         let snoozed = snoozed_ids.get();
         let Some(a) =
             app.tv_alerts.get().into_iter().find(|a| {
                 !b_field(a, &["resolved", "dismissed"]) && !snoozed.contains(&alert_key(a))
             })
         else {
-            return sk::empty();
+            return dom::empty();
         };
         let alert_id = s_field(&a, &["id"]).to_string();
         let key = alert_key(&a);
@@ -279,19 +280,19 @@ pub fn TvNagBanner() -> impl IntoView {
             })
             .unwrap_or("");
         let mut left = vec![
-            sk::span_t("badge warn", "Action Needed".to_string()),
-            sk::strong_t(if title.is_empty() {
+            dom::span_t("badge warn", "Action Needed".to_string()),
+            dom::strong_t(if title.is_empty() {
                 "Alert".to_string()
             } else {
                 title
             }),
-            sk::span_t("field-hint", msg),
+            dom::span_t("field-hint", msg),
         ];
         if let Some(url) = safe_http_url(raw_url) {
             left.push(ext_link_btn(url, "Open PR"));
         }
         let right = vec![
-            sk::btn("btn xs", "Dismiss", move || {
+            dom::btn("btn xs", "Dismiss", move || {
                 let k = key.clone();
                 snoozed_ids.update(|list| {
                     if !list.contains(&k) {
@@ -299,15 +300,15 @@ pub fn TvNagBanner() -> impl IntoView {
                     }
                 });
             }),
-            sk::btn("btn xs primary", "Mark Done", move || {
+            dom::btn("btn xs primary", "Mark Done", move || {
                 let aid = alert_id.clone();
                 spawn_local(async move {
                     let ep = if aid.is_empty() {
                         "/api/v1/tv-alerts/clear-all".to_string()
                     } else {
-                        format!("/api/v1/tv-alerts/{}/clear", url_encode(&aid))
+                        crate::api::fmt_wrap("/api/v1/tv-alerts/", &(url_encode(&aid)), "/clear")
                     };
-                    match api_post(&ep, serde_json::json!({})).await {
+                    match api_post(&ep, crate::json_lite::json!({})).await {
                         Ok(_) => {
                             if aid.is_empty() {
                                 app.tv_alerts.set(Vec::new());
@@ -318,20 +319,20 @@ pub fn TvNagBanner() -> impl IntoView {
                             }
                             app.toast("ok", "Alert cleared");
                         }
-                        Err(e) => app.toast("danger", format!("Failed to clear alert: {e}")),
+                        Err(e) => app.toast(
+                            "danger",
+                            crate::api::fmt_pre("Failed to clear alert: ", &(e)),
+                        ),
                     }
                 });
             }),
         ];
-        hk::div_role(
-            "banner warn",
-            "border-radius:0;border-left:none;border-right:none;",
+        dom::el_role(
+            "banner warn banner-flush",
             "alert",
-            "",
-            vec![
-                sk::el_s("flex wrap", "min-width:0;", left),
-                sk::el("flex", right),
-            ],
+            String::new(),
+            false,
+            vec![dom::el("flex wrap mw-0", left), dom::el("flex", right)],
         )
     })
 }

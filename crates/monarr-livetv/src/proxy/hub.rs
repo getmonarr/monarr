@@ -1,15 +1,20 @@
 use crate::proxy::failover::{cooldown_secs_for_failures, FailoverState, FailoverTracker};
-use crate::proxy::ingest_pipe::{pump_upstream_stream, resolve_stream_upstream};
+use crate::proxy::ingest_pipe::{pump_upstream_stream, resolve_stream_upstream, PumpEvent};
 use crate::proxy::ts_sync::{TsPrebuffer, TS_PREBUFFER_MAX_CHUNKS};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::Stream;
 use monarr_core::{EventBus, LiveTvModuleConfig, MonarrError, MonarrEvent, Result, SecretVault};
-use monarr_db::livetv::{LiveTvChannelRow, LiveTvSourceRow, LiveTvStreamProfileRow};
+use monarr_db::livetv::{
+    derive_livetv_pepper, LiveTvChannelRow, LiveTvSourceRow, LiveTvStreamProfileRow,
+};
 use monarr_db::Database;
 use monarr_kernel::{
     HttpClientPool, MemoryPressureLevel, MemoryPressureMonitor, SharedAdmissionController,
 };
+use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -19,7 +24,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, Notify, RwLock, Semaphore};
+use tokio::sync::{broadcast, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -95,6 +100,32 @@ pub struct ClientConnectMeta {
     pub protocol: String,
     pub max_concurrent_streams: u32,
     pub is_admin: bool,
+    pub requested_session_id: Option<String>,
+    pub owner_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JfStreamGrant {
+    pub ch: String,
+    pub sid: String,
+    pub owner: String,
+    pub exp: i64,
+}
+
+#[derive(Debug, Clone)]
+struct JfLiveStreamReservation {
+    owner_key: String,
+    #[allow(dead_code)]
+    channel_id: String,
+    expires_at: Instant,
+}
+
+/// Validate `^[A-Za-z0-9_-]{8,64}$` for requested client session IDs.
+pub fn is_valid_client_session_id(raw: &str) -> bool {
+    (8..=64).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 pub enum SubscribeOutcome {
@@ -110,6 +141,7 @@ enum SessionControlCmd {
 
 struct ActiveClientEntry {
     info: ClientSessionInfo,
+    owner_key: Option<String>,
     bytes_sent: Arc<AtomicU64>,
     lag_events: Arc<AtomicU64>,
     kick: CancellationToken,
@@ -183,6 +215,7 @@ pub struct StreamHub {
     provider_sems: Arc<Mutex<ProviderSemMap>>,
     client_counters: Arc<Mutex<HashMap<String, Arc<AtomicU32>>>>,
     active_clients: Arc<RwLock<HashMap<String, ActiveClientEntry>>>,
+    jf_streams: Arc<RwLock<HashMap<String, JfLiveStreamReservation>>>,
     telemetry_tx: broadcast::Sender<Value>,
 }
 
@@ -212,8 +245,193 @@ impl StreamHub {
             provider_sems: Arc::new(Mutex::new(HashMap::new())),
             client_counters: Arc::new(Mutex::new(HashMap::new())),
             active_clients: Arc::new(RwLock::new(HashMap::new())),
+            jf_streams: Arc::new(RwLock::new(HashMap::new())),
             telemetry_tx,
         }
+    }
+
+    pub async fn register_jf_live_stream(
+        &self,
+        live_stream_id: &str,
+        owner_key: &str,
+        channel_id: &str,
+    ) {
+        let mut guard = self.jf_streams.write().await;
+        let now = Instant::now();
+        guard.retain(|_, v| v.expires_at > now);
+        if guard.len() >= 1024 {
+            if let Some(oldest) = guard.keys().next().cloned() {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(
+            live_stream_id.to_string(),
+            JfLiveStreamReservation {
+                owner_key: owner_key.to_string(),
+                channel_id: channel_id.to_string(),
+                expires_at: now + Duration::from_secs(3600),
+            },
+        );
+    }
+
+    pub fn mint_jf_stream_token(
+        &self,
+        channel_id: &str,
+        live_stream_id: &str,
+        owner_key: &str,
+    ) -> Result<String> {
+        let grant = JfStreamGrant {
+            ch: channel_id.to_string(),
+            sid: live_stream_id.to_string(),
+            owner: owner_key.to_string(),
+            exp: Utc::now().timestamp().saturating_add(3600),
+        };
+        let payload_json = serde_json::to_vec(&grant)
+            .map_err(|e| MonarrError::Internal(format!("serialize jf stream grant: {e}")))?;
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload_json);
+        let pepper = derive_livetv_pepper(&self.vault);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, pepper.as_slice());
+        let msg = format!("monarr-jf-stream-v1:{payload_b64}");
+        let sig = hmac::sign(&key, msg.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
+        Ok(format!("jfs_{payload_b64}.{sig_b64}"))
+    }
+
+    pub fn verify_jf_stream_token(
+        &self,
+        raw_token: &str,
+        channel_id: &str,
+        requested_client_id: Option<&str>,
+    ) -> Option<JfStreamGrant> {
+        let body = raw_token.trim().strip_prefix("jfs_")?;
+        let (payload_b64, sig_b64) = body.split_once('.')?;
+        let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
+        let pepper = derive_livetv_pepper(&self.vault);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, pepper.as_slice());
+        let msg = format!("monarr-jf-stream-v1:{payload_b64}");
+        hmac::verify(&key, msg.as_bytes(), &sig_bytes).ok()?;
+        let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+        let grant: JfStreamGrant = serde_json::from_slice(&payload_bytes).ok()?;
+        if grant.exp <= Utc::now().timestamp() {
+            return None;
+        }
+        if grant.ch != channel_id {
+            return None;
+        }
+        if let Some(cid) = requested_client_id {
+            if cid != grant.sid {
+                return None;
+            }
+        }
+        Some(grant)
+    }
+
+    /// Acquire a bounded guard for passthrough VOD/timeshift HTTP proxy streams, enforcing
+    /// `MemoryPressureLevel::Hard` shedding, per-token `AtomicU32` caps, `max_total_clients`,
+    /// per-provider `Semaphore`, and registering the session in `active_clients` for live telemetry
+    /// and `kick_client` cancellation.
+    pub async fn acquire_passthrough_guard(
+        &self,
+        source_id: &str,
+        max_connections: usize,
+        channel_id: &str,
+        channel_name: &str,
+        client: ClientConnectMeta,
+    ) -> Result<PassthroughGuard> {
+        let pressure = self.memory.pressure_level();
+        if pressure == MemoryPressureLevel::Hard && !client.is_admin {
+            return Err(MonarrError::Policy(
+                "shedding non-admin Live TV passthrough stream under Hard memory pressure".into(),
+            ));
+        }
+
+        let client_session_id = match client.requested_session_id.as_deref() {
+            Some(req_id) => {
+                if !is_valid_client_session_id(req_id) {
+                    return Err(MonarrError::Parse(
+                        "invalid client_id format (expected ^[A-Za-z0-9_-]{8,64}$)".into(),
+                    ));
+                }
+                req_id.to_string()
+            }
+            None => format!("pt-{}", &Uuid::new_v4().simple().to_string()[..12]),
+        };
+
+        let client_slot_guard = if let Some(tok_id) = &client.token_id {
+            let cap = client.max_concurrent_streams.max(1);
+            let counter = self.get_or_create_client_counter(tok_id);
+            let mut cur = counter.load(Ordering::SeqCst);
+            loop {
+                if cur >= cap {
+                    return Err(MonarrError::RateLimited {
+                        retry_after_ms: 5_000,
+                    });
+                }
+                match counter.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+            Some(ClientSlotGuard { counter })
+        } else {
+            None
+        };
+
+        let provider_sem = self.get_or_create_provider_sem(source_id, max_connections.max(1));
+        let Ok(provider_permit) = provider_sem.try_acquire_owned() else {
+            return Err(MonarrError::RateLimited {
+                retry_after_ms: 5_000,
+            });
+        };
+
+        let bytes_sent = Arc::new(AtomicU64::new(0));
+        let lag_events = Arc::new(AtomicU64::new(0));
+        let kick = CancellationToken::new();
+
+        {
+            let mut clients_guard = self.active_clients.write().await;
+            if clients_guard.len() >= self.cfg.max_total_clients.max(1) {
+                return Err(MonarrError::RateLimited {
+                    retry_after_ms: 5_000,
+                });
+            }
+            if clients_guard.contains_key(&client_session_id) {
+                return Err(MonarrError::Policy(
+                    "client session id already active".into(),
+                ));
+            }
+            clients_guard.insert(
+                client_session_id.clone(),
+                ActiveClientEntry {
+                    info: ClientSessionInfo {
+                        client_session_id: client_session_id.clone(),
+                        channel_id: channel_id.to_string(),
+                        channel_name: channel_name.to_string(),
+                        profile_id: "passthrough".into(),
+                        token_id: client.token_id.clone(),
+                        client_name: client.client_name.clone(),
+                        client_ip: client.client_ip.clone(),
+                        protocol: client.protocol.clone(),
+                        started_at: Utc::now(),
+                        bytes_sent: 0,
+                        lag_events: 0,
+                    },
+                    owner_key: client.owner_key.clone(),
+                    bytes_sent: Arc::clone(&bytes_sent),
+                    lag_events,
+                    kick: kick.clone(),
+                },
+            );
+        }
+
+        Ok(PassthroughGuard {
+            hub: self.clone(),
+            client_session_id,
+            bytes_sent,
+            kick,
+            _provider_permit: provider_permit,
+            _client_slot_guard: client_slot_guard,
+        })
     }
 
     /// Subscribe a downstream client to `(channel, profile)`.
@@ -233,6 +451,18 @@ impl StreamHub {
                 "shedding non-admin Live TV stream start under Hard memory pressure".into(),
             ));
         }
+
+        let client_session_id = match client.requested_session_id.as_deref() {
+            Some(req_id) => {
+                if !is_valid_client_session_id(req_id) {
+                    return Err(MonarrError::Parse(
+                        "invalid client_id format (expected ^[A-Za-z0-9_-]{8,64}$)".into(),
+                    ));
+                }
+                req_id.to_string()
+            }
+            None => format!("cli-{}", &Uuid::new_v4().simple().to_string()[..12]),
+        };
 
         // Opt-in HTTP 302 redirect mode (requires explicit allow_redirect_expose == true).
         if profile.kind.eq_ignore_ascii_case("redirect") {
@@ -266,13 +496,18 @@ impl StreamHub {
             None
         };
 
-        // Global total client cap
+        // Global total client cap + requested_session_id uniqueness precheck
         {
             let clients_guard = self.active_clients.read().await;
             if clients_guard.len() >= self.cfg.max_total_clients.max(1) {
                 return Err(MonarrError::RateLimited {
                     retry_after_ms: 5_000,
                 });
+            }
+            if clients_guard.contains_key(&client_session_id) {
+                return Err(MonarrError::Policy(
+                    "client session id already active".into(),
+                ));
             }
         }
 
@@ -298,16 +533,17 @@ impl StreamHub {
             pb.snapshot_for_join().into()
         };
 
-        let new_count = session.client_count.fetch_add(1, Ordering::SeqCst) + 1;
-        session.drain_notify.notify_waiters();
-
-        let client_session_id = format!("cli-{}", &Uuid::new_v4().simple().to_string()[..12]);
         let bytes_sent = Arc::new(AtomicU64::new(0));
         let lag_events = Arc::new(AtomicU64::new(0));
         let kick = CancellationToken::new();
 
         {
             let mut clients_guard = self.active_clients.write().await;
+            if clients_guard.contains_key(&client_session_id) {
+                return Err(MonarrError::Policy(
+                    "client session id already active".into(),
+                ));
+            }
             clients_guard.insert(
                 client_session_id.clone(),
                 ActiveClientEntry {
@@ -324,12 +560,16 @@ impl StreamHub {
                         bytes_sent: 0,
                         lag_events: 0,
                     },
+                    owner_key: client.owner_key.clone(),
                     bytes_sent: Arc::clone(&bytes_sent),
                     lag_events: Arc::clone(&lag_events),
                     kick: kick.clone(),
                 },
             );
         }
+
+        let new_count = session.client_count.fetch_add(1, Ordering::SeqCst) + 1;
+        session.drain_notify.notify_waiters();
 
         self.events.publish(MonarrEvent::LiveTvSessionChanged {
             channel_id: channel.id.clone(),
@@ -637,51 +877,93 @@ impl StreamHub {
                     &upstream,
                     &eff_profile,
                     attempt_cancel_pump,
-                    |chunk, pat, pmt| {
-                        if !started_streaming {
-                            started_streaming = true;
-                            tracker.begin_streaming();
-                            *sess_for_pump
-                                .state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = FailoverState::Streaming;
+                    |event| match event {
+                        PumpEvent::Ts { chunk, pat, pmt } => {
+                            if !started_streaming {
+                                started_streaming = true;
+                                tracker.begin_streaming();
+                                *sess_for_pump
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = FailoverState::Streaming;
+                            }
+                            let n = chunk.len() as u64;
+                            sess_for_pump.bytes_total.fetch_add(n, Ordering::Relaxed);
+                            bitrate_window_bytes = bitrate_window_bytes.saturating_add(n);
+                            let elapsed = bitrate_window_start.elapsed();
+                            if elapsed >= Duration::from_secs(1) {
+                                let bps = ((bitrate_window_bytes as f64 * 8.0)
+                                    / elapsed.as_secs_f64())
+                                    as u64;
+                                sess_for_pump.bitrate_bps.store(bps, Ordering::Relaxed);
+                                bitrate_window_start = Instant::now();
+                                bitrate_window_bytes = 0;
+                            }
+                            if tracker.record_bytes(n) {
+                                health_reset_needed = true;
+                            }
+                            // Only evaluate throughput starvation once streaming has begun so slow
+                            // ffmpeg HLS startup cannot trigger premature 10s starvation aborts.
+                            if started_streaming && tracker.check_starvation() {
+                                starved = true;
+                                return false;
+                            }
+                            {
+                                let mut pb = sess_for_pump
+                                    .prebuffer
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                pb.push(chunk.clone(), pat, pmt);
+                            }
+                            seq_counter = seq_counter.wrapping_add(1);
+                            let _ = sess_for_pump.tx.send(StreamChunk {
+                                seq: seq_counter,
+                                data: chunk,
+                            });
+                            true
                         }
-                        let n = chunk.len() as u64;
-                        sess_for_pump.bytes_total.fetch_add(n, Ordering::Relaxed);
-                        bitrate_window_bytes = bitrate_window_bytes.saturating_add(n);
-                        let elapsed = bitrate_window_start.elapsed();
-                        if elapsed >= Duration::from_secs(1) {
-                            let bps = ((bitrate_window_bytes as f64 * 8.0) / elapsed.as_secs_f64())
-                                as u64;
-                            sess_for_pump.bitrate_bps.store(bps, Ordering::Relaxed);
-                            bitrate_window_start = Instant::now();
-                            bitrate_window_bytes = 0;
+                        PumpEvent::HlsDiskBytes(delta) => {
+                            if delta > 0 {
+                                if !started_streaming {
+                                    started_streaming = true;
+                                    tracker.begin_streaming();
+                                    *sess_for_pump
+                                        .state
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) =
+                                        FailoverState::Streaming;
+                                }
+                                sess_for_pump
+                                    .bytes_total
+                                    .fetch_add(delta, Ordering::Relaxed);
+                                bitrate_window_bytes = bitrate_window_bytes.saturating_add(delta);
+                                if tracker.record_bytes(delta) {
+                                    health_reset_needed = true;
+                                }
+                            }
+                            let elapsed = bitrate_window_start.elapsed();
+                            if elapsed >= Duration::from_secs(1) {
+                                let bps = ((bitrate_window_bytes as f64 * 8.0)
+                                    / elapsed.as_secs_f64())
+                                    as u64;
+                                sess_for_pump.bitrate_bps.store(bps, Ordering::Relaxed);
+                                bitrate_window_start = Instant::now();
+                                bitrate_window_bytes = 0;
+                            }
+                            // Only evaluate throughput starvation once streaming has begun so slow
+                            // ffmpeg HLS startup cannot trigger premature 10s starvation aborts.
+                            if started_streaming && tracker.check_starvation() {
+                                starved = true;
+                                return false;
+                            }
+                            true
                         }
-                        if tracker.record_bytes(n) {
-                            health_reset_needed = true;
-                        }
-                        if tracker.check_starvation() {
-                            starved = true;
-                            return false;
-                        }
-                        {
-                            let mut pb = sess_for_pump
-                                .prebuffer
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            pb.push(chunk.clone(), pat, pmt);
-                        }
-                        seq_counter = seq_counter.wrapping_add(1);
-                        let _ = sess_for_pump.tx.send(StreamChunk {
-                            seq: seq_counter,
-                            data: chunk,
-                        });
-                        true
                     },
                 );
                 tokio::pin!(pump_fut);
 
                 let mut drain_timer_active = false;
+                let mut pre_drain_state = FailoverState::Connecting;
                 let drain_sleep = tokio::time::sleep(drain_grace);
                 tokio::pin!(drain_sleep);
 
@@ -701,11 +983,16 @@ impl StreamHub {
                                 if !drain_timer_active {
                                     drain_timer_active = true;
                                     drain_sleep.as_mut().reset(tokio::time::Instant::now() + drain_grace);
-                                    *session.state.lock().unwrap_or_else(|e| e.into_inner()) = FailoverState::Draining;
+                                    let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    pre_drain_state = *st;
+                                    *st = FailoverState::Draining;
                                 }
                             } else if drain_timer_active {
                                 drain_timer_active = false;
-                                *session.state.lock().unwrap_or_else(|e| e.into_inner()) = FailoverState::Streaming;
+                                let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+                                if *st == FailoverState::Draining {
+                                    *st = pre_drain_state;
+                                }
                             }
                         }
                         _ = &mut drain_sleep, if drain_timer_active => {
@@ -716,6 +1003,10 @@ impl StreamHub {
                                 break Ok(());
                             } else {
                                 drain_timer_active = false;
+                                let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+                                if *st == FailoverState::Draining {
+                                    *st = pre_drain_state;
+                                }
                             }
                         }
                     }
@@ -824,6 +1115,11 @@ impl StreamHub {
     async fn wait_drain_grace(&self, session: &Arc<ChannelSession>, grace: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + grace;
         loop {
+            // Register and enable the waiter BEFORE checking `client_count` so a concurrent
+            // `subscribe_channel` increment + `notify_waiters()` can never be missed.
+            let notified = session.drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if session.client_count.load(Ordering::SeqCst) > 0 {
                 return false;
             }
@@ -832,7 +1128,7 @@ impl StreamHub {
                 return true;
             }
             let remaining = deadline - now;
-            let _ = tokio::time::timeout(remaining, session.drain_notify.notified()).await;
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
 
@@ -941,10 +1237,10 @@ impl StreamHub {
         map.keys().map(|(cid, _)| cid.clone()).collect()
     }
 
-    /// Publish a 1 Hz telemetry tick ONLY when `active_channels > 0`.
+    /// Publish a 1 Hz telemetry tick ONLY when `active_channels > 0 || active_clients > 0`.
     pub async fn publish_telemetry_tick_if_active(&self) {
         let snap = self.telemetry_snapshot().await;
-        if snap.active_channels == 0 {
+        if snap.active_channels == 0 && snap.active_clients == 0 {
             return;
         }
         self.events.publish(MonarrEvent::LiveTvTelemetryTick {
@@ -965,9 +1261,52 @@ impl StreamHub {
 
     /// Admin hook: disconnect a specific client session by `client_session_id`.
     pub async fn kick_client(&self, client_session_id: &str) -> Result<bool> {
-        let map = self.active_clients.read().await;
-        if let Some(entry) = map.get(client_session_id) {
-            entry.kick.cancel();
+        let kicked = {
+            let map = self.active_clients.read().await;
+            if let Some(entry) = map.get(client_session_id) {
+                entry.kick.cancel();
+                true
+            } else {
+                false
+            }
+        };
+        let mut res_guard = self.jf_streams.write().await;
+        let removed_res = res_guard.remove(client_session_id).is_some();
+        Ok(kicked || removed_res)
+    }
+
+    /// Scoped disconnect hook for Jellyfin `/LiveTv/LiveStreams/Close`: enforces ownership unless
+    /// `is_admin == true`, returning `MonarrError::Policy` (`403 Forbidden`) on owner mismatch.
+    pub async fn kick_client_for_owner(
+        &self,
+        client_session_id: &str,
+        caller_owner_key: &str,
+        is_admin: bool,
+    ) -> Result<bool> {
+        {
+            let map = self.active_clients.read().await;
+            if let Some(entry) = map.get(client_session_id) {
+                if !is_admin && entry.owner_key.as_deref() != Some(caller_owner_key) {
+                    return Err(MonarrError::Policy(
+                        "live stream belongs to another authenticated client".into(),
+                    ));
+                }
+                entry.kick.cancel();
+                drop(map);
+                self.jf_streams.write().await.remove(client_session_id);
+                return Ok(true);
+            }
+        }
+        let mut res_guard = self.jf_streams.write().await;
+        let now = Instant::now();
+        res_guard.retain(|_, v| v.expires_at > now);
+        if let Some(res) = res_guard.get(client_session_id) {
+            if !is_admin && res.owner_key != caller_owner_key {
+                return Err(MonarrError::Policy(
+                    "live stream belongs to another authenticated client".into(),
+                ));
+            }
+            res_guard.remove(client_session_id);
             return Ok(true);
         }
         Ok(false)
@@ -1063,6 +1402,45 @@ impl Drop for ClientSlotGuard {
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
                 Some(v.saturating_sub(1))
             });
+    }
+}
+
+/// Guard for passthrough HTTP streams (`proxy_passthrough_http` VOD/timeshift) holding provider
+/// semaphore, per-token stream cap, `active_clients` telemetry registration, and `kick` cancel.
+pub struct PassthroughGuard {
+    hub: StreamHub,
+    client_session_id: String,
+    bytes_sent: Arc<AtomicU64>,
+    kick: CancellationToken,
+    _provider_permit: OwnedSemaphorePermit,
+    _client_slot_guard: Option<ClientSlotGuard>,
+}
+
+impl PassthroughGuard {
+    pub fn client_session_id(&self) -> &str {
+        &self.client_session_id
+    }
+
+    pub fn kick_token(&self) -> &CancellationToken {
+        &self.kick
+    }
+
+    pub fn record_bytes(&self, n: u64) {
+        self.bytes_sent.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+impl Drop for PassthroughGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.hub.active_clients.try_write() {
+            guard.remove(&self.client_session_id);
+        } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let hub = self.hub.clone();
+            let cid = self.client_session_id.clone();
+            rt.spawn(async move {
+                hub.active_clients.write().await.remove(&cid);
+            });
+        }
     }
 }
 

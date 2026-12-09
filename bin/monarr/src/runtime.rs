@@ -7,7 +7,6 @@ use monarr_core::config::ArrAppKind;
 ))]
 use monarr_core::CatalogItem;
 #[cfg(any(
-    feature = "bt-native",
     feature = "bt-external",
     feature = "usenet",
     feature = "crossseed",
@@ -22,7 +21,6 @@ use monarr_core::{
     SecretString, SecretVault, KNOWN_SECRETS,
 };
 #[cfg(any(
-    feature = "bt-native",
     feature = "bt-external",
     feature = "usenet",
     feature = "crossseed",
@@ -61,16 +59,9 @@ use monarr_arr::postops::checkrr::IntegrityEngine;
 use monarr_arr::postops::kometa::CollectionsEngine;
 #[cfg(feature = "transcode")]
 use monarr_arr::postops::tdarr::TranscodeEngine;
-#[cfg(feature = "bt-native")]
-use monarr_bt::NativeBtEngine;
 #[cfg(all(
     not(feature = "bt-external"),
-    any(
-        feature = "bt-native",
-        feature = "usenet",
-        feature = "crossseed",
-        feature = "guardian"
-    )
+    any(feature = "usenet", feature = "crossseed", feature = "guardian")
 ))]
 use monarr_clients::TransferRouter;
 #[cfg(feature = "bt-external")]
@@ -118,6 +109,16 @@ pub struct IrcBridgeTelemetry {
     pub last_poll_at: Option<String>,
     pub last_reply_at: Option<String>,
     pub last_error: Option<String>,
+}
+
+#[cfg(feature = "bt-external")]
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct QbitHookTelemetry {
+    pub last_hook_at: Option<String>,
+    pub last_hook_latency_ms: Option<u64>,
+    pub last_event: Option<String>,
+    pub last_torrent_id: Option<String>,
+    pub total_hooks: u64,
 }
 
 const ARTWORK_ENRICHMENT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(8);
@@ -406,17 +407,25 @@ pub struct MonarrRuntime {
     #[cfg(feature = "indexers")]
     pub btn_rpc: Arc<RwLock<Option<Arc<monarr_indexers::btn_rpc::BtnJsonRpcClient>>>>,
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     pub transfers: TransferRouter,
-    #[cfg(feature = "bt-native")]
-    pub bt_native: NativeBtEngine,
     #[cfg(feature = "bt-external")]
     pub bt_external_backends: Arc<RwLock<Vec<Arc<dyn monarr_core::TransferBackend>>>>,
+    #[cfg(feature = "bt-external")]
+    pub qbit_sigterm_tracker: monarr_clients::qbit_supervisor::SingleSigtermTracker,
+    #[cfg(feature = "bt-external")]
+    pub qbit_hook_telemetry:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, QbitHookTelemetry>>>,
+    #[cfg(feature = "bt-external")]
+    pub qbit_tuners: Arc<
+        tokio::sync::Mutex<
+            std::collections::HashMap<String, monarr_clients::qbit_tuner::QbitTuner>,
+        >,
+    >,
     #[cfg(feature = "usenet")]
     pub usenet: Arc<UsenetEngine>,
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
@@ -694,6 +703,7 @@ impl MonarrRuntime {
             core_tasks.push(("globe_wan_detect", wan_handle));
         }
         let registry = ModuleRegistry::new(events.clone(), root_cancel.clone());
+        let restart_policy = default_module_restart_policy();
 
         #[cfg(feature = "indexers")]
         let indexers = {
@@ -712,14 +722,14 @@ impl MonarrRuntime {
         };
         #[cfg(feature = "indexers")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(indexers.clone()),
                 cfg.modules.is_enabled(ModuleId::Indexers),
+                restart_policy,
             )
             .await;
 
         #[cfg(any(
-            feature = "bt-native",
             feature = "bt-external",
             feature = "usenet",
             feature = "crossseed",
@@ -727,7 +737,6 @@ impl MonarrRuntime {
         ))]
         let transfers = {
             let router = TransferRouter::new(cfg.clients.clone());
-            router.set_approved_native_trackers(cfg.bt_native.approved_private_trackers.clone());
             let reg_pred = registry.clone();
             router.set_backend_enabled_predicate(Arc::new(move |kind| {
                 reg_pred.is_enabled_sync(TransferRouter::module_id_for_backend_kind(kind))
@@ -735,51 +744,49 @@ impl MonarrRuntime {
             router
         };
 
-        #[cfg(feature = "bt-native")]
-        let bt_native = {
-            let bt = NativeBtEngine::new_with_admission(
-                cfg.bt_native.clone(),
-                db.clone(),
-                storage.clone(),
-                events.clone(),
-                admission.clone(),
-            )?;
-            let enabled = cfg.modules.is_enabled(ModuleId::BtNative);
-            registry.register(Arc::new(bt.clone()), enabled).await;
-            if enabled {
-                transfers.register_backend(Arc::new(bt.clone())).await;
-            }
-            bt
-        };
-
         #[cfg(feature = "bt-external")]
         let bt_external_backends = {
             let mut ext_backends: Vec<Arc<dyn monarr_core::TransferBackend>> = Vec::new();
-            if let Some(ref qb_cfg) = cfg.clients.qbittorrent {
-                let qb = QbittorrentBackend::new(qb_cfg.clone())?;
-                ext_backends.push(Arc::new(qb));
+            let mut qbit_backends: Vec<Arc<QbittorrentBackend>> = Vec::new();
+            for mut qb_cfg in cfg.clients.all_qbittorrent_configs() {
+                let pw_raw = qb_cfg.password.expose_secret().trim();
+                if pw_raw == "[REDACTED]" || pw_raw.starts_with("${secret:") {
+                    qb_cfg.password = SecretString::new(String::new());
+                }
+                if qb_cfg.api_key.as_ref().is_some_and(|s| {
+                    let t = s.expose_secret().trim();
+                    t.is_empty() || t == "[REDACTED]" || t.starts_with("${secret:")
+                }) {
+                    qb_cfg.api_key = None;
+                }
+                let qb = Arc::new(QbittorrentBackend::new(qb_cfg)?);
+                qbit_backends.push(Arc::clone(&qb));
+                ext_backends.push(qb);
             }
-            for qb_cfg in &cfg.clients.qbittorrent_instances {
-                let qb = QbittorrentBackend::new(qb_cfg.clone())?;
-                ext_backends.push(Arc::new(qb));
-            }
+            let mut tr_backend: Option<Arc<dyn monarr_core::TransferBackend>> = None;
             if let Some(ref tr_cfg) = cfg.clients.transmission {
-                let tr = TransmissionBackend::new(tr_cfg.clone())?;
-                ext_backends.push(Arc::new(tr));
+                let tr: Arc<dyn monarr_core::TransferBackend> =
+                    Arc::new(TransmissionBackend::new(tr_cfg.clone())?);
+                tr_backend = Some(Arc::clone(&tr));
+                ext_backends.push(tr);
             }
             let enabled = cfg.modules.is_enabled(ModuleId::BtExternal);
             registry
-                .register(
+                .register_with_policy(
                     Arc::new(ExternalClientsModule::with_events(
                         transfers.clone(),
                         events.clone(),
                     )),
                     enabled,
+                    restart_policy,
                 )
                 .await;
             if enabled {
-                for b in &ext_backends {
-                    transfers.register_backend(Arc::clone(b)).await;
+                for qb in &qbit_backends {
+                    transfers.register_qbit_backend(Arc::clone(qb)).await;
+                }
+                if let Some(tr) = tr_backend {
+                    transfers.register_backend(tr).await;
                 }
             }
             Arc::new(RwLock::new(ext_backends))
@@ -790,7 +797,11 @@ impl MonarrRuntime {
             let usenet = Arc::new(UsenetEngine::new(cfg.usenet.clone()));
             let enabled = cfg.modules.is_enabled(ModuleId::Usenet);
             registry
-                .register(Arc::clone(&usenet) as Arc<dyn monarr_core::Module>, enabled)
+                .register_with_policy(
+                    Arc::clone(&usenet) as Arc<dyn monarr_core::Module>,
+                    enabled,
+                    restart_policy,
+                )
                 .await;
             if enabled {
                 transfers
@@ -842,17 +853,19 @@ impl MonarrRuntime {
 
         #[cfg(feature = "media-tv")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(monarr_media::TvMediaModule::new(Arc::clone(&media))),
                 cfg.modules.is_enabled(ModuleId::MediaTv),
+                restart_policy,
             )
             .await;
 
         #[cfg(feature = "media-movies")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(monarr_media::MovieMediaModule::new(Arc::clone(&media))),
                 cfg.modules.is_enabled(ModuleId::MediaMovies),
+                restart_policy,
             )
             .await;
 
@@ -886,9 +899,10 @@ impl MonarrRuntime {
         };
         #[cfg(feature = "media-subtitles")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(bazarr.clone()),
                 cfg.modules.is_enabled(ModuleId::MediaSubtitles),
+                restart_policy,
             )
             .await;
 
@@ -920,9 +934,10 @@ impl MonarrRuntime {
         guardian.attach_cleanuperr(cleanuperr_runner.clone());
         #[cfg(feature = "guardian")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(guardian.clone()),
                 cfg.modules.is_enabled(ModuleId::Guardian),
+                restart_policy,
             )
             .await;
 
@@ -955,9 +970,10 @@ impl MonarrRuntime {
         };
         #[cfg(feature = "crossseed")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(crossseed.clone()),
                 cfg.modules.is_enabled(ModuleId::CrossSeed),
+                restart_policy,
             )
             .await;
 
@@ -989,9 +1005,10 @@ impl MonarrRuntime {
         };
         #[cfg(feature = "racer")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(racer.clone()),
                 cfg.modules.is_enabled(ModuleId::Racer),
+                restart_policy,
             )
             .await;
 
@@ -1020,12 +1037,31 @@ impl MonarrRuntime {
         }
 
         #[cfg(feature = "mediaserver")]
-        let mediaserver = MediaServerEngine::new(cfg.mediaserver.clone(), db.clone());
+        let mediaserver = {
+            let mut eng = MediaServerEngine::new(cfg.mediaserver.clone(), db.clone())
+                .with_allowed_media_roots(collect_mediaserver_allowed_roots(&cfg));
+            #[cfg(feature = "web")]
+            {
+                let (sess_hdr, sess_nonce) = monarr_web::internal_session_auth_header();
+                let (lan_hdr, lan_nonce) = monarr_web::internal_lan_bypass_header();
+                eng = eng
+                    .with_trusted_internal_header(sess_hdr, sess_nonce)
+                    .with_trusted_internal_header(lan_hdr, lan_nonce);
+            }
+            if let Some(ref tok) = cfg.web.auth_token {
+                let raw = tok.expose_secret().trim();
+                if !raw.is_empty() {
+                    eng = eng.with_auth_token(raw);
+                }
+            }
+            eng
+        };
         #[cfg(feature = "mediaserver")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(mediaserver.clone()),
                 cfg.modules.is_enabled(ModuleId::MediaServer),
+                restart_policy,
             )
             .await;
 
@@ -1039,9 +1075,10 @@ impl MonarrRuntime {
         .await?;
         #[cfg(feature = "plex")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(plex.clone()),
                 cfg.modules.is_enabled(ModuleId::Plex),
+                restart_policy,
             )
             .await;
         #[cfg(all(feature = "plex", any(feature = "media-tv", feature = "media-movies")))]
@@ -1062,12 +1099,13 @@ impl MonarrRuntime {
         let rss_feeds = monarr_arr::domains::feeds::RssFeedEngine::from_youtube(&youtube);
         #[cfg(feature = "media-feeds")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(monarr_arr::domains::feeds::FeedsMediaModule::with_rss(
                     youtube.clone(),
                     rss_feeds.clone(),
                 )),
                 cfg.modules.is_enabled(ModuleId::MediaFeeds),
+                restart_policy,
             )
             .await;
 
@@ -1075,9 +1113,10 @@ impl MonarrRuntime {
         let tdarr = TranscodeEngine::new(cfg.arr.transcode.clone(), db.clone(), events.clone());
         #[cfg(feature = "transcode")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(tdarr.clone()),
                 cfg.modules.is_enabled(ModuleId::Transcode),
+                restart_policy,
             )
             .await;
 
@@ -1085,9 +1124,10 @@ impl MonarrRuntime {
         let checkrr = IntegrityEngine::new(cfg.arr.integrity.clone(), db.clone(), events.clone());
         #[cfg(feature = "integrity")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(checkrr.clone()),
                 cfg.modules.is_enabled(ModuleId::Integrity),
+                restart_policy,
             )
             .await;
 
@@ -1143,9 +1183,10 @@ impl MonarrRuntime {
         };
         #[cfg(feature = "collections")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(kometa.clone()),
                 cfg.modules.is_enabled(ModuleId::Collections),
+                restart_policy,
             )
             .await;
 
@@ -1155,9 +1196,10 @@ impl MonarrRuntime {
                 .with_http_pool(http_pool.clone());
         #[cfg(feature = "policy-sync")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(recyclarr.clone()),
                 cfg.modules.is_enabled(ModuleId::PolicySync),
+                restart_policy,
             )
             .await;
 
@@ -1176,9 +1218,10 @@ impl MonarrRuntime {
         };
         #[cfg(feature = "requests")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(seerr.clone()),
                 cfg.modules.is_enabled(ModuleId::Requests),
+                restart_policy,
             )
             .await;
 
@@ -1218,9 +1261,10 @@ impl MonarrRuntime {
         };
         #[cfg(feature = "retention")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(maintainerr.clone()),
                 cfg.modules.is_enabled(ModuleId::Retention),
+                restart_policy,
             )
             .await;
 
@@ -1233,9 +1277,10 @@ impl MonarrRuntime {
                 }));
         #[cfg(feature = "notifications")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(notifiarr.clone()),
                 cfg.modules.is_enabled(ModuleId::Notifications),
+                restart_policy,
             )
             .await;
 
@@ -1270,9 +1315,10 @@ impl MonarrRuntime {
         };
         #[cfg(feature = "live-tv")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(livetv.clone()),
                 cfg.modules.is_enabled(ModuleId::LiveTv),
+                restart_policy,
             )
             .await;
 
@@ -1280,9 +1326,10 @@ impl MonarrRuntime {
         let horizon = Arc::new(HorizonEngine::new(Arc::clone(&shared_cfg), db.clone())?);
         #[cfg(feature = "horizon")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::clone(&horizon) as Arc<dyn monarr_core::Module>,
                 cfg.modules.is_enabled(ModuleId::Horizon),
+                restart_policy,
             )
             .await;
 
@@ -1308,7 +1355,6 @@ impl MonarrRuntime {
             #[cfg(not(feature = "indexers"))]
             let resolver: Arc<dyn monarr_core::AnnounceDownloadResolver> = Arc::new(racer_resolver);
             #[cfg(any(
-                feature = "bt-native",
                 feature = "bt-external",
                 feature = "usenet",
                 feature = "crossseed",
@@ -1317,13 +1363,30 @@ impl MonarrRuntime {
             let tb_opt: Option<Arc<dyn monarr_core::TransferBackend>> =
                 Some(Arc::new(transfers.clone()));
             #[cfg(not(any(
-                feature = "bt-native",
                 feature = "bt-external",
                 feature = "usenet",
                 feature = "crossseed",
                 feature = "guardian"
             )))]
             let tb_opt: Option<Arc<dyn monarr_core::TransferBackend>> = None;
+
+            #[cfg(any(
+                feature = "bt-external",
+                feature = "usenet",
+                feature = "crossseed",
+                feature = "guardian"
+            ))]
+            let free_space_opt: Option<Arc<dyn monarr_racer::RacerFreeSpaceProvider>> =
+                Some(Arc::new(RuntimeRacerFreeSpaceProvider {
+                    transfers: transfers.clone(),
+                }));
+            #[cfg(not(any(
+                feature = "bt-external",
+                feature = "usenet",
+                feature = "crossseed",
+                feature = "guardian"
+            )))]
+            let free_space_opt: Option<Arc<dyn monarr_racer::RacerFreeSpaceProvider>> = None;
 
             #[cfg(feature = "notifications")]
             let notif_sink: Option<Arc<dyn monarr_racer::RacerNotificationSink>> =
@@ -1346,6 +1409,7 @@ impl MonarrRuntime {
             racer.set_action_deps(monarr_racer::ActionExecutionDeps {
                 resolver: Some(resolver),
                 transfer_backend: tb_opt,
+                free_space_provider: free_space_opt,
                 notification_sink: notif_sink,
                 cross_seed_sink: cs_sink,
                 secret_provider: Some(secret_provider),
@@ -1478,17 +1542,20 @@ impl MonarrRuntime {
             #[cfg(feature = "indexers")]
             btn_rpc: Arc::new(RwLock::new(None)),
             #[cfg(any(
-                feature = "bt-native",
                 feature = "bt-external",
                 feature = "usenet",
                 feature = "crossseed",
                 feature = "guardian"
             ))]
             transfers,
-            #[cfg(feature = "bt-native")]
-            bt_native,
             #[cfg(feature = "bt-external")]
             bt_external_backends,
+            #[cfg(feature = "bt-external")]
+            qbit_sigterm_tracker: monarr_clients::qbit_supervisor::SingleSigtermTracker::new(),
+            #[cfg(feature = "bt-external")]
+            qbit_hook_telemetry: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            #[cfg(feature = "bt-external")]
+            qbit_tuners: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             #[cfg(feature = "usenet")]
             usenet,
             #[cfg(any(feature = "media-tv", feature = "media-movies"))]
@@ -1569,9 +1636,10 @@ impl MonarrRuntime {
         );
         #[cfg(feature = "mcp")]
         registry
-            .register(
+            .register_with_policy(
                 Arc::new(mcp_server.clone()),
                 cfg.modules.is_enabled(ModuleId::Mcp),
+                restart_policy,
             )
             .await;
 
@@ -1658,7 +1726,11 @@ impl MonarrRuntime {
             )
             .with_livetv_router(livetv_router);
             registry
-                .register(Arc::new(web_mod), cfg.modules.is_enabled(ModuleId::Web))
+                .register_with_policy(
+                    Arc::new(web_mod),
+                    cfg.modules.is_enabled(ModuleId::Web),
+                    restart_policy,
+                )
                 .await;
         }
 
@@ -1704,6 +1776,7 @@ impl MonarrRuntime {
                     initial_delay: std::time::Duration::from_secs(30),
                     jitter_pct: 10,
                     admission: Some(monarr_kernel::AdmissionKind::DbMaintenance),
+                    timeout: std::time::Duration::from_secs(120),
                 },
                 move || {
                     let maint_db = maint_db.clone();
@@ -1760,6 +1833,7 @@ impl MonarrRuntime {
                         initial_delay: std::time::Duration::from_secs(60),
                         jitter_pct: 10,
                         admission: Some(monarr_kernel::AdmissionKind::DbMaintenance),
+                        timeout: std::time::Duration::from_secs(60),
                     },
                     move || {
                         let auth_prune = auth_prune.clone();
@@ -2331,7 +2405,6 @@ impl MonarrRuntime {
             trigger_wan_home_if_needed(&runtime.globe, &cfg_snap);
         }
         #[cfg(any(
-            feature = "bt-native",
             feature = "bt-external",
             feature = "usenet",
             feature = "crossseed",
@@ -3223,18 +3296,6 @@ impl MonarrRuntime {
         if id == ModuleId::Plex {
             self.media.set_plex_handled_externally(enabled);
         }
-        #[cfg(feature = "bt-native")]
-        if id == ModuleId::BtNative {
-            if enabled {
-                self.transfers
-                    .register_backend(Arc::new(self.bt_native.clone()))
-                    .await;
-            } else {
-                self.transfers
-                    .unregister_backend_kind(monarr_core::TransferBackendKind::NativeBt)
-                    .await;
-            }
-        }
         #[cfg(feature = "usenet")]
         if id == ModuleId::Usenet {
             if enabled {
@@ -3251,21 +3312,706 @@ impl MonarrRuntime {
         }
         #[cfg(feature = "bt-external")]
         if id == ModuleId::BtExternal {
-            if enabled {
-                let backends = self.bt_external_backends.read().await.clone();
-                for b in backends {
-                    self.transfers.register_backend(b).await;
-                }
-            } else {
-                self.transfers
-                    .unregister_backend_kind(monarr_core::TransferBackendKind::Qbittorrent)
-                    .await;
-                self.transfers
-                    .unregister_backend_kind(monarr_core::TransferBackendKind::Transmission)
-                    .await;
-            }
+            let cfg = self.config.read().await.clone();
+            self.reconcile_external_transfer_backends(&cfg).await?;
         }
         Ok(desc)
+    }
+
+    #[cfg(feature = "bt-external")]
+    pub(crate) async fn reconcile_external_transfer_backends(
+        &self,
+        cfg: &MonarrConfig,
+    ) -> Result<()> {
+        let enabled = self.registry.is_enabled_sync(ModuleId::BtExternal);
+        let mut qbit_cfgs = cfg.clients.all_qbittorrent_configs();
+        for qb_cfg in &mut qbit_cfgs {
+            let pw_raw = qb_cfg.password.expose_secret().trim();
+            if pw_raw == "[REDACTED]" || pw_raw.starts_with("${secret:") {
+                qb_cfg.password = SecretString::new(String::new());
+            }
+            if qb_cfg.api_key.as_ref().is_some_and(|s| {
+                let t = s.expose_secret().trim();
+                t.is_empty() || t == "[REDACTED]" || t.starts_with("${secret:")
+            }) {
+                qb_cfg.api_key = None;
+            }
+            let mut vault_map = std::collections::HashMap::new();
+            for key in qb_cfg
+                .vault_password_keys()
+                .into_iter()
+                .chain(qb_cfg.vault_api_key_keys())
+            {
+                if let Ok(Some(sec)) = self.open_vault_secret_opt(&key).await {
+                    vault_map.insert(key, sec);
+                }
+            }
+            qb_cfg.password =
+                monarr_clients::resolve_qbit_vault_password(qb_cfg, |k| vault_map.get(k).cloned());
+            qb_cfg.api_key =
+                monarr_clients::resolve_qbit_vault_api_key(qb_cfg, |k| vault_map.get(k).cloned());
+            if qb_cfg.api_key.is_none() {
+                let explicit_slot = format!(
+                    "clients.qbittorrent.{}.api_key",
+                    qb_cfg.effective_instance_id()
+                );
+                if let Ok(Some(sec)) = self.open_vault_secret_opt(&explicit_slot).await {
+                    qb_cfg.api_key = Some(sec);
+                }
+            }
+        }
+
+        self.transfers
+            .unregister_backend_kind(monarr_core::TransferBackendKind::Transmission)
+            .await;
+
+        let mut next_ext: Vec<Arc<dyn monarr_core::TransferBackend>> = Vec::new();
+        if enabled {
+            self.transfers.replace_qbit_instances(qbit_cfgs).await?;
+            for qb in self.transfers.qbit_backends().await {
+                next_ext.push(qb);
+            }
+            if let Some(ref tr_cfg) = cfg.clients.transmission {
+                let tr: Arc<dyn monarr_core::TransferBackend> =
+                    Arc::new(TransmissionBackend::new(tr_cfg.clone())?);
+                self.transfers.register_backend(Arc::clone(&tr)).await;
+                next_ext.push(tr);
+            }
+        } else {
+            self.transfers.replace_qbit_instances(Vec::new()).await?;
+            for qb_cfg in qbit_cfgs {
+                if let Ok(qb) = QbittorrentBackend::new(qb_cfg) {
+                    next_ext.push(Arc::new(qb));
+                }
+            }
+            if let Some(ref tr_cfg) = cfg.clients.transmission {
+                if let Ok(tr) = TransmissionBackend::new(tr_cfg.clone()) {
+                    next_ext.push(Arc::new(tr));
+                }
+            }
+        }
+        *self.bt_external_backends.write().await = next_ext;
+        self.globe_inputs_cache.invalidate();
+        Ok(())
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn find_qbit_config(
+        &self,
+        instance_id: &str,
+    ) -> Result<monarr_core::config::QbittorrentConfig> {
+        let (_, q) = self.find_qbit_config_with_root(instance_id).await?;
+        Ok(q)
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn find_qbit_config_with_root(
+        &self,
+        instance_id: &str,
+    ) -> Result<(MonarrConfig, monarr_core::config::QbittorrentConfig)> {
+        let trimmed = instance_id.trim();
+        if trimmed.is_empty() {
+            return Err(MonarrError::Parse(
+                "qBittorrent instance_id cannot be empty".into(),
+            ));
+        }
+        let cfg = self.config.read().await.clone();
+        let found = cfg
+            .clients
+            .all_qbittorrent_configs()
+            .into_iter()
+            .find(|q| q.effective_instance_id().eq_ignore_ascii_case(trimmed))
+            .ok_or_else(|| {
+                MonarrError::NotFound(format!("qBittorrent instance '{trimmed}' not found"))
+            })?;
+        Ok((cfg, found))
+    }
+
+    #[cfg(feature = "bt-external")]
+    fn ensure_qbit_cfg_writable(
+        qbit_cfg: &monarr_core::config::QbittorrentConfig,
+        op: &str,
+    ) -> Result<()> {
+        if qbit_cfg.read_only {
+            return Err(MonarrError::Policy(format!(
+                "qBittorrent instance '{}' is configured read_only; {op} refused",
+                qbit_cfg.effective_instance_id()
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn ensure_qbit_backend_writable(&self, qb: &QbittorrentBackend, op: &str) -> Result<()> {
+        if qb.snapshot().await.read_only {
+            return Err(MonarrError::Policy(format!(
+                "qBittorrent instance '{}' is configured read_only; {op} refused",
+                qb.instance_id()
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "bt-external")]
+    fn sanitize_qbit_dir_slug(id: &str) -> String {
+        let cleaned: String = id
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if cleaned.is_empty() {
+            "qbittorrent".to_string()
+        } else {
+            cleaned
+        }
+    }
+
+    #[cfg(feature = "bt-external")]
+    fn validate_clean_qbit_path(raw: &str, label: &str) -> Result<std::path::PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(MonarrError::Policy(format!(
+                "{label} cannot be empty or contain NUL bytes"
+            )));
+        }
+        let path = std::path::PathBuf::from(trimmed);
+        for comp in path.components() {
+            if matches!(comp, std::path::Component::ParentDir) {
+                return Err(MonarrError::Policy(format!(
+                    "{label} '{trimmed}' contains forbidden '..' traversal segment"
+                )));
+            }
+        }
+        Ok(path)
+    }
+
+    #[cfg(feature = "bt-external")]
+    pub(crate) fn resolve_qbit_profile_dir(
+        cfg: &MonarrConfig,
+        qbit_cfg: &monarr_core::config::QbittorrentConfig,
+    ) -> Result<std::path::PathBuf> {
+        if let Some(ref raw) = qbit_cfg.profile_dir {
+            if !raw.trim().is_empty() {
+                return Self::validate_clean_qbit_path(raw, "profile_dir");
+            }
+        }
+        Ok(cfg
+            .general
+            .data_dir
+            .join("qbit")
+            .join(Self::sanitize_qbit_dir_slug(
+                &qbit_cfg.effective_instance_id(),
+            ))
+            .join("profile"))
+    }
+
+    #[cfg(feature = "bt-external")]
+    pub(crate) fn resolve_qbit_binary_path(
+        cfg: &MonarrConfig,
+        qbit_cfg: &monarr_core::config::QbittorrentConfig,
+    ) -> Result<std::path::PathBuf> {
+        if let Some(ref raw) = qbit_cfg.binary_path {
+            if !raw.trim().is_empty() {
+                return Self::validate_clean_qbit_path(raw, "binary_path");
+            }
+        }
+        Ok(cfg
+            .general
+            .data_dir
+            .join("qbit")
+            .join("bin")
+            .join("qbittorrent-nox"))
+    }
+
+    #[cfg(feature = "bt-external")]
+    pub(crate) fn resolve_qbit_hook_secret_path(
+        cfg: &MonarrConfig,
+        qbit_cfg: &monarr_core::config::QbittorrentConfig,
+    ) -> Result<std::path::PathBuf> {
+        if let Some(ref raw) = qbit_cfg.hook_secret_path {
+            if !raw.trim().is_empty() {
+                return Self::validate_clean_qbit_path(raw, "hook_secret_path");
+            }
+        }
+        Ok(cfg
+            .general
+            .data_dir
+            .join("qbit")
+            .join(Self::sanitize_qbit_dir_slug(
+                &qbit_cfg.effective_instance_id(),
+            ))
+            .join("hook.secret"))
+    }
+
+    #[cfg(feature = "bt-external")]
+    fn parse_qbit_host_port(raw_url: &str) -> (String, u16) {
+        if let Ok(parsed) = url::Url::parse(raw_url.trim()) {
+            let host = parsed.host_str().unwrap_or("127.0.0.1").to_string();
+            let port = parsed.port_or_known_default().unwrap_or(8080);
+            (host, port)
+        } else {
+            ("127.0.0.1".to_string(), 8080)
+        }
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn is_qbit_url_listening(raw_url: &str) -> bool {
+        let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+            return false;
+        };
+        let Some(host) = parsed.host_str().map(ToOwned::to_owned) else {
+            return false;
+        };
+        let Some(port) = parsed.port_or_known_default() else {
+            return false;
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            tokio::net::TcpStream::connect((host.as_str(), port)),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok())
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn active_strict_trackers_for_instance(&self, instance_id: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let transfers = self.transfers.list_transfers().await.unwrap_or_default();
+        let mut has_btn = false;
+        let mut has_ptp = false;
+        for t in transfers {
+            if !t.instance_id.is_empty() && !t.instance_id.eq_ignore_ascii_case(instance_id) {
+                continue;
+            }
+            if let Some(ref d) = t.tracker_domain {
+                if monarr_core::is_immutable_btn_tracker_domain(d) {
+                    has_btn = true;
+                }
+                if monarr_core::is_immutable_ptp_tracker_domain(d) {
+                    has_ptp = true;
+                }
+            }
+        }
+        if has_btn {
+            found.push("broadcasthe.net".to_string());
+        }
+        if has_ptp {
+            found.push("passthepopcorn.me".to_string());
+        }
+        found
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn seal_qbit_vault_secret(&self, key: &str, raw_value: &str, label: &str) -> Result<()> {
+        let hint = mask_secret_hint(raw_value);
+        let (ciphertext, nonce) = self.vault.seal(key, raw_value)?;
+        self.db
+            .upsert_vault_secret(key, &ciphertext, &nonce, label, &hint)
+            .await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "bt-external")]
+    fn update_qbit_config_api_key(
+        cfg: &mut MonarrConfig,
+        canonical_id: &str,
+        api_key: SecretString,
+    ) {
+        if let Some(ref mut qb) = cfg.clients.qbittorrent {
+            if qb
+                .effective_instance_id()
+                .eq_ignore_ascii_case(canonical_id)
+            {
+                qb.api_key = Some(api_key.clone());
+            }
+        }
+        for qb in &mut cfg.clients.qbittorrent_instances {
+            if qb
+                .effective_instance_id()
+                .eq_ignore_ascii_case(canonical_id)
+            {
+                qb.api_key = Some(api_key.clone());
+            }
+        }
+    }
+
+    #[cfg(feature = "bt-external")]
+    fn update_qbit_config_paths(
+        cfg: &mut MonarrConfig,
+        canonical_id: &str,
+        profile_dir: Option<String>,
+        hook_secret_path: Option<String>,
+        hook_enabled: Option<bool>,
+    ) {
+        let apply = |qb: &mut monarr_core::config::QbittorrentConfig| {
+            if qb
+                .effective_instance_id()
+                .eq_ignore_ascii_case(canonical_id)
+            {
+                if let Some(ref pd) = profile_dir {
+                    qb.profile_dir = Some(pd.clone());
+                }
+                if let Some(ref hsp) = hook_secret_path {
+                    qb.hook_secret_path = Some(hsp.clone());
+                }
+                if let Some(he) = hook_enabled {
+                    qb.hook_enabled = he;
+                }
+            }
+        };
+        if let Some(ref mut qb) = cfg.clients.qbittorrent {
+            apply(qb);
+        }
+        for qb in &mut cfg.clients.qbittorrent_instances {
+            apply(qb);
+        }
+    }
+
+    #[cfg(feature = "bt-external")]
+    fn default_qbit_tuner_for_cfg(
+        qbit_cfg: &monarr_core::config::QbittorrentConfig,
+    ) -> monarr_clients::qbit_tuner::QbitTuner {
+        monarr_clients::qbit_tuner::QbitTuner::new(monarr_clients::qbit_tuner::QbitTunerConfig {
+            enabled: qbit_cfg.tuner_enabled,
+            dry_run: qbit_cfg.tuner_dry_run,
+            ..Default::default()
+        })
+    }
+
+    #[cfg(feature = "bt-external")]
+    fn read_managed_rss_for_cfg(
+        cfg: &MonarrConfig,
+        qbit_cfg: &monarr_core::config::QbittorrentConfig,
+    ) -> Option<u64> {
+        let profile_dir = Self::resolve_qbit_profile_dir(cfg, qbit_cfg).ok()?;
+        let rec = monarr_clients::qbit_supervisor::read_pid_record(&profile_dir)?;
+        if !monarr_clients::qbit_supervisor::is_pid_matching_process(rec.pid, &rec.cmdline_marker) {
+            return None;
+        }
+        monarr_clients::qbit_tuner::read_process_rss_bytes(rec.pid)
+    }
+
+    #[cfg(all(feature = "bt-external", feature = "maker"))]
+    fn write_private_file_0600(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+        use std::io::Write;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(MonarrError::Policy(format!(
+                    "refusing to write torrent through symlink '{}'",
+                    path.display()
+                )));
+            }
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(path)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Unified verified `SafeHardlink` removal (supports dry-run preview and live commit):
+    /// 1. Inspects all target transfers and all sibling active transfers across every backend/instance.
+    /// 2. Translates remote paths -> local host paths using each instance's `path_mappings`.
+    /// 3. Protects both library/cross-seed hardlinks (`nlink > 1`) AND same-file cross-seed siblings
+    ///    seeded by any other transfer instance (even when `nlink == 1`).
+    /// 4. On live commit, removes the torrent(s) from the client with `DeletePolicy::TorrentOnly`
+    ///    (`deleteFiles=false`) and unlinks only verified `nlink == 1` unshared files confined inside
+    ///    each transfer's translated save root via `StorageEngine::delete_with_policy_under_root`,
+    ///    followed by best-effort empty subdirectory cleanup.
+    #[cfg(any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn execute_safe_hardlink_remove(
+        &self,
+        hashes: &[String],
+        dry_run: bool,
+    ) -> Result<Value> {
+        use std::collections::HashSet;
+        use std::path::{Path, PathBuf};
+
+        let target_set: HashSet<String> = hashes
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if target_set.is_empty() {
+            return Err(MonarrError::Parse("hashes cannot be empty".into()));
+        }
+
+        let all_transfers = self.transfers.list_transfers().await.unwrap_or_default();
+        let mut targets: Vec<TransferInfo> = Vec::new();
+        let mut siblings: Vec<TransferInfo> = Vec::new();
+        for t in all_transfers {
+            if target_set.contains(&t.info_hash.trim().to_ascii_lowercase()) {
+                targets.push(t);
+            } else {
+                siblings.push(t);
+            }
+        }
+
+        // Hydrate target files if empty so SafeHardlink never misses unshared files.
+        for t in &mut targets {
+            if t.files.is_empty() {
+                if let Ok(det) = self.transfers.inspect_transfer(&t.info_hash).await {
+                    t.files = det.info.files;
+                    if t.save_path.as_os_str().is_empty() {
+                        t.save_path = det.info.save_path;
+                    }
+                    if t.instance_id.is_empty() {
+                        t.instance_id = det.info.instance_id;
+                    }
+                }
+            }
+        }
+
+        // Build cross-seed sibling protection sets across ALL active transfer instances.
+        let mut sibling_paths: HashSet<PathBuf> = HashSet::new();
+        let mut sibling_inodes: HashSet<(u64, u64)> = HashSet::new();
+        for other in &siblings {
+            let other_inst = (!other.instance_id.is_empty()).then_some(other.instance_id.as_str());
+            for f in &other.files {
+                let other_local = self
+                    .transfers
+                    .translate_remote_to_local_for_instance(other_inst, &f.path)
+                    .await
+                    .unwrap_or_else(|_| f.path.clone());
+                let canon =
+                    std::fs::canonicalize(&other_local).unwrap_or_else(|_| other_local.clone());
+                sibling_paths.insert(canon);
+                if let Ok(id) = StorageEngine::inspect_file(&other_local) {
+                    sibling_inodes.insert((id.dev, id.ino));
+                }
+            }
+        }
+
+        let mut unlink_queue: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut total_files = 0usize;
+        let mut preserved_hardlinks = 0usize;
+        let mut preserved_siblings = 0usize;
+        let mut missing_or_skipped = 0usize;
+
+        for t in &targets {
+            let inst = (!t.instance_id.is_empty()).then_some(t.instance_id.as_str());
+            let local_save_root = self
+                .transfers
+                .translate_remote_to_local_for_instance(inst, &t.save_path)
+                .await
+                .unwrap_or_else(|_| t.save_path.clone());
+            for f in &t.files {
+                total_files += 1;
+                let local_p = self
+                    .transfers
+                    .translate_remote_to_local_for_instance(inst, &f.path)
+                    .await
+                    .unwrap_or_else(|_| f.path.clone());
+                let canon = std::fs::canonicalize(&local_p).unwrap_or_else(|_| local_p.clone());
+                let shared_with_sibling = sibling_paths.contains(&canon)
+                    || StorageEngine::inspect_file(&local_p)
+                        .ok()
+                        .is_some_and(|id| sibling_inodes.contains(&(id.dev, id.ino)));
+                if shared_with_sibling {
+                    preserved_siblings += 1;
+                    continue;
+                }
+                match self
+                    .storage
+                    .delete_with_policy_under_root(
+                        &local_save_root,
+                        &local_p,
+                        DeletePolicy::SafeHardlink,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(outcome) if outcome.reason.starts_with("dry_run: eligible") => {
+                        unlink_queue.push((local_save_root.clone(), local_p));
+                    }
+                    Ok(outcome)
+                        if outcome.nlink_before > 1 || outcome.reason.starts_with("protected") =>
+                    {
+                        preserved_hardlinks += 1;
+                    }
+                    Ok(_) | Err(_) => {
+                        missing_or_skipped += 1;
+                    }
+                }
+            }
+        }
+
+        if dry_run {
+            return Ok(json!({
+                "ok": true,
+                "dry_run": true,
+                "delete_policy": "safe_hardlink",
+                "affected_transfers": hashes.len(),
+                "hashes": hashes,
+                "total_files_inspected": total_files,
+                "unshared_files_to_delete": unlink_queue.len(),
+                "hardlinks_preserved": preserved_hardlinks,
+                "crossseed_siblings_preserved": preserved_siblings,
+                "missing_or_skipped": missing_or_skipped,
+            }));
+        }
+
+        // Remove each torrent from its transfer backend with TorrentOnly (deleteFiles=false) first.
+        for h in hashes {
+            self.transfers
+                .control_transfer(h, TransferAction::Remove, DeletePolicy::TorrentOnly)
+                .await?;
+        }
+
+        // Now unlink only verified nlink == 1 unshared files strictly under their save root.
+        let mut deleted_files = 0usize;
+        let mut parent_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (save_root, path) in &unlink_queue {
+            match self
+                .storage
+                .delete_with_policy_under_root(save_root, path, DeletePolicy::SafeHardlink, false)
+                .await
+            {
+                Ok(outcome) if outcome.deleted => {
+                    deleted_files += 1;
+                    if let Some(parent) = path.parent() {
+                        if parent != save_root.as_path() {
+                            parent_dirs.push((save_root.clone(), parent.to_path_buf()));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(path = %path.display(), error = %e, "safe_hardlink verified unlink skipped");
+                }
+            }
+        }
+
+        // Best-effort cleanup of empty subdirectories strictly inside save_root.
+        let canon_roots: HashSet<PathBuf> = parent_dirs
+            .iter()
+            .map(|(r, _)| std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()))
+            .collect();
+        for (save_root, dir) in parent_dirs {
+            let root_canon = std::fs::canonicalize(&save_root).unwrap_or(save_root);
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut cur = Some(dir);
+                while let Some(d) = cur {
+                    let d_canon = std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone());
+                    if d_canon == root_canon || !d_canon.starts_with(&root_canon) {
+                        break;
+                    }
+                    if std::fs::remove_dir(&d).is_err() {
+                        break;
+                    }
+                    cur = d.parent().map(Path::to_path_buf);
+                }
+            })
+            .await;
+        }
+        let _ = canon_roots;
+
+        self.globe_inputs_cache.invalidate();
+        Ok(json!({
+            "ok": true,
+            "dry_run": false,
+            "delete_policy": "safe_hardlink",
+            "affected_transfers": hashes.len(),
+            "hashes": hashes,
+            "deleted_files": deleted_files,
+            "hardlinks_preserved": preserved_hardlinks,
+            "crossseed_siblings_preserved": preserved_siblings,
+        }))
+    }
+}
+
+#[cfg(all(
+    feature = "racer",
+    any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    )
+))]
+struct RuntimeRacerFreeSpaceProvider {
+    transfers: TransferRouter,
+}
+
+#[cfg(all(
+    feature = "racer",
+    any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    )
+))]
+#[async_trait]
+impl monarr_racer::RacerFreeSpaceProvider for RuntimeRacerFreeSpaceProvider {
+    async fn free_space_bytes(&self, instance_id: Option<&str>) -> Option<u64> {
+        let qb = self.transfers.qbit_backend(instance_id).await.ok()?;
+        let freshness = qb.sync_freshness().await;
+        freshness.last_sync_at?;
+        Some(qb.cached_server_state().await.free_space_on_disk)
+    }
+
+    async fn free_space_bytes_at_path(
+        &self,
+        instance_id: Option<&str>,
+        save_path: Option<&str>,
+    ) -> Option<u64> {
+        let qb = self.transfers.qbit_backend(instance_id).await.ok()?;
+        if let Some(path) = save_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let remote = self
+                .transfers
+                .translate_local_to_remote_for_instance(instance_id, std::path::Path::new(path))
+                .await
+                .unwrap_or_else(|_| std::path::PathBuf::from(path));
+            let remote_s = remote.to_string_lossy();
+            if qb
+                .ensure_capabilities()
+                .await
+                .is_ok_and(|c| c.supports_get_free_space_at_path)
+            {
+                if let Ok(free) = qb.get_free_space_at_path(&remote_s).await {
+                    return Some(free);
+                }
+            }
+        }
+        let freshness = qb.sync_freshness().await;
+        freshness.last_sync_at?;
+        Some(qb.cached_server_state().await.free_space_on_disk)
     }
 }
 
@@ -3281,7 +4027,6 @@ impl ControlPlane for MonarrRuntime {
                     "sonarr": cfg.web.enable_sonarr_compat,
                     "radarr": cfg.web.enable_radarr_compat,
                     "seerr": cfg.web.enable_seerr_compat,
-                    "qbit": cfg.web.enable_qbit_compat,
                     "torznab": cfg.web.enable_torznab_proxy,
                     "prowlarr": true,
                 }),
@@ -3328,7 +4073,6 @@ impl ControlPlane for MonarrRuntime {
         });
 
         #[cfg(any(
-            feature = "bt-native",
             feature = "bt-external",
             feature = "usenet",
             feature = "crossseed",
@@ -3431,17 +4175,6 @@ impl ControlPlane for MonarrRuntime {
             if patch.get("general").is_some() {
                 self.media
                     .set_mutation_policy(cfg.general.mutation_policy());
-            }
-            #[cfg(any(
-                feature = "bt-native",
-                feature = "bt-external",
-                feature = "usenet",
-                feature = "crossseed",
-                feature = "guardian"
-            ))]
-            if patch.get("bt_native").is_some() {
-                self.transfers
-                    .set_approved_native_trackers(cfg.bt_native.approved_private_trackers.clone());
             }
             #[cfg(feature = "guardian")]
             {
@@ -3552,7 +4285,31 @@ impl ControlPlane for MonarrRuntime {
         #[cfg(not(feature = "crossseed"))]
         let _ = crossseed_cfg_opt;
         #[cfg(any(
-            feature = "bt-native",
+            feature = "bt-external",
+            feature = "usenet",
+            feature = "crossseed",
+            feature = "guardian"
+        ))]
+        if patch.get("clients").is_some() {
+            let hydrated_cfg = {
+                let mut cfg = self.config.write().await;
+                crate::transition::hydrate_vault_secrets_into_config(
+                    &self.db,
+                    &self.vault,
+                    &mut cfg,
+                )
+                .await;
+                cfg.clone()
+            };
+            self.transfers.update_cfg(hydrated_cfg.clients.clone());
+            #[cfg(feature = "bt-external")]
+            {
+                self.reconcile_external_transfer_backends(&hydrated_cfg)
+                    .await?;
+            }
+            redacted = hydrated_cfg.to_redacted_json()?;
+        }
+        #[cfg(any(
             feature = "bt-external",
             feature = "usenet",
             feature = "crossseed",
@@ -3563,7 +4320,6 @@ impl ControlPlane for MonarrRuntime {
             let _ = self.transfers.disable_default_share_limits().await;
         }
         #[cfg(not(any(
-            feature = "bt-native",
             feature = "bt-external",
             feature = "usenet",
             feature = "crossseed",
@@ -4066,32 +4822,58 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.transfers.list_transfers().await
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("add_transfer").await?;
-        self.transfers.add_transfer(req).await
+        let res = self.transfers.add_transfer(req).await?;
+        self.globe_inputs_cache.invalidate();
+        Ok(res)
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn add_transfer_with_options(
+        &self,
+        req: AddTransferRequest,
+        opts: monarr_core::QbitAddOptions,
+    ) -> Result<TransferInfo> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
+        self.ensure_mutations_allowed("add_transfer_with_options")
+            .await?;
+        let non_qbit = matches!(
+            req.preferred_backend,
+            Some(TransferBackendKind::Transmission | TransferBackendKind::Usenet)
+        );
+        let res = if !non_qbit && opts != monarr_core::QbitAddOptions::default() {
+            let inst = req
+                .instance_id
+                .as_deref()
+                .or(req.preferred_backend_name.as_deref());
+            let qb = self.transfers.qbit_backend(inst).await?;
+            qb.add_transfer_with_options(req, opts).await?
+        } else {
+            self.transfers.add_transfer(req).await?
+        };
+        self.globe_inputs_cache.invalidate();
+        Ok(res)
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
@@ -4103,22 +4885,28 @@ impl ControlPlane for MonarrRuntime {
         action: TransferAction,
         delete_policy: DeletePolicy,
     ) -> Result<()> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("control_transfer").await?;
+        if action == TransferAction::Remove && delete_policy == DeletePolicy::SafeHardlink {
+            self.execute_safe_hardlink_remove(&[info_hash.to_string()], false)
+                .await?;
+            return Ok(());
+        }
         self.transfers
             .control_transfer(info_hash, action, delete_policy)
-            .await
+            .await?;
+        self.globe_inputs_cache.invalidate();
+        Ok(())
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn inspect_transfer(&self, info_hash: &str) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         let detail = self.transfers.inspect_transfer(info_hash).await?;
         #[allow(unused_mut)]
         let mut val =
@@ -4133,14 +4921,13 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn tune_transfer(&self, info_hash: &str, patch: Value) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("tune_transfer").await?;
         let parsed: TransferTuningPatch = serde_json::from_value(patch)
             .map_err(|e| MonarrError::Parse(format!("invalid transfer tune patch: {e}")))?;
@@ -4149,14 +4936,13 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn set_transfer_location(&self, info_hash: &str, path: &str) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("set_transfer_location")
             .await?;
         let trimmed = path.trim();
@@ -4168,7 +4954,19 @@ impl ControlPlane for MonarrRuntime {
             configured_download_roots_for_config(&cfg)
         };
         let resolved = validate_and_resolve_transfer_location(trimmed, &download_roots)?;
-        self.transfers.set_location(info_hash, &resolved).await?;
+        let inst = self
+            .transfers
+            .get_transfer(info_hash)
+            .await
+            .ok()
+            .flatten()
+            .map(|t| t.instance_id)
+            .filter(|s| !s.is_empty());
+        let remote_loc = self
+            .transfers
+            .translate_local_to_remote_for_instance(inst.as_deref(), &resolved)
+            .await?;
+        self.transfers.set_location(info_hash, &remote_loc).await?;
         Ok(json!({
             "ok": true,
             "info_hash": info_hash,
@@ -4177,7 +4975,6 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
@@ -4189,7 +4986,7 @@ impl ControlPlane for MonarrRuntime {
         file_ids: Vec<usize>,
         priority: u8,
     ) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("set_transfer_file_priority")
             .await?;
         let prio = TransferFilePriority::from_u8(priority).ok_or_else(|| {
@@ -4206,14 +5003,13 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn edit_transfer_trackers(&self, info_hash: &str, req: Value) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("edit_transfer_trackers")
             .await?;
         let add: Vec<String> = req
@@ -4224,66 +5020,121 @@ impl ControlPlane for MonarrRuntime {
             .get("remove")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
-        let replace_pair = req
-            .get("replace")
-            .and_then(|v| v.as_object())
-            .and_then(|obj| {
-                let orig = obj.get("orig")?.as_str()?;
-                let new_u = obj.get("new")?.as_str()?;
-                Some((orig, new_u))
+        let replace_obj = req.get("replace").and_then(|v| v.as_object());
+        let tier = replace_obj
+            .and_then(|obj| obj.get("tier"))
+            .or_else(|| req.get("tier"))
+            .and_then(Value::as_i64);
+        let replace_orig = replace_obj
+            .and_then(|obj| obj.get("orig").or_else(|| obj.get("url")))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                if tier.is_some() {
+                    req.get("url").and_then(Value::as_str)
+                } else {
+                    None
+                }
             });
-        self.transfers
-            .edit_trackers(info_hash, &add, &remove, replace_pair)
-            .await?;
-        Ok(json!({ "ok": true, "info_hash": info_hash }))
+        let replace_new = replace_obj
+            .and_then(|obj| obj.get("new").or_else(|| obj.get("new_url")))
+            .and_then(Value::as_str);
+
+        if tier.is_some() {
+            let orig = replace_orig.ok_or_else(|| {
+                MonarrError::Parse("tracker tier edit requires 'replace.orig' or 'url'".into())
+            })?;
+            if !add.is_empty() || !remove.is_empty() {
+                self.transfers
+                    .edit_trackers(info_hash, &add, &remove, None)
+                    .await?;
+            }
+            let qb = self
+                .transfers
+                .find_qbit_backend_for_transfer(info_hash)
+                .await?;
+            if qb.snapshot().await.read_only {
+                return Err(MonarrError::Policy(format!(
+                    "qBittorrent instance '{}' is configured read_only; edit_transfer_trackers refused",
+                    qb.instance_id()
+                )));
+            }
+            qb.edit_tracker_with_tier(info_hash, orig, replace_new, tier)
+                .await?;
+        } else {
+            let replace_pair = match (replace_orig, replace_new) {
+                (Some(orig), Some(new_u)) => Some((orig, new_u)),
+                _ => None,
+            };
+            self.transfers
+                .edit_trackers(info_hash, &add, &remove, replace_pair)
+                .await?;
+        }
+        Ok(json!({ "ok": true, "info_hash": info_hash, "tier": tier }))
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn ban_transfer_peers(&self, peers: Vec<String>) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("ban_transfer_peers").await?;
         self.transfers.ban_peers(&peers).await?;
         Ok(json!({ "ok": true, "banned_count": peers.len() }))
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn transfer_global_limits(&self, update: Option<Value>) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.transfer_global_limits_for_instance(None, update).await
+    }
+
+    #[cfg(any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn transfer_global_limits_for_instance(
+        &self,
+        instance_id: Option<&str>,
+        update: Option<Value>,
+    ) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         let limits = match update {
-            None => self.transfers.get_global_limits().await?,
+            None => {
+                self.transfers
+                    .get_global_limits_for_instance(instance_id)
+                    .await?
+            }
             Some(v) => {
                 self.ensure_mutations_allowed("transfer_global_limits")
                     .await?;
                 let dl = v.get("download_limit_bps").and_then(|x| x.as_u64());
                 let ul = v.get("upload_limit_bps").and_then(|x| x.as_u64());
                 let alt = v.get("alt_speed_enabled").and_then(|x| x.as_bool());
-                self.transfers.set_global_limits(dl, ul, alt).await?
+                self.transfers
+                    .set_global_limits_for_instance(instance_id, dl, ul, alt)
+                    .await?
             }
         };
         serde_json::to_value(limits).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn transfer_routing_status(&self) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         let (default_backend, tracker_routes) = self.transfers.routing_snapshot();
         let registered = self.transfers.registered_kinds().await;
         let versions = self.transfers.client_versions().await;
@@ -4295,93 +5146,17 @@ impl ControlPlane for MonarrRuntime {
         }))
     }
 
-    #[cfg(feature = "bt-native")]
-    async fn bt_native_telemetry(&self) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        let snap = self.bt_native.telemetry_snapshot().await;
-        serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
-    }
-
-    #[cfg(feature = "bt-native")]
-    async fn bt_native_set_strict_mode(&self, enabled: bool) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        if !enabled {
-            self.ensure_mutations_allowed("bt_native_set_strict_mode")
-                .await?;
-        }
-        let snap = self.bt_native.set_strict_private_mode(enabled).await;
-        serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
-    }
-
-    #[cfg(feature = "bt-native")]
-    async fn bt_native_dials_get(&self) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        Ok(self.bt_native.dials_status())
-    }
-
-    #[cfg(feature = "bt-native")]
-    async fn bt_native_dials_patch(&self, req: Value) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        self.ensure_mutations_allowed("bt_native_dials_patch")
-            .await?;
-        let patch: std::collections::BTreeMap<String, u64> = match req.get("patch") {
-            Some(v) => serde_json::from_value(v.clone())
-                .map_err(|e| MonarrError::Config(format!("invalid 'patch' dial map: {e}")))?,
-            None => std::collections::BTreeMap::new(),
-        };
-        let canary_ttl_secs = req.get("canary_ttl_secs").and_then(|v| v.as_u64());
-        let reason = req
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        let auto_tune = req.get("auto_tune_enabled").and_then(|v| v.as_bool());
-        if patch.is_empty() && auto_tune.is_none() {
-            return Err(MonarrError::Config(
-                "bt-dials patch requires non-empty 'patch' map or 'auto_tune_enabled'".into(),
-            ));
-        }
-        self.bt_native
-            .patch_dials(patch, canary_ttl_secs, reason, auto_tune)
-    }
-
-    #[cfg(feature = "bt-native")]
-    async fn bt_native_dials_commit(&self) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        self.ensure_mutations_allowed("bt_native_dials_commit")
-            .await?;
-        self.bt_native.commit_dials_canary()
-    }
-
-    #[cfg(feature = "bt-native")]
-    async fn bt_native_dials_rollback(&self) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        self.ensure_mutations_allowed("bt_native_dials_rollback")
-            .await?;
-        self.bt_native.rollback_dials_canary()
-    }
-
-    #[cfg(feature = "bt-native")]
-    async fn bt_native_telemetry_windows(&self) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        Ok(self.bt_native.telemetry_windows())
-    }
-
-    #[cfg(feature = "bt-native")]
-    async fn bt_native_diagnose(&self) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        Ok(self.bt_native.diagnose().await)
-    }
-
-    #[cfg(feature = "bt-native")]
-    async fn bt_native_diagnose_torrent(&self, info_hash: &str) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtNative, ModuleId::BtExternal, ModuleId::Usenet])?;
+    #[cfg(any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn diagnose_transfer(&self, info_hash: &str) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         let needle = info_hash.trim();
         if needle.is_empty() {
             return Err(MonarrError::Parse("missing 'info_hash'".into()));
-        }
-        if let Ok(native_diag) = self.bt_native.diagnose_torrent(needle) {
-            return serde_json::to_value(native_diag)
-                .map_err(|e| MonarrError::Internal(format!("serialize torrent diagnosis: {e}")));
         }
         let transfers = self.list_transfers().await?;
         let info = transfers
@@ -4389,59 +5164,37 @@ impl ControlPlane for MonarrRuntime {
             .find(|t| t.info_hash.eq_ignore_ascii_case(needle))
             .ok_or_else(|| MonarrError::NotFound(format!("transfer '{needle}' not found")))?;
         let detail = self.inspect_transfer(&info.info_hash).await.ok();
-        let telem = self.bt_native_telemetry().await.ok();
-        Ok(classify_torrent_stall(
-            &info,
-            detail.as_ref(),
-            telem.as_ref(),
-        ))
-    }
-
-    #[cfg(feature = "bt-native")]
-    async fn bt_banned_ips(&self) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        let snap = self.bt_native.telemetry_snapshot().await;
-        let recent_ban_events: Vec<Value> = snap
-            .recent_security_events
-            .iter()
-            .filter(|ev| {
-                let event = ev.event.to_ascii_lowercase();
-                let reason = ev.reason.to_ascii_lowercase();
-                event.contains("ban") || reason.contains("ban")
-            })
-            .filter_map(|ev| serde_json::to_value(ev).ok())
-            .collect();
-        Ok(json!({
-            "banned_ips_count": snap.banned_ips_count,
-            "inbound_connections_rejected_banned": snap.counters.inbound_connections_rejected_banned,
-            "corrupt_auto_bans": snap.counters.corrupt_auto_bans,
-            "recent_ban_events": recent_ban_events,
-        }))
-    }
-
-    #[cfg(feature = "bt-native")]
-    async fn bt_native_rl_control(&self, req: Value) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        let action = req
-            .get("action")
-            .and_then(|v| v.as_str())
-            .unwrap_or("status");
-        if action != "status" {
-            self.ensure_mutations_allowed("bt_native_rl_control")
-                .await?;
+        let mut diag = classify_torrent_stall(&info, detail.as_ref());
+        #[cfg(feature = "bt-external")]
+        if info.backend == TransferBackendKind::Qbittorrent {
+            let inst = (!info.instance_id.is_empty()).then_some(info.instance_id.as_str());
+            if let Ok(qb) = self.transfers.qbit_backend(inst).await {
+                let server_state = qb.cached_server_state().await;
+                if let Some(ev) = diag.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("instance_id".into(), json!(qb.instance_id()));
+                    ev.insert(
+                        "connection_status".into(),
+                        json!(server_state.connection_status),
+                    );
+                    ev.insert(
+                        "free_space_on_disk".into(),
+                        json!(server_state.free_space_on_disk),
+                    );
+                    ev.insert("queued_io_jobs".into(), json!(server_state.queued_io_jobs));
+                }
+            }
         }
-        self.bt_native.rl_bandit_control(&req)
+        Ok(diag)
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn update_transfer_route(&self, req: Value) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("update_transfer_route")
             .await?;
         if let Some(def_val) = req.get("default_backend") {
@@ -4495,14 +5248,13 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn migrate_transfers(&self, req: Value) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         let parsed: TransferMigrationRequest = serde_json::from_value(req)
             .map_err(|e| MonarrError::Parse(format!("invalid migration request: {e}")))?;
         if !parsed.dry_run {
@@ -4667,7 +5419,6 @@ impl ControlPlane for MonarrRuntime {
         };
 
         #[cfg(any(
-            feature = "bt-native",
             feature = "bt-external",
             feature = "usenet",
             feature = "crossseed",
@@ -4680,7 +5431,6 @@ impl ControlPlane for MonarrRuntime {
             .into_iter()
             .find(|c| c.backend == monarr_core::TransferBackendKind::Qbittorrent && c.reachable);
         #[cfg(not(any(
-            feature = "bt-native",
             feature = "bt-external",
             feature = "usenet",
             feature = "crossseed",
@@ -8503,17 +9253,25 @@ impl ControlPlane for MonarrRuntime {
             .assistant_url
             .clone()
             .unwrap_or_else(|| "http://127.0.0.1:8788".into());
-        let assistant_health = match self
-            .http_client
-            .get(format!("{}/health", assistant_url.trim_end_matches('/')))
-            .timeout(std::time::Duration::from_secs(3))
+        let assistant_health_url = format!("{}/health", assistant_url.trim_end_matches('/'));
+        let assistant_health = match monarr_kernel::validate_http_url_with_policy(
+            &assistant_health_url,
+            monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
+        ) {
+            Ok(validated_url) => match crate::auto_triage::apply_assistant_auth(
+                self.http_client
+                    .get(validated_url)
+                    .timeout(std::time::Duration::from_secs(3)),
+            )
             .send()
             .await
-        {
-            Ok(resp) => resp
-                .json::<Value>()
-                .await
-                .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+            {
+                Ok(resp) => resp
+                    .json::<Value>()
+                    .await
+                    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            },
             Err(e) => json!({ "ok": false, "error": e.to_string() }),
         };
         let assistant_ready = assistant_health.get("ok").and_then(Value::as_bool) == Some(true);
@@ -9424,14 +10182,32 @@ impl ControlPlane for MonarrRuntime {
             let mut cfg = self.config.write().await;
             cfg.media.tvdb_api_key = Some(secret);
             true
-        } else if key == "qbit.password" {
-            let mut cfg = self.config.write().await;
-            if let Some(ref mut qb) = cfg.clients.qbittorrent {
-                qb.password = monarr_core::SecretString::new(raw_value.to_string());
-                true
-            } else {
-                false
+        } else if key == "qbit.password"
+            || key == "clients.qbittorrent.password"
+            || (key.starts_with("clients.qbittorrent.") && key.ends_with(".password"))
+            || key == "qbit.api_key"
+            || key == "clients.qbittorrent.api_key"
+            || (key.starts_with("clients.qbittorrent.") && key.ends_with(".api_key"))
+        {
+            let mut force_keys = std::collections::HashSet::new();
+            force_keys.insert(key.clone());
+            let cfg_snap = {
+                let mut cfg = self.config.write().await;
+                crate::transition::rehydrate_vault_secrets_with_keys(
+                    &self.db,
+                    &self.vault,
+                    &mut cfg,
+                    Some(&force_keys),
+                )
+                .await;
+                cfg.clone()
+            };
+            let has_qbit = !cfg_snap.clients.all_qbittorrent_configs().is_empty();
+            #[cfg(feature = "bt-external")]
+            if has_qbit {
+                let _ = self.reconcile_external_transfer_backends(&cfg_snap).await;
             }
+            has_qbit
         } else if key == "media.opensubtitles_api_key" {
             let secret = monarr_core::SecretString::new(raw_value.to_string());
             let mut cfg = self.config.write().await;
@@ -9527,6 +10303,49 @@ impl ControlPlane for MonarrRuntime {
             let mut cfg = self.config.write().await;
             cfg.web.radarr_compat_api_key = None;
             *self.live_web_cfg.write().await = cfg.web.clone();
+        } else if key == "qbit.password"
+            || key == "clients.qbittorrent.password"
+            || (key.starts_with("clients.qbittorrent.") && key.ends_with(".password"))
+            || key == "qbit.api_key"
+            || key == "clients.qbittorrent.api_key"
+            || (key.starts_with("clients.qbittorrent.") && key.ends_with(".api_key"))
+        {
+            let cfg_snap = {
+                let mut cfg = self.config.write().await;
+                if let Some(ref mut qb) = cfg.clients.qbittorrent {
+                    if qb.vault_password_keys().iter().any(|k| k == &key) {
+                        qb.password = monarr_core::SecretString::new(String::new());
+                    }
+                    if qb.vault_api_key_keys().iter().any(|k| k == &key)
+                        || key
+                            == format!("clients.qbittorrent.{}.api_key", qb.effective_instance_id())
+                    {
+                        qb.api_key = None;
+                    }
+                }
+                for qb in &mut cfg.clients.qbittorrent_instances {
+                    if qb.vault_password_keys().iter().any(|k| k == &key) {
+                        qb.password = monarr_core::SecretString::new(String::new());
+                    }
+                    if qb.vault_api_key_keys().iter().any(|k| k == &key)
+                        || key
+                            == format!("clients.qbittorrent.{}.api_key", qb.effective_instance_id())
+                    {
+                        qb.api_key = None;
+                    }
+                }
+                crate::transition::hydrate_vault_secrets_into_config(
+                    &self.db,
+                    &self.vault,
+                    &mut cfg,
+                )
+                .await;
+                cfg.clone()
+            };
+            #[cfg(feature = "bt-external")]
+            {
+                let _ = self.reconcile_external_transfer_backends(&cfg_snap).await;
+            }
         } else if key == "web.seerr_compat_api_key" {
             let mut cfg = self.config.write().await;
             cfg.web.seerr_compat_api_key = None;
@@ -9834,7 +10653,6 @@ impl ControlPlane for MonarrRuntime {
         let cfg = self.config.read().await.clone();
         trigger_wan_home_if_needed(&self.globe, &cfg);
         #[cfg(any(
-            feature = "bt-native",
             feature = "bt-external",
             feature = "usenet",
             feature = "crossseed",
@@ -9842,7 +10660,6 @@ impl ControlPlane for MonarrRuntime {
         ))]
         let (batches, clients) = self.load_globe_inputs_swr().await;
         #[cfg(not(any(
-            feature = "bt-native",
             feature = "bt-external",
             feature = "usenet",
             feature = "crossseed",
@@ -9854,9 +10671,15 @@ impl ControlPlane for MonarrRuntime {
         ) = (Vec::new(), Vec::new());
 
         let backend_filter = crate::globe::parse_backend_filter(backend);
-        let snap = self
-            .globe
-            .build_snapshot(&cfg, &batches, &clients, info_hash, backend_filter);
+        let instance_filter = crate::globe::parse_instance_filter(backend);
+        let snap = self.globe.build_snapshot(
+            &cfg,
+            &batches,
+            &clients,
+            info_hash,
+            backend_filter,
+            instance_filter.as_deref(),
+        );
         serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -9909,7 +10732,6 @@ impl ControlPlane for MonarrRuntime {
             MonarrError::NotFound(format!("unknown or expired peer token '{token}'"))
         })?;
         #[cfg(any(
-            feature = "bt-native",
             feature = "bt-external",
             feature = "usenet",
             feature = "crossseed",
@@ -9921,7 +10743,6 @@ impl ControlPlane for MonarrRuntime {
             Ok(json!({ "ok": true, "peer_token": token }))
         }
         #[cfg(not(any(
-            feature = "bt-native",
             feature = "bt-external",
             feature = "usenet",
             feature = "crossseed",
@@ -10105,8 +10926,7 @@ impl ControlPlane for MonarrRuntime {
         let tv_canary_count = cfg.media.tv_canary_item_ids.len();
         let movie_canary_count = cfg.media.movie_canary_item_ids.len();
         let guardian_locked = cfg.guardian.dry_run || cfg.guardian.lock_dry_run;
-        let bt_strict_mode =
-            format!("{:?}", cfg.bt_native.private_tracker_mode).to_ascii_lowercase();
+        let qbit_instance_count = cfg.clients.all_qbittorrent_configs().len();
 
         let mut checks = Vec::new();
         checks.push(json!({
@@ -10150,13 +10970,9 @@ impl ControlPlane for MonarrRuntime {
         }));
         checks.push(json!({
             "id": "bt_whitelist",
-            "label": "Native BT Whitelist Interlock",
-            "status": "ok",
-            "detail": if cfg.bt_native.approved_private_trackers.is_empty() {
-                "BTN/PTP hard-blocked on native_bt (empty approved_private_trackers)".to_string()
-            } else {
-                format!("approved_private_trackers={:?}", cfg.bt_native.approved_private_trackers)
-            }
+            "label": "qBittorrent External Client Whitelist",
+            "status": if qbit_instance_count > 0 { "ok" } else { "warn" },
+            "detail": format!("qBittorrent fleet instances configured: {qbit_instance_count} (BTN/PTP external client version verification enforced)")
         }));
         checks.push(json!({
             "id": "memory_headroom",
@@ -10189,6 +11005,7 @@ impl ControlPlane for MonarrRuntime {
             },
             "qbittorrent": {
                 "configured": qbit_configured,
+                "instance_count": qbit_instance_count,
                 "read_only": qbit_read_only,
                 "allowed_write_categories": qbit_cats,
             },
@@ -10209,10 +11026,6 @@ impl ControlPlane for MonarrRuntime {
                 "media_roots_exist": media_roots_exist,
                 "path_mappings_count": plex_mappings_count,
                 "path_mappings_valid": plex_mappings_valid,
-            },
-            "bt_native": {
-                "approved_private_trackers": cfg.bt_native.approved_private_trackers,
-                "strict_mode": bt_strict_mode,
             },
             "rss_mib": rss_mib,
             "checks": checks,
@@ -13379,152 +14192,199 @@ impl ControlPlane for MonarrRuntime {
     }
 
     // -------------------------------------------------------------------------
-    // Parity 11: qBittorrent & Native BitTorrent Deep Control
+    // Deep qBittorrent Control, Fleet Observability & Transfer Operations
     // -------------------------------------------------------------------------
 
-    #[cfg(feature = "bt-native")]
+    #[cfg(feature = "bt-external")]
     async fn bt_piece_states(&self, info_hash: &str) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        let pieces = self.bt_native.piece_states(info_hash).await?;
-        Ok(json!({ "info_hash": info_hash, "pieces": pieces }))
+        self.gate(ModuleId::BtExternal)?;
+        let qb = self
+            .transfers
+            .find_qbit_backend_for_transfer(info_hash)
+            .await?;
+        let states = qb.piece_states_impl(info_hash).await?;
+        Ok(json!({
+            "info_hash": info_hash,
+            "instance_id": qb.instance_id(),
+            "states": states,
+            "pieces": states,
+        }))
     }
 
-    #[cfg(feature = "bt-native")]
-    async fn bt_list_categories(&self) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        let cats = self.bt_native.list_categories().await?;
+    #[cfg(feature = "bt-external")]
+    async fn bt_list_categories(&self, instance_id: Option<&str>) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let cats = self
+            .transfers
+            .list_categories_for_instance(instance_id)
+            .await?;
         Ok(json!({ "count": cats.len(), "categories": cats }))
     }
 
-    #[cfg(feature = "bt-native")]
+    #[cfg(feature = "bt-external")]
     async fn bt_upsert_category(
         &self,
+        instance_id: Option<&str>,
         name: &str,
         save_path: &str,
         download_path: Option<&str>,
     ) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        self.ensure_mutations_allowed("bt_upsert_category").await?;
-        let rec = self
-            .bt_native
-            .upsert_category(name, save_path, download_path)
-            .await?;
-        serde_json::to_value(rec).map_err(|e| MonarrError::Internal(e.to_string()))
+        let opts = monarr_core::QbitCategoryOptions {
+            save_path: save_path.to_string(),
+            download_path: download_path.map(ToOwned::to_owned),
+            download_path_enabled: download_path.map(|s| !s.trim().is_empty()),
+            ..Default::default()
+        };
+        self.bt_upsert_category_with_options(instance_id, name, opts)
+            .await
     }
 
-    #[cfg(feature = "bt-native")]
-    async fn bt_remove_categories(&self, names: Vec<String>) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
+    #[cfg(feature = "bt-external")]
+    async fn bt_upsert_category_with_options(
+        &self,
+        instance_id: Option<&str>,
+        name: &str,
+        opts: monarr_core::QbitCategoryOptions,
+    ) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        self.ensure_mutations_allowed("bt_upsert_category").await?;
+        let qb = self.transfers.qbit_backend(instance_id).await?;
+        self.ensure_qbit_backend_writable(&qb, "bt_upsert_category")
+            .await?;
+        qb.upsert_category_with_options(name, &opts).await?;
+        Ok(json!({
+            "ok": true,
+            "instance_id": qb.instance_id(),
+            "name": name,
+            "save_path": opts.save_path,
+            "download_path": opts.download_path,
+            "ratio_limit": opts.ratio_limit,
+            "seeding_time_limit": opts.seeding_time_limit,
+            "inactive_seeding_time_limit": opts.inactive_seeding_time_limit,
+            "share_limits_mode": opts.share_limits_mode,
+            "share_limit_action": opts.share_limit_action,
+        }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn bt_remove_categories(
+        &self,
+        instance_id: Option<&str>,
+        names: Vec<String>,
+    ) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
         self.ensure_mutations_allowed("bt_remove_categories")
             .await?;
-        let removed = self.bt_native.remove_categories(&names).await?;
-        Ok(json!({ "removed": removed }))
+        let count = names.len();
+        self.transfers
+            .remove_categories_for_instance(instance_id, &names)
+            .await?;
+        Ok(json!({ "ok": true, "removed": count, "names": names }))
     }
 
-    #[cfg(feature = "bt-native")]
-    async fn bt_list_tags(&self) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        let tags = self.bt_native.list_tags().await?;
+    #[cfg(feature = "bt-external")]
+    async fn bt_list_tags(&self, instance_id: Option<&str>) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let tags = self.transfers.list_tags_for_instance(instance_id).await?;
         Ok(json!({ "count": tags.len(), "tags": tags }))
     }
 
-    #[cfg(feature = "bt-native")]
-    async fn bt_create_tags(&self, tags: Vec<String>) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
+    #[cfg(feature = "bt-external")]
+    async fn bt_create_tags(&self, instance_id: Option<&str>, tags: Vec<String>) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
         self.ensure_mutations_allowed("bt_create_tags").await?;
-        self.bt_native.create_tags(&tags).await?;
+        self.transfers
+            .create_tags_for_instance(instance_id, &tags)
+            .await?;
         Ok(json!({ "ok": true, "tags": tags }))
     }
 
-    #[cfg(feature = "bt-native")]
-    async fn bt_delete_tags(&self, tags: Vec<String>) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
+    #[cfg(feature = "bt-external")]
+    async fn bt_delete_tags(&self, instance_id: Option<&str>, tags: Vec<String>) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
         self.ensure_mutations_allowed("bt_delete_tags").await?;
-        let deleted = self.bt_native.delete_tags(&tags).await?;
-        Ok(json!({ "deleted": deleted }))
+        let count = tags.len();
+        self.transfers
+            .delete_tags_for_instance(instance_id, &tags)
+            .await?;
+        Ok(json!({ "ok": true, "deleted": count, "tags": tags }))
     }
 
-    #[cfg(feature = "bt-native")]
+    #[cfg(feature = "bt-external")]
     async fn bt_set_queue_priority(&self, info_hash: &str, op: &str) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
+        self.gate(ModuleId::BtExternal)?;
         self.ensure_mutations_allowed("bt_set_queue_priority")
             .await?;
-        let parsed = match op.trim().to_ascii_lowercase().as_str() {
-            "top" | "topprio" => monarr_bt::queue::QueuePriorityOp::Top,
-            "bottom" | "bottomprio" => monarr_bt::queue::QueuePriorityOp::Bottom,
-            "increase" | "increaseprio" | "up" => monarr_bt::queue::QueuePriorityOp::Increase,
-            "decrease" | "decreaseprio" | "down" => monarr_bt::queue::QueuePriorityOp::Decrease,
-            other => {
-                return Err(MonarrError::Parse(format!(
-                    "unknown queue priority op '{other}'"
-                )));
-            }
-        };
-        self.bt_native.set_queue_priority(info_hash, parsed).await?;
+        let qb = self
+            .transfers
+            .find_qbit_backend_for_transfer(info_hash)
+            .await?;
+        qb.set_queue_priority(info_hash, op).await?;
         Ok(json!({ "ok": true, "info_hash": info_hash, "op": op }))
     }
 
-    #[cfg(feature = "bt-native")]
+    #[cfg(feature = "bt-external")]
     async fn bt_rename_file(
         &self,
         info_hash: &str,
         old_path: &str,
         new_path: &str,
     ) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
+        self.gate(ModuleId::BtExternal)?;
         self.ensure_mutations_allowed("bt_rename_file").await?;
-        self.bt_native
-            .rename_file(info_hash, old_path, new_path)
+        let qb = self
+            .transfers
+            .find_qbit_backend_for_transfer(info_hash)
             .await?;
+        qb.rename_file_impl(info_hash, old_path, new_path).await?;
         Ok(
             json!({ "ok": true, "info_hash": info_hash, "old_path": old_path, "new_path": new_path }),
         )
     }
 
-    #[cfg(feature = "bt-native")]
+    #[cfg(feature = "bt-external")]
     async fn bt_rename_folder(
         &self,
         info_hash: &str,
         old_path: &str,
         new_path: &str,
     ) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
+        self.gate(ModuleId::BtExternal)?;
         self.ensure_mutations_allowed("bt_rename_folder").await?;
-        self.bt_native
-            .rename_folder(info_hash, old_path, new_path)
+        let qb = self
+            .transfers
+            .find_qbit_backend_for_transfer(info_hash)
             .await?;
+        qb.rename_folder_impl(info_hash, old_path, new_path).await?;
         Ok(
             json!({ "ok": true, "info_hash": info_hash, "old_path": old_path, "new_path": new_path }),
         )
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn bt_reannounce(&self, info_hash: &str) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.transfers.reannounce_transfer(info_hash).await?;
         Ok(json!({ "ok": true, "info_hash": info_hash }))
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn bt_export_torrent(&self, info_hash: &str) -> Result<Vec<u8>> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.transfers.export_torrent(info_hash).await
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
@@ -13536,7 +14396,7 @@ impl ControlPlane for MonarrRuntime {
         ratio_limit: Option<f64>,
         seed_time_mins: Option<i64>,
     ) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("bt_set_share_limits").await?;
         let patch = TransferTuningPatch {
             ratio_limit,
@@ -13548,7 +14408,6 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
@@ -13560,7 +14419,7 @@ impl ControlPlane for MonarrRuntime {
         file_indices: Vec<usize>,
         prio: u8,
     ) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("bt_set_file_priority")
             .await?;
         let mapped = match prio {
@@ -13578,14 +14437,13 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn bt_toggle_sequential(&self, info_hash: &str) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("bt_toggle_sequential")
             .await?;
         let detail = self.transfers.inspect_transfer(info_hash).await?;
@@ -13599,14 +14457,13 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
     async fn bt_toggle_first_last(&self, info_hash: &str) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("bt_toggle_first_last")
             .await?;
         let detail = self.transfers.inspect_transfer(info_hash).await?;
@@ -13619,21 +14476,2099 @@ impl ControlPlane for MonarrRuntime {
         Ok(json!({ "ok": true, "info_hash": info_hash, "first_last_piece_prio": next }))
     }
 
-    #[cfg(feature = "bt-native")]
-    async fn bt_queue_prefs_get(&self) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        let prefs = self.bt_native.get_queue_prefs().await?;
+    #[cfg(feature = "bt-external")]
+    async fn transfer_rename(&self, info_hash: &str, new_name: &str) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        self.ensure_mutations_allowed("transfer_rename").await?;
+        let qb = self
+            .transfers
+            .find_qbit_backend_for_transfer(info_hash)
+            .await?;
+        qb.rename_transfer_impl(info_hash, new_name).await?;
+        Ok(json!({ "ok": true, "info_hash": info_hash, "name": new_name }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn transfer_webseeds(&self, info_hash: &str) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let qb = self
+            .transfers
+            .find_qbit_backend_for_transfer(info_hash)
+            .await?;
+        let webseeds = qb.webseeds_impl(info_hash).await?;
+        Ok(json!({ "info_hash": info_hash, "count": webseeds.len(), "webseeds": webseeds }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn transfer_batch_control(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let hashes: Vec<String> = req
+            .get("hashes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if hashes.is_empty() {
+            return Err(MonarrError::Parse(
+                "missing or empty 'hashes' array for transfer_batch_control".into(),
+            ));
+        }
+        let instance_id = req
+            .get("instance_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+        let action_val = req.get("action").cloned().ok_or_else(|| {
+            MonarrError::Parse("missing 'action' in transfer_batch_control".into())
+        })?;
+        let mut action: monarr_core::QbitBatchTransferAction =
+            serde_json::from_value(action_val)
+                .map_err(|e| MonarrError::Parse(format!("invalid batch transfer action: {e}")))?;
+
+        if let monarr_core::QbitBatchTransferAction::Remove {
+            delete_policy: DeletePolicy::SafeHardlink,
+        } = &action
+        {
+            if !dry_run {
+                self.ensure_mutations_allowed("transfer_batch_control")
+                    .await?;
+            }
+            return self.execute_safe_hardlink_remove(&hashes, dry_run).await;
+        }
+
+        if let monarr_core::QbitBatchTransferAction::SetLocation { ref mut location } = action {
+            let download_roots = {
+                let cfg = self.config.read().await;
+                configured_download_roots_for_config(&cfg)
+            };
+            let resolved = validate_and_resolve_transfer_location(location, &download_roots)?;
+            let remote = self
+                .transfers
+                .translate_local_to_remote_for_instance(instance_id.as_deref(), &resolved)
+                .await?;
+            *location = remote.display().to_string();
+        }
+
+        if dry_run {
+            return Ok(json!({
+                "ok": true,
+                "dry_run": true,
+                "affected_transfers": hashes.len(),
+                "hashes": hashes,
+                "instance_id": instance_id,
+                "action": action,
+            }));
+        }
+
+        self.ensure_mutations_allowed("transfer_batch_control")
+            .await?;
+
+        if let Some(ref inst) = instance_id {
+            let qb = self.transfers.qbit_backend(Some(inst)).await?;
+            qb.batch_control_impl(&hashes, &action).await?;
+        } else {
+            let mut grouped: std::collections::BTreeMap<
+                String,
+                (Arc<QbittorrentBackend>, Vec<String>),
+            > = std::collections::BTreeMap::new();
+            for h in &hashes {
+                let qb = self.transfers.find_qbit_backend_for_transfer(h).await?;
+                let id_key = qb.instance_id().to_ascii_lowercase();
+                grouped
+                    .entry(id_key)
+                    .or_insert_with(|| (qb, Vec::new()))
+                    .1
+                    .push(h.clone());
+            }
+            for (_, (qb, group_hashes)) in grouped {
+                qb.batch_control_impl(&group_hashes, &action).await?;
+            }
+        }
+
+        self.globe_inputs_cache.invalidate();
+        Ok(json!({
+            "ok": true,
+            "dry_run": false,
+            "affected_transfers": hashes.len(),
+            "hashes": hashes,
+            "instance_id": instance_id,
+        }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_instances_list(&self) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let instances = self.transfers.qbit_instances_snapshot().await;
+        Ok(json!({
+            "count": instances.len(),
+            "instances": instances,
+        }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_instance_preferences_get(&self, instance_id: &str) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let qb = self.transfers.qbit_backend(Some(instance_id)).await?;
+        let prefs = qb.get_safe_preferences().await?;
         serde_json::to_value(prefs).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(feature = "bt-native")]
-    async fn bt_queue_prefs_save(&self, prefs: Value) -> Result<Value> {
-        self.gate(ModuleId::BtNative)?;
-        self.ensure_mutations_allowed("bt_queue_prefs_save").await?;
-        let parsed: monarr_bt::queue::BtQueueConfig = serde_json::from_value(prefs)
-            .map_err(|e| MonarrError::Parse(format!("invalid queue prefs payload: {e}")))?;
-        self.bt_native.save_queue_prefs(&parsed).await?;
-        serde_json::to_value(parsed).map_err(|e| MonarrError::Internal(e.to_string()))
+    #[cfg(feature = "bt-external")]
+    async fn qbit_instance_preferences_patch(
+        &self,
+        instance_id: &str,
+        patch: Value,
+    ) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let dry_run = patch
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let raw_patch = if let Some(inner) = patch.get("patch") {
+            inner.clone()
+        } else if let Some(obj) = patch.as_object() {
+            let mut cloned = obj.clone();
+            cloned.remove("dry_run");
+            Value::Object(cloned)
+        } else {
+            patch
+        };
+        let validated = monarr_core::validate_safe_qbit_preferences_json(&raw_patch)?;
+        let qb = self.transfers.qbit_backend(Some(instance_id)).await?;
+        if dry_run {
+            let snap = qb.snapshot().await;
+            if snap.read_only {
+                return Err(MonarrError::Policy(
+                    "backend is configured read_only; preferences mutation refused".into(),
+                ));
+            }
+            let current = qb.get_safe_preferences().await.ok();
+            return Ok(json!({
+                "ok": true,
+                "dry_run": true,
+                "instance_id": qb.instance_id(),
+                "patch": validated,
+                "current": current,
+            }));
+        }
+        self.ensure_mutations_allowed("qbit_instance_preferences_patch")
+            .await?;
+        let updated = qb.patch_safe_preferences(&raw_patch).await?;
+        Ok(json!({
+            "ok": true,
+            "dry_run": false,
+            "instance_id": qb.instance_id(),
+            "applied": validated,
+            "preferences": updated,
+        }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_instance_logs(
+        &self,
+        instance_id: &str,
+        kind: &str,
+        last_known_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let qb = self.transfers.qbit_backend(Some(instance_id)).await?;
+        let since = last_known_id.unwrap_or(-1);
+        let cap = limit.clamp(1, 1000);
+        if kind.trim().eq_ignore_ascii_case("peers") {
+            let mut entries = qb.logs_peers(since).await?;
+            if entries.len() > cap {
+                let start = entries.len() - cap;
+                entries.drain(0..start);
+            }
+            Ok(json!({
+                "instance_id": qb.instance_id(),
+                "kind": "peers",
+                "count": entries.len(),
+                "entries": entries,
+            }))
+        } else {
+            let mut entries = qb.logs_main(since, true, true, true, true).await?;
+            if entries.len() > cap {
+                let start = entries.len() - cap;
+                entries.drain(0..start);
+            }
+            Ok(json!({
+                "instance_id": qb.instance_id(),
+                "kind": "main",
+                "count": entries.len(),
+                "entries": entries,
+            }))
+        }
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_instance_verify_paths(&self, instance_id: &str) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let qb = self.transfers.qbit_backend(Some(instance_id)).await?;
+        let media_roots = {
+            let cfg = self.config.read().await;
+            let mut roots: Vec<std::path::PathBuf> = cfg
+                .storage
+                .media_roots
+                .iter()
+                .filter(|p| !p.as_os_str().is_empty())
+                .cloned()
+                .collect();
+            for p in [
+                &cfg.media.tv_root,
+                &cfg.media.movie_root,
+                &cfg.media.music_root,
+                &cfg.media.book_root,
+            ] {
+                if !p.as_os_str().is_empty() && !roots.contains(p) {
+                    roots.push(p.clone());
+                }
+            }
+            roots
+        };
+        let report = qb.verify_paths(&media_roots).await?;
+        serde_json::to_value(report).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_instance_diagnose(&self, instance_id: &str) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let qb = self.transfers.qbit_backend(Some(instance_id)).await?;
+        let diag = qb.diagnose_instance().await?;
+        serde_json::to_value(diag).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_instance_network_interfaces(&self, instance_id: &str) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let qb = self.transfers.qbit_backend(Some(instance_id)).await?;
+        let interfaces = qb.network_interfaces().await?;
+        Ok(json!({
+            "instance_id": qb.instance_id(),
+            "count": interfaces.len(),
+            "interfaces": interfaces,
+        }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_instance_test(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let inst_id = req
+            .get("instance_id")
+            .or_else(|| req.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut test_cfg = if let Some(raw_url) = req
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            monarr_core::validate_qbit_instance_url(raw_url)?;
+            let username = req
+                .get("username")
+                .and_then(Value::as_str)
+                .unwrap_or("admin")
+                .to_string();
+            let password = req
+                .get("password")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let display_name = req
+                .get("display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let path_mappings: Vec<monarr_core::RemotePathMapping> = req
+                .get("path_mappings")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            monarr_core::config::QbittorrentConfig {
+                id: inst_id.map(ToOwned::to_owned),
+                display_name,
+                url: raw_url.to_string(),
+                username,
+                password: SecretString::new(password),
+                path_mappings,
+                ..Default::default()
+            }
+        } else if let Some(id) = inst_id {
+            let cfg = self.config.read().await;
+            cfg.clients
+                .all_qbittorrent_configs()
+                .into_iter()
+                .find(|q| q.effective_instance_id().eq_ignore_ascii_case(id))
+                .ok_or_else(|| {
+                    MonarrError::NotFound(format!("qBittorrent instance '{id}' not found"))
+                })?
+        } else {
+            return Err(MonarrError::Parse(
+                "qbit_instance_test requires either 'url' or 'instance_id'".into(),
+            ));
+        };
+
+        if test_cfg.password.expose_secret().trim().is_empty()
+            || test_cfg.password.expose_secret().trim() == "[REDACTED]"
+        {
+            for k in test_cfg.vault_password_keys() {
+                if let Some(sec) = self.open_vault_secret_opt(&k).await? {
+                    test_cfg.password = sec;
+                    break;
+                }
+            }
+        }
+        if let Some(raw_api_key) = req
+            .get("api_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "[REDACTED]")
+        {
+            test_cfg.api_key = Some(SecretString::new(raw_api_key.to_string()));
+        } else if test_cfg.api_key.as_ref().is_none_or(|s| {
+            let t = s.expose_secret().trim();
+            t.is_empty() || t == "[REDACTED]" || t.starts_with("${secret:")
+        }) {
+            test_cfg.api_key = None;
+            let mut api_map = std::collections::HashMap::new();
+            for k in test_cfg.vault_api_key_keys() {
+                if let Some(sec) = self.open_vault_secret_opt(&k).await? {
+                    api_map.insert(k, sec);
+                }
+            }
+            test_cfg.api_key =
+                monarr_clients::resolve_qbit_vault_api_key(&test_cfg, |k| api_map.get(k).cloned());
+        }
+        monarr_core::validate_qbit_instance_url(&test_cfg.url)?;
+        let res = QbittorrentBackend::test_connection(test_cfg).await;
+        serde_json::to_value(res).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_session_control(&self, instance_id: &str, action: &str) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        self.ensure_mutations_allowed("qbit_session_control")
+            .await?;
+        let qb = self.transfers.qbit_backend(Some(instance_id)).await?;
+        self.ensure_qbit_backend_writable(&qb, "qbit_session_control")
+            .await?;
+        let session_paused = match action.trim().to_ascii_lowercase().as_str() {
+            "pause" => {
+                qb.pause_session().await?;
+                true
+            }
+            "resume" => {
+                qb.resume_session().await?;
+                false
+            }
+            other => {
+                return Err(MonarrError::Parse(format!(
+                    "invalid qbit session action '{other}'; expected 'pause' or 'resume'"
+                )));
+            }
+        };
+        Ok(json!({
+            "ok": true,
+            "instance_id": qb.instance_id(),
+            "session_paused": session_paused,
+        }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_speed_limits_v2(
+        &self,
+        instance_id: &str,
+        update: Option<Value>,
+    ) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let qb = self.transfers.qbit_backend(Some(instance_id)).await?;
+        let limits = match update {
+            None => qb.get_speed_limits_v2().await?,
+            Some(v) => {
+                self.ensure_mutations_allowed("qbit_speed_limits_v2")
+                    .await?;
+                self.ensure_qbit_backend_writable(&qb, "qbit_speed_limits_v2")
+                    .await?;
+                let obj = v.as_object().ok_or_else(|| {
+                    MonarrError::Parse("speed limits update payload must be a JSON object".into())
+                })?;
+                let get_opt = |keys: &[&str]| -> Result<Option<i64>> {
+                    for k in keys {
+                        if let Some(val) = obj.get(*k) {
+                            if val.is_null() {
+                                continue;
+                            }
+                            let n = val.as_i64().ok_or_else(|| {
+                                MonarrError::Parse(format!("speed limit '{k}' must be an integer"))
+                            })?;
+                            return Ok(Some(n));
+                        }
+                    }
+                    Ok(None)
+                };
+                let dl = get_opt(&["dl_limit", "downloadLimit", "download"])?;
+                let ul = get_opt(&["up_limit", "uploadLimit", "upload"])?;
+                let alt_dl = get_opt(&["alt_dl_limit", "altDownloadLimit", "alt_download"])?;
+                let alt_ul = get_opt(&["alt_up_limit", "altUploadLimit", "alt_upload"])?;
+                let next = if let (Some(dl), Some(ul), Some(alt_dl), Some(alt_ul)) =
+                    (dl, ul, alt_dl, alt_ul)
+                {
+                    monarr_core::QbitSpeedLimitsV2 {
+                        dl_limit: dl,
+                        up_limit: ul,
+                        alt_dl_limit: alt_dl,
+                        alt_up_limit: alt_ul,
+                    }
+                } else {
+                    let cur = qb.get_speed_limits_v2().await?;
+                    monarr_core::QbitSpeedLimitsV2 {
+                        dl_limit: dl.unwrap_or(cur.dl_limit),
+                        up_limit: ul.unwrap_or(cur.up_limit),
+                        alt_dl_limit: alt_dl.unwrap_or(cur.alt_dl_limit),
+                        alt_up_limit: alt_ul.unwrap_or(cur.alt_up_limit),
+                    }
+                };
+                qb.set_speed_limits_v2(next).await?
+            }
+        };
+        serde_json::to_value(limits).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_free_space_at_path(&self, instance_id: &str, path: &str) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let qb = self.transfers.qbit_backend(Some(instance_id)).await?;
+        let trimmed = path.trim();
+        let free_bytes = qb.get_free_space_at_path(trimmed).await?;
+        Ok(json!({
+            "instance_id": qb.instance_id(),
+            "path": trimmed,
+            "free_bytes": free_bytes,
+        }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_rotate_api_key(&self, instance_id: &str) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        self.ensure_mutations_allowed("qbit_rotate_api_key").await?;
+        let qb = self.transfers.qbit_backend(Some(instance_id)).await?;
+        self.ensure_qbit_backend_writable(&qb, "qbit_rotate_api_key")
+            .await?;
+        let canonical_id = qb.instance_id().to_string();
+        let qbit_cfg = self.find_qbit_config(&canonical_id).await.ok();
+        let vault_key = qbit_cfg
+            .as_ref()
+            .and_then(|c| c.vault_api_key_keys().into_iter().next())
+            .unwrap_or_else(|| format!("clients.qbittorrent.{canonical_id}.api_key"));
+
+        let rotated = qb.rotate_api_key().await?;
+        let label = format!("qBittorrent ({canonical_id}) API Key");
+        self.seal_qbit_vault_secret(&vault_key, rotated.expose_secret(), &label)
+            .await?;
+        {
+            let mut cfg = self.config.write().await;
+            Self::update_qbit_config_api_key(&mut cfg, &canonical_id, rotated);
+        }
+        // SECURITY: Never return the raw rotated API key in JSON responses or logs.
+        Ok(json!({
+            "ok": true,
+            "instance_id": canonical_id,
+            "rotated": true,
+            "vault_key": vault_key,
+        }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_fleet_ip_audit(&self) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let audit = self.transfers.audit_fleet_egress_ips().await;
+        serde_json::to_value(audit).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_db_health(&self, instance_id: &str) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let (cfg_snap, qbit_cfg) = self.find_qbit_config_with_root(instance_id).await?;
+        let profile_dir = Self::resolve_qbit_profile_dir(&cfg_snap, &qbit_cfg)?;
+        let db_path = monarr_clients::qbit_db_guard::resolve_torrents_db_path(&profile_dir);
+        let report = tokio::task::spawn_blocking(move || {
+            monarr_clients::qbit_db_guard::inspect_torrents_db(&db_path)
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("torrents.db inspect task failed: {e}")))??;
+        let mut val =
+            serde_json::to_value(&report).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "instance_id".into(),
+                Value::String(qbit_cfg.effective_instance_id()),
+            );
+            obj.insert("path".into(), json!(report.db_path));
+            obj.insert("size_bytes".into(), json!(report.db_bytes));
+            obj.insert("meta_version".into(), json!(report.schema_version));
+        }
+        Ok(val)
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_db_backup(&self, instance_id: &str, req: Value) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        self.ensure_mutations_allowed("qbit_db_backup").await?;
+        let (cfg_snap, qbit_cfg) = self.find_qbit_config_with_root(instance_id).await?;
+        Self::ensure_qbit_cfg_writable(&qbit_cfg, "qbit_db_backup")?;
+        let profile_dir = Self::resolve_qbit_profile_dir(&cfg_snap, &qbit_cfg)?;
+        let db_path = monarr_clients::qbit_db_guard::resolve_torrents_db_path(&profile_dir);
+        let dest_path = if let Some(raw_dest) = req
+            .get("output_path")
+            .or_else(|| req.get("dest_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let allowed = vec![profile_dir.clone(), cfg_snap.general.data_dir.clone()];
+            validate_and_resolve_transfer_location(raw_dest, &allowed)?
+        } else {
+            let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+            profile_dir
+                .join("backups")
+                .join(format!("torrents-backup-{stamp}.db"))
+        };
+        let report = tokio::task::spawn_blocking(move || {
+            monarr_clients::qbit_db_guard::backup_torrents_db(&db_path, &dest_path)
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("torrents.db backup task failed: {e}")))??;
+        let mut val =
+            serde_json::to_value(&report).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".into(), Value::Bool(true));
+            obj.insert(
+                "instance_id".into(),
+                Value::String(qbit_cfg.effective_instance_id()),
+            );
+        }
+        Ok(val)
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_db_compact(&self, instance_id: &str, req: Value) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+        let (cfg_snap, qbit_cfg) = self.find_qbit_config_with_root(instance_id).await?;
+        Self::ensure_qbit_cfg_writable(&qbit_cfg, "qbit_db_compact")?;
+        if !dry_run {
+            self.ensure_mutations_allowed("qbit_db_compact").await?;
+        }
+        let canonical_id = qbit_cfg.effective_instance_id();
+        let profile_dir = Self::resolve_qbit_profile_dir(&cfg_snap, &qbit_cfg)?;
+        let bin_path = Self::resolve_qbit_binary_path(&cfg_snap, &qbit_cfg)?;
+        let db_path = monarr_clients::qbit_db_guard::resolve_torrents_db_path(&profile_dir);
+
+        let tracker = self.qbit_sigterm_tracker.clone();
+        let cid_c = canonical_id.clone();
+        let bp_c = bin_path.clone();
+        let pd_c = profile_dir.clone();
+        let managed = tokio::task::spawn_blocking(move || {
+            monarr_clients::qbit_supervisor::inspect_managed_status(
+                &cid_c,
+                Some(&bp_c),
+                Some(&pd_c),
+                Some(&tracker),
+            )
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("managed inspect task failed: {e}")))?;
+
+        let qbit_is_running = managed.running || Self::is_qbit_url_listening(&qbit_cfg.url).await;
+        let report = tokio::task::spawn_blocking(move || {
+            monarr_clients::qbit_db_guard::compact_torrents_db_offline(
+                &db_path,
+                qbit_is_running,
+                dry_run,
+            )
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("torrents.db compact task failed: {e}")))??;
+        let mut val =
+            serde_json::to_value(&report).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".into(), Value::Bool(true));
+            obj.insert("instance_id".into(), Value::String(canonical_id));
+            obj.insert("qbit_running".into(), Value::Bool(qbit_is_running));
+        }
+        Ok(val)
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_managed_status(&self, instance_id: &str) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let (cfg_snap, qbit_cfg) = self.find_qbit_config_with_root(instance_id).await?;
+        let canonical_id = qbit_cfg.effective_instance_id();
+        let profile_dir = Self::resolve_qbit_profile_dir(&cfg_snap, &qbit_cfg)?;
+        let bin_path = Self::resolve_qbit_binary_path(&cfg_snap, &qbit_cfg)?;
+        let hook_secret_path = Self::resolve_qbit_hook_secret_path(&cfg_snap, &qbit_cfg)?;
+
+        let tracker = self.qbit_sigterm_tracker.clone();
+        let cid_c = canonical_id.clone();
+        let bp_c = bin_path.clone();
+        let pd_c = profile_dir.clone();
+        let (managed, version) = tokio::task::spawn_blocking(move || {
+            let st = monarr_clients::qbit_supervisor::inspect_managed_status(
+                &cid_c,
+                Some(&bp_c),
+                Some(&pd_c),
+                Some(&tracker),
+            );
+            let ver = if st.binary_exists {
+                monarr_clients::qbit_supervisor::probe_binary_version(&bp_c).ok()
+            } else {
+                None
+            };
+            (st, ver)
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("managed status task failed: {e}")))?;
+
+        let strict_trackers = self
+            .active_strict_trackers_for_instance(&canonical_id)
+            .await;
+        let upgrade_guard = monarr_clients::qbit_supervisor::evaluate_upgrade_guard(
+            monarr_clients::qbit_supervisor::PINNED_QBIT_VERSION,
+            &strict_trackers,
+            monarr_clients::qbit_supervisor::PINNED_APPROVED_VERSIONS,
+            Some(&bin_path),
+        );
+        let telem = self
+            .qbit_hook_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&canonical_id.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default();
+
+        Ok(json!({
+            "instance_id": canonical_id,
+            "mode": qbit_cfg.mode,
+            "binary_path": managed.binary_path,
+            "binary_exists": managed.binary_exists,
+            "installed": managed.binary_exists,
+            "version": version,
+            "rollback_available": managed.rollback_available,
+            "profile_dir": managed.profile_dir,
+            "running": managed.running,
+            "pid": managed.pid,
+            "adopted": managed.adopted,
+            "sigterm_sent": managed.sigterm_sent,
+            "draining_elapsed_secs": managed.draining_elapsed_secs,
+            "rss_bytes": managed.rss_bytes,
+            "pinned_version": managed.pinned_version,
+            "lt_series": qbit_cfg.lt_series.clone().unwrap_or_else(|| "2.1.3".to_string()),
+            "upgrade_guard": upgrade_guard,
+            "hook_status": {
+                "enabled": qbit_cfg.hook_enabled,
+                "secret_configured": hook_secret_path.is_file(),
+                "last_hook_at": telem.last_hook_at,
+                "last_hook_latency_ms": telem.last_hook_latency_ms,
+                "last_event": telem.last_event,
+                "last_torrent_id": telem.last_torrent_id,
+                "total_hooks": telem.total_hooks,
+            },
+        }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_managed_action(&self, instance_id: &str, req: Value) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let action = req
+            .get("action")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MonarrError::Parse("missing 'action' in qbit_managed_action".into()))?;
+        let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+        let overwrite = req
+            .get("overwrite")
+            .or_else(|| req.get("force"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let target_version = req
+            .get("target_version")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let lt_series = req
+            .get("lt_series")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let (cfg_snap, qbit_cfg) = self.find_qbit_config_with_root(instance_id).await?;
+        let canonical_id = qbit_cfg.effective_instance_id();
+        let profile_dir = Self::resolve_qbit_profile_dir(&cfg_snap, &qbit_cfg)?;
+        let bin_path = Self::resolve_qbit_binary_path(&cfg_snap, &qbit_cfg)?;
+        let hook_secret_path = Self::resolve_qbit_hook_secret_path(&cfg_snap, &qbit_cfg)?;
+
+        if action == "check_upgrade" {
+            let strict_trackers = self
+                .active_strict_trackers_for_instance(&canonical_id)
+                .await;
+            let target = target_version
+                .as_deref()
+                .unwrap_or(monarr_clients::qbit_supervisor::PINNED_QBIT_VERSION);
+            let upgrade_guard = monarr_clients::qbit_supervisor::evaluate_upgrade_guard(
+                target,
+                &strict_trackers,
+                monarr_clients::qbit_supervisor::PINNED_APPROVED_VERSIONS,
+                Some(&bin_path),
+            );
+            return Ok(json!({
+                "ok": true,
+                "instance_id": canonical_id,
+                "action": "check_upgrade",
+                "pinned_version": monarr_clients::qbit_supervisor::PINNED_QBIT_VERSION,
+                "upgrade_guard": upgrade_guard,
+            }));
+        }
+
+        Self::ensure_qbit_cfg_writable(&qbit_cfg, "qbit_managed_action")?;
+        if !dry_run {
+            self.ensure_mutations_allowed("qbit_managed_action").await?;
+        }
+
+        match action.as_str() {
+            "init_config" => {
+                let (webui_address, webui_port) = Self::parse_qbit_host_port(&qbit_cfg.url);
+                let hook_enabled = req
+                    .get("hook_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(qbit_cfg.hook_enabled);
+                let torrenting_port = req
+                    .get("torrenting_port")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u16::try_from(p).ok());
+                let monarr_bin = req
+                    .get("monarr_binary_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        std::env::current_exe()
+                            .ok()
+                            .map(|p| p.to_string_lossy().to_string())
+                    })
+                    .unwrap_or_else(|| "monarr".to_string());
+                let vault_key = qbit_cfg
+                    .vault_api_key_keys()
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| format!("clients.qbittorrent.{canonical_id}.api_key"));
+
+                let platform = monarr_clients::qbit_provision::QbitConfigPlatform::current();
+                let preview_cfg_path = profile_dir
+                    .join("qBittorrent")
+                    .join("config")
+                    .join(platform.config_filename());
+                if dry_run {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "instance_id": canonical_id,
+                        "action": "init_config",
+                        "profile_dir": profile_dir,
+                        "config_path": preview_cfg_path,
+                        "migration_version": monarr_clients::qbit_provision::QBIT_MIGRATION_VERSION,
+                        "vault_key": vault_key,
+                        "hook_enabled": hook_enabled,
+                        "hook_secret_path": hook_secret_path,
+                        "overwrite": overwrite,
+                    }));
+                }
+
+                let existing_pw = (!qbit_cfg.password.expose_secret().trim().is_empty()
+                    && qbit_cfg.password.expose_secret().trim() != "[REDACTED]")
+                    .then(|| qbit_cfg.password.clone());
+                let opts = monarr_clients::qbit_provision::QbitProvisionOptions {
+                    instance_id: canonical_id.clone(),
+                    webui_address,
+                    webui_port,
+                    torrenting_port,
+                    username: if qbit_cfg.username.trim().is_empty() {
+                        "admin".to_string()
+                    } else {
+                        qbit_cfg.username.clone()
+                    },
+                    password: existing_pw,
+                    api_key: None,
+                    save_path: req
+                        .get("save_path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    hook_enabled,
+                    monarr_binary_path: monarr_bin,
+                    platform,
+                    ..Default::default()
+                };
+                let pd_c = profile_dir.clone();
+                let (provisioned, rendered) = tokio::task::spawn_blocking(move || {
+                    monarr_clients::qbit_provision::provision_profile_dir(&pd_c, &opts, overwrite)
+                })
+                .await
+                .map_err(|e| MonarrError::Internal(format!("provision task failed: {e}")))??;
+
+                let label = format!("qBittorrent ({canonical_id}) API Key");
+                self.seal_qbit_vault_secret(&vault_key, rendered.api_key.expose_secret(), &label)
+                    .await?;
+
+                let hsp_c = hook_secret_path.clone();
+                let hook_secret_written = tokio::task::spawn_blocking(move || -> Result<bool> {
+                    if !hsp_c.exists() || overwrite {
+                        let secret = monarr_clients::qbit_hook::generate_hook_secret()?;
+                        monarr_clients::qbit_hook::write_hook_secret_file(&hsp_c, &secret)?;
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                })
+                .await
+                .map_err(|e| MonarrError::Internal(format!("hook secret task failed: {e}")))??;
+
+                let next_cfg = {
+                    let mut cfg = self.config.write().await;
+                    Self::update_qbit_config_api_key(&mut cfg, &canonical_id, rendered.api_key);
+                    Self::update_qbit_config_paths(
+                        &mut cfg,
+                        &canonical_id,
+                        Some(profile_dir.to_string_lossy().to_string()),
+                        Some(hook_secret_path.to_string_lossy().to_string()),
+                        Some(hook_enabled),
+                    );
+                    cfg.clone()
+                };
+                let _ = self.reconcile_external_transfer_backends(&next_cfg).await;
+
+                // SECURITY: Never return raw API key or raw hook HMAC secret in JSON.
+                Ok(json!({
+                    "ok": true,
+                    "dry_run": false,
+                    "instance_id": canonical_id,
+                    "action": "init_config",
+                    "profile": provisioned,
+                    "vault_key": vault_key,
+                    "hook_secret_path": hook_secret_path,
+                    "hook_secret_written": hook_secret_written,
+                }))
+            }
+            "install" => {
+                let effective_lt = lt_series.as_deref().or(qbit_cfg.lt_series.as_deref());
+                let artifact = monarr_clients::qbit_supervisor::lookup_pinned_artifact(
+                    std::env::consts::ARCH,
+                    effective_lt,
+                )
+                .ok_or_else(|| {
+                    MonarrError::Config(format!(
+                        "no pinned qBittorrent v5.3.1 binary artifact for arch='{}', lt_series={effective_lt:?}",
+                        std::env::consts::ARCH
+                    ))
+                })?;
+                if dry_run {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "instance_id": canonical_id,
+                        "action": "install",
+                        "binary_path": bin_path,
+                        "artifact": artifact,
+                    }));
+                }
+                let install = monarr_clients::qbit_supervisor::download_and_verify_binary(
+                    &self.http_client,
+                    &artifact.url,
+                    &bin_path,
+                    &artifact.sha256,
+                    Some(artifact.size_bytes),
+                )
+                .await?;
+                Ok(json!({
+                    "ok": true,
+                    "dry_run": false,
+                    "instance_id": canonical_id,
+                    "action": "install",
+                    "artifact": artifact,
+                    "install": install,
+                }))
+            }
+            "start" => {
+                let (_, webui_port) = Self::parse_qbit_host_port(&qbit_cfg.url);
+                let torrenting_port = req
+                    .get("torrenting_port")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u16::try_from(p).ok());
+                if dry_run {
+                    let args = monarr_clients::qbit_supervisor::build_launch_args(
+                        &profile_dir,
+                        webui_port,
+                        torrenting_port,
+                        true,
+                    );
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "instance_id": canonical_id,
+                        "action": "start",
+                        "binary_path": bin_path,
+                        "binary_exists": bin_path.is_file(),
+                        "profile_dir": profile_dir,
+                        "webui_port": webui_port,
+                        "launch_args": args,
+                    }));
+                }
+                let bp_c = bin_path.clone();
+                let pd_c = profile_dir.clone();
+                let record = tokio::task::spawn_blocking(move || {
+                    monarr_clients::qbit_supervisor::start_or_adopt_managed(
+                        &bp_c,
+                        &pd_c,
+                        webui_port,
+                        torrenting_port,
+                    )
+                })
+                .await
+                .map_err(|e| MonarrError::Internal(format!("managed start task failed: {e}")))??;
+                Ok(json!({
+                    "ok": true,
+                    "dry_run": false,
+                    "instance_id": canonical_id,
+                    "action": "start",
+                    "process": record,
+                }))
+            }
+            "stop" => {
+                let tracker = self.qbit_sigterm_tracker.clone();
+                let cid_c = canonical_id.clone();
+                let bp_c = bin_path.clone();
+                let pd_c = profile_dir.clone();
+                if dry_run {
+                    let st = tokio::task::spawn_blocking(move || {
+                        monarr_clients::qbit_supervisor::inspect_managed_status(
+                            &cid_c,
+                            Some(&bp_c),
+                            Some(&pd_c),
+                            Some(&tracker),
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        MonarrError::Internal(format!("managed stop preview task failed: {e}"))
+                    })?;
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "instance_id": canonical_id,
+                        "action": "stop",
+                        "running": st.running,
+                        "pid": st.pid,
+                        "sigterm_sent": st.sigterm_sent,
+                        "draining_elapsed_secs": st.draining_elapsed_secs,
+                        "single_sigterm_only": true,
+                    }));
+                }
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let Some(rec) = monarr_clients::qbit_supervisor::read_pid_record(&pd_c) else {
+                        return Ok(monarr_clients::qbit_supervisor::QbitStopOutcome::NotRunning {
+                            pid: 0,
+                        });
+                    };
+                    tracker.send_graceful_sigterm(rec.pid, &rec.cmdline_marker)
+                })
+                .await
+                .map_err(|e| MonarrError::Internal(format!("managed stop task failed: {e}")))??;
+                Ok(json!({
+                    "ok": true,
+                    "dry_run": false,
+                    "instance_id": canonical_id,
+                    "action": "stop",
+                    "stop": outcome,
+                }))
+            }
+            "upgrade" => {
+                let strict_trackers = self.active_strict_trackers_for_instance(&canonical_id).await;
+                let target = target_version
+                    .as_deref()
+                    .unwrap_or(monarr_clients::qbit_supervisor::PINNED_QBIT_VERSION);
+                let guard = monarr_clients::qbit_supervisor::evaluate_upgrade_guard(
+                    target,
+                    &strict_trackers,
+                    monarr_clients::qbit_supervisor::PINNED_APPROVED_VERSIONS,
+                    Some(&bin_path),
+                );
+                if !guard.allowed {
+                    if dry_run {
+                        return Ok(json!({
+                            "ok": false,
+                            "dry_run": true,
+                            "instance_id": canonical_id,
+                            "action": "upgrade",
+                            "upgrade_guard": guard,
+                        }));
+                    }
+                    return Err(MonarrError::Policy(format!(
+                        "qBittorrent upgrade to '{target}' blocked by whitelist upgrade guard: {}",
+                        guard.blocking_reasons.join("; ")
+                    )));
+                }
+                let effective_lt = lt_series.as_deref().or(qbit_cfg.lt_series.as_deref());
+                let artifact = monarr_clients::qbit_supervisor::lookup_pinned_artifact(
+                    std::env::consts::ARCH,
+                    effective_lt,
+                )
+                .ok_or_else(|| {
+                    MonarrError::Config(format!(
+                        "no pinned qBittorrent binary artifact for arch='{}', lt_series={effective_lt:?}",
+                        std::env::consts::ARCH
+                    ))
+                })?;
+                if dry_run {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "instance_id": canonical_id,
+                        "action": "upgrade",
+                        "binary_path": bin_path,
+                        "rollback_path": monarr_clients::qbit_supervisor::rollback_path_for(&bin_path),
+                        "upgrade_guard": guard,
+                        "artifact": artifact,
+                    }));
+                }
+                let install = monarr_clients::qbit_supervisor::download_and_verify_binary(
+                    &self.http_client,
+                    &artifact.url,
+                    &bin_path,
+                    &artifact.sha256,
+                    Some(artifact.size_bytes),
+                )
+                .await?;
+                Ok(json!({
+                    "ok": true,
+                    "dry_run": false,
+                    "instance_id": canonical_id,
+                    "action": "upgrade",
+                    "upgrade_guard": guard,
+                    "artifact": artifact,
+                    "install": install,
+                }))
+            }
+            "rollback" => {
+                let prev = monarr_clients::qbit_supervisor::rollback_path_for(&bin_path);
+                if dry_run {
+                    return Ok(json!({
+                        "ok": prev.is_file(),
+                        "dry_run": true,
+                        "instance_id": canonical_id,
+                        "action": "rollback",
+                        "binary_path": bin_path,
+                        "rollback_path": prev,
+                        "rollback_available": prev.is_file(),
+                    }));
+                }
+                let bp_c = bin_path.clone();
+                let restored = tokio::task::spawn_blocking(move || {
+                    monarr_clients::qbit_supervisor::rollback_to_previous_binary(&bp_c)
+                })
+                .await
+                .map_err(|e| {
+                    MonarrError::Internal(format!("managed rollback task failed: {e}"))
+                })??;
+                Ok(json!({
+                    "ok": true,
+                    "dry_run": false,
+                    "instance_id": canonical_id,
+                    "action": "rollback",
+                    "binary_path": restored,
+                }))
+            }
+            other => Err(MonarrError::Parse(format!(
+                "unknown qbit_managed_action '{other}'; expected init_config, install, start, stop, check_upgrade, upgrade, or rollback"
+            ))),
+        }
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_hook_ingest(
+        &self,
+        instance_id: &str,
+        timestamp: &str,
+        signature: &str,
+        raw_body: &[u8],
+    ) -> Result<Value> {
+        let started = std::time::Instant::now();
+        self.gate(ModuleId::BtExternal)?;
+        if raw_body.len() > 64 * 1024 {
+            return Err(MonarrError::Policy(
+                "unauthorized: qbit hook payload exceeds 64 KiB limit".into(),
+            ));
+        }
+        let (cfg_snap, qbit_cfg) =
+            self.find_qbit_config_with_root(instance_id)
+                .await
+                .map_err(|_| {
+                    MonarrError::Policy(format!(
+                        "unauthorized: unknown qBittorrent instance '{instance_id}'"
+                    ))
+                })?;
+        let canonical_id = qbit_cfg.effective_instance_id();
+        if !qbit_cfg.hook_enabled {
+            return Err(MonarrError::Policy(format!(
+                "unauthorized: AutoRun webhook is disabled for instance '{canonical_id}'"
+            )));
+        }
+        let secret_path = Self::resolve_qbit_hook_secret_path(&cfg_snap, &qbit_cfg)
+            .map_err(|e| MonarrError::Policy(format!("unauthorized: {e}")))?;
+        let secret = monarr_clients::qbit_hook::read_hook_secret_file(&secret_path)
+            .map_err(|e| MonarrError::Policy(format!("unauthorized: {e}")))?;
+        let now_secs = chrono::Utc::now().timestamp();
+        monarr_clients::qbit_hook::verify_hook_signature(
+            secret.expose_secret().as_bytes(),
+            timestamp,
+            signature,
+            raw_body,
+            now_secs,
+            monarr_clients::qbit_hook::DEFAULT_HOOK_REPLAY_WINDOW_SECS,
+        )
+        .map_err(|e| MonarrError::Policy(format!("unauthorized: {e}")))?;
+
+        let payload: monarr_clients::qbit_hook::QbitHookPayload = serde_json::from_slice(raw_body)
+            .map_err(|e| MonarrError::Parse(format!("invalid qbit hook JSON payload: {e}")))?;
+        let payload_inst = payload.instance_id.trim();
+        if !payload_inst.is_empty() && !payload_inst.eq_ignore_ascii_case(&canonical_id) {
+            return Err(MonarrError::Policy(
+                "unauthorized: qbit hook payload instance_id mismatch".into(),
+            ));
+        }
+        let event = payload.event.trim().to_ascii_lowercase();
+        if !matches!(event.as_str(), "finished" | "added") {
+            return Err(MonarrError::Parse(format!(
+                "invalid qbit hook event '{event}'; expected 'finished' or 'added'"
+            )));
+        }
+        let torrent_id = payload.torrent_id.trim().to_string();
+        if torrent_id.is_empty() || torrent_id.chars().any(char::is_control) {
+            return Err(MonarrError::Parse(
+                "invalid or empty torrent_id in qbit hook payload".into(),
+            ));
+        }
+
+        let synced = match self.transfers.qbit_backend(Some(&canonical_id)).await {
+            Ok(qb) => match qb.sync_maindata_detailed().await {
+                Ok(_) => {
+                    self.globe_inputs_cache.invalidate();
+                    true
+                }
+                Err(e) => {
+                    warn!(instance = %canonical_id, event = %event, torrent_id = %torrent_id, error = %e, "qbit hook immediate sync_maindata_detailed failed");
+                    false
+                }
+            },
+            Err(_) => false,
+        };
+
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        {
+            let mut map = self
+                .qbit_hook_telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(canonical_id.to_ascii_lowercase()).or_default();
+            entry.last_hook_at = Some(chrono::Utc::now().to_rfc3339());
+            entry.last_hook_latency_ms = Some(latency_ms);
+            entry.last_event = Some(event.clone());
+            entry.last_torrent_id = Some(torrent_id.clone());
+            entry.total_hooks = entry.total_hooks.saturating_add(1);
+        }
+
+        Ok(json!({
+            "accepted": true,
+            "instance_id": canonical_id,
+            "event": event,
+            "torrent_id": torrent_id,
+            "category": payload.category,
+            "synced": synced,
+            "latency_ms": latency_ms,
+        }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_tuner_status(&self, instance_id: &str) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let qbit_cfg = self.find_qbit_config(instance_id).await?;
+        let canonical_id = qbit_cfg.effective_instance_id();
+        let key = canonical_id.to_ascii_lowercase();
+        let status = {
+            let mut guard = self.qbit_tuners.lock().await;
+            let tuner = guard
+                .entry(key)
+                .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
+            tuner.status()
+        };
+        let mut val =
+            serde_json::to_value(status).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("instance_id".into(), Value::String(canonical_id));
+        }
+        Ok(val)
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_tuner_control(&self, instance_id: &str, req: Value) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let action = req
+            .get("action")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MonarrError::Parse("missing 'action' in qbit_tuner_control".into()))?;
+        let (cfg_snap, qbit_cfg) = self.find_qbit_config_with_root(instance_id).await?;
+        Self::ensure_qbit_cfg_writable(&qbit_cfg, "qbit_tuner_control")?;
+        let req_dry_run = req.get("dry_run").and_then(Value::as_bool);
+        if !matches!(
+            (action.as_str(), req_dry_run),
+            ("apply" | "rollback", Some(true))
+        ) {
+            self.ensure_mutations_allowed("qbit_tuner_control").await?;
+        }
+        let canonical_id = qbit_cfg.effective_instance_id();
+        let key = canonical_id.to_ascii_lowercase();
+
+        match action.as_str() {
+            "enable" => {
+                let status = {
+                    let mut guard = self.qbit_tuners.lock().await;
+                    let tuner = guard
+                        .entry(key)
+                        .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
+                    let mut next = tuner.config().clone();
+                    next.enabled = true;
+                    if let Some(dr) = req_dry_run {
+                        next.dry_run = dr;
+                    }
+                    if let Some(g) = req.get("gamma").and_then(Value::as_f64) {
+                        next.gamma = g;
+                    }
+                    if let Some(m) = req.get("keep_margin").and_then(Value::as_f64) {
+                        next.keep_margin = m;
+                    }
+                    if let Some(w) = req.get("trial_window_secs").and_then(Value::as_u64) {
+                        next.trial_window_secs = w;
+                    }
+                    if let Some(rss) = req.get("max_rss_bytes").and_then(Value::as_u64) {
+                        next.max_rss_bytes = Some(rss);
+                    }
+                    tuner.update_config(next);
+                    tuner.status()
+                };
+                Ok(json!({
+                    "ok": true,
+                    "instance_id": canonical_id,
+                    "action": "enable",
+                    "status": status,
+                }))
+            }
+            "disable" => {
+                let status = {
+                    let mut guard = self.qbit_tuners.lock().await;
+                    let tuner = guard
+                        .entry(key)
+                        .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
+                    let mut next = tuner.config().clone();
+                    next.enabled = false;
+                    tuner.update_config(next);
+                    tuner.status()
+                };
+                Ok(json!({
+                    "ok": true,
+                    "instance_id": canonical_id,
+                    "action": "disable",
+                    "status": status,
+                }))
+            }
+            "set_dry_run" => {
+                let dr = req_dry_run.ok_or_else(|| {
+                    MonarrError::Parse("set_dry_run requires boolean 'dry_run'".into())
+                })?;
+                let status = {
+                    let mut guard = self.qbit_tuners.lock().await;
+                    let tuner = guard
+                        .entry(key)
+                        .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
+                    let mut next = tuner.config().clone();
+                    next.dry_run = dr;
+                    tuner.update_config(next);
+                    tuner.status()
+                };
+                Ok(json!({
+                    "ok": true,
+                    "instance_id": canonical_id,
+                    "action": "set_dry_run",
+                    "status": status,
+                }))
+            }
+            "step" => {
+                let qb = self.transfers.qbit_backend(Some(&canonical_id)).await?;
+                self.ensure_qbit_backend_writable(&qb, "qbit_tuner_control")
+                    .await?;
+                let prefs = qb.get_safe_preferences().await?;
+                let srv = qb.cached_server_state().await;
+                let rss = Self::read_managed_rss_for_cfg(&cfg_snap, &qbit_cfg);
+                let telem =
+                    monarr_clients::qbit_tuner::QbitTunerTelemetry::from_server_state(&srv, rss);
+
+                let (proposal, evaluation, patch_to_apply, status) = {
+                    let mut guard = self.qbit_tuners.lock().await;
+                    let tuner = guard
+                        .entry(key)
+                        .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
+                    let is_dry = tuner.config().dry_run;
+                    if tuner.status().active_trial.is_some() {
+                        let eval = tuner.evaluate_active_trial(&telem);
+                        let rb = if !is_dry {
+                            eval.rollback_patch.clone()
+                        } else {
+                            None
+                        };
+                        (None, Some(eval), rb, tuner.status())
+                    } else {
+                        let prop = tuner.propose_trial(&prefs, &telem)?;
+                        let p = if !is_dry {
+                            prop.as_ref().map(|x| x.patch.clone())
+                        } else {
+                            None
+                        };
+                        (prop, None, p, tuner.status())
+                    }
+                };
+                let applied = if let Some(ref patch) = patch_to_apply {
+                    qb.patch_safe_preferences(patch).await?;
+                    true
+                } else {
+                    false
+                };
+                Ok(json!({
+                    "ok": true,
+                    "instance_id": canonical_id,
+                    "action": "step",
+                    "applied": applied,
+                    "proposal": proposal,
+                    "evaluation": evaluation,
+                    "status": status,
+                }))
+            }
+            "apply" => {
+                let qb = self.transfers.qbit_backend(Some(&canonical_id)).await?;
+                self.ensure_qbit_backend_writable(&qb, "qbit_tuner_control")
+                    .await?;
+                let preview_only = req_dry_run.unwrap_or(false);
+                let existing_patch = {
+                    let mut guard = self.qbit_tuners.lock().await;
+                    let tuner = guard
+                        .entry(key.clone())
+                        .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
+                    tuner.status().active_trial.map(|t| t.patch)
+                };
+                let (patch_opt, status) = if let Some(patch) = existing_patch {
+                    let st = self
+                        .qbit_tuners
+                        .lock()
+                        .await
+                        .get(&key)
+                        .map(|t| t.status());
+                    (Some(patch), st)
+                } else {
+                    let prefs = qb.get_safe_preferences().await?;
+                    let srv = qb.cached_server_state().await;
+                    let rss = Self::read_managed_rss_for_cfg(&cfg_snap, &qbit_cfg);
+                    let telem = monarr_clients::qbit_tuner::QbitTunerTelemetry::from_server_state(
+                        &srv, rss,
+                    );
+                    let mut guard = self.qbit_tuners.lock().await;
+                    let tuner = guard
+                        .entry(key)
+                        .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
+                    let prop = tuner.propose_trial(&prefs, &telem)?;
+                    (prop.map(|p| p.patch), Some(tuner.status()))
+                };
+                let Some(patch) = patch_opt else {
+                    return Ok(json!({
+                        "ok": false,
+                        "dry_run": preview_only,
+                        "applied": false,
+                        "instance_id": canonical_id,
+                        "action": "apply",
+                        "reason": "no pending tuner proposal (enable tuner or clear RSS pressure first)",
+                        "status": status,
+                    }));
+                };
+                if preview_only {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "applied": false,
+                        "instance_id": canonical_id,
+                        "action": "apply",
+                        "patch": patch,
+                        "status": status,
+                    }));
+                }
+                let updated = qb.patch_safe_preferences(&patch).await?;
+                Ok(json!({
+                    "ok": true,
+                    "dry_run": false,
+                    "applied": true,
+                    "instance_id": canonical_id,
+                    "action": "apply",
+                    "patch": patch,
+                    "preferences": updated,
+                    "status": status,
+                }))
+            }
+            "rollback" => {
+                let preview_only = req_dry_run.unwrap_or(false);
+                if preview_only {
+                    let guard = self.qbit_tuners.lock().await;
+                    let st = guard.get(&key).map(|t| t.status());
+                    let avail = st.as_ref().is_some_and(|s| s.rollback_available);
+                    return Ok(json!({
+                        "ok": avail,
+                        "dry_run": true,
+                        "applied": false,
+                        "instance_id": canonical_id,
+                        "action": "rollback",
+                        "rollback_available": avail,
+                        "status": st,
+                    }));
+                }
+                let (rb_patch, status) = {
+                    let mut guard = self.qbit_tuners.lock().await;
+                    let tuner = guard
+                        .entry(key)
+                        .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
+                    let patch = tuner.force_rollback();
+                    (patch, tuner.status())
+                };
+                let applied = if let Some(ref patch) = rb_patch {
+                    let qb = self.transfers.qbit_backend(Some(&canonical_id)).await?;
+                    self.ensure_qbit_backend_writable(&qb, "qbit_tuner_control")
+                        .await?;
+                    qb.patch_safe_preferences(patch).await?;
+                    true
+                } else {
+                    false
+                };
+                Ok(json!({
+                    "ok": true,
+                    "dry_run": false,
+                    "applied": applied,
+                    "instance_id": canonical_id,
+                    "action": "rollback",
+                    "rollback_patch": rb_patch,
+                    "status": status,
+                }))
+            }
+            other => Err(MonarrError::Parse(format!(
+                "unknown qbit_tuner_control action '{other}'; expected enable, disable, set_dry_run, step, apply, or rollback"
+            ))),
+        }
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn transfer_set_comment(
+        &self,
+        hashes: &[String],
+        comment: &str,
+        instance_id: Option<&str>,
+    ) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        self.ensure_mutations_allowed("transfer_set_comment")
+            .await?;
+        let clean_hashes: Vec<String> = hashes
+            .iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if clean_hashes.is_empty() {
+            return Err(MonarrError::Parse(
+                "hashes cannot be empty for transfer_set_comment".into(),
+            ));
+        }
+        if let Some(inst) = instance_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let qb = self.transfers.qbit_backend(Some(inst)).await?;
+            self.ensure_qbit_backend_writable(&qb, "transfer_set_comment")
+                .await?;
+            qb.set_comment(&clean_hashes, comment).await?;
+        } else {
+            let mut grouped: std::collections::BTreeMap<
+                String,
+                (Arc<QbittorrentBackend>, Vec<String>),
+            > = std::collections::BTreeMap::new();
+            for h in &clean_hashes {
+                let qb = self.transfers.find_qbit_backend_for_transfer(h).await?;
+                self.ensure_qbit_backend_writable(&qb, "transfer_set_comment")
+                    .await?;
+                grouped
+                    .entry(qb.instance_id().to_ascii_lowercase())
+                    .or_insert_with(|| (qb, Vec::new()))
+                    .1
+                    .push(h.clone());
+            }
+            for (_, (qb, group_hashes)) in grouped {
+                qb.set_comment(&group_hashes, comment).await?;
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "hashes": clean_hashes,
+            "comment": comment,
+            "instance_id": instance_id,
+        }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn transfer_piece_availability(&self, info_hash: &str) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let qb = self
+            .transfers
+            .find_qbit_backend_for_transfer(info_hash)
+            .await?;
+        let availability = qb.piece_availability(info_hash).await?;
+        Ok(json!({
+            "info_hash": info_hash,
+            "instance_id": qb.instance_id(),
+            "count": availability.len(),
+            "availability": availability,
+        }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn transfer_webseeds_mutate(&self, info_hash: &str, req: Value) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        self.ensure_mutations_allowed("transfer_webseeds_mutate")
+            .await?;
+        let qb = self
+            .transfers
+            .find_qbit_backend_for_transfer(info_hash)
+            .await?;
+        self.ensure_qbit_backend_writable(&qb, "transfer_webseeds_mutate")
+            .await?;
+
+        let add: Vec<String> = req
+            .get("add")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let remove: Vec<String> = req
+            .get("remove")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let edit_pair: Option<(String, String)> =
+            req.get("edit").and_then(Value::as_object).and_then(|obj| {
+                let orig = obj
+                    .get("orig")
+                    .or_else(|| obj.get("orig_url"))
+                    .and_then(Value::as_str)?
+                    .trim()
+                    .to_string();
+                let next = obj
+                    .get("new")
+                    .or_else(|| obj.get("new_url"))
+                    .and_then(Value::as_str)?
+                    .trim()
+                    .to_string();
+                (!orig.is_empty() && !next.is_empty()).then_some((orig, next))
+            });
+
+        if add.is_empty() && remove.is_empty() && edit_pair.is_none() {
+            return Err(MonarrError::Parse(
+                "transfer_webseeds_mutate requires at least one of 'add', 'remove', or 'edit'"
+                    .into(),
+            ));
+        }
+
+        if !add.is_empty() {
+            qb.add_web_seeds(info_hash, &add).await?;
+        }
+        if !remove.is_empty() {
+            qb.remove_web_seeds(info_hash, &remove).await?;
+        }
+        let mut edited = 0usize;
+        if let Some((orig, next)) = edit_pair {
+            qb.edit_web_seed(info_hash, &orig, &next).await?;
+            edited = 1;
+        }
+        let webseeds = qb.webseeds_impl(info_hash).await.unwrap_or_default();
+        Ok(json!({
+            "ok": true,
+            "info_hash": info_hash,
+            "instance_id": qb.instance_id(),
+            "added": add.len(),
+            "removed": remove.len(),
+            "edited": edited,
+            "webseeds": webseeds,
+        }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn transfer_add_peers(
+        &self,
+        hashes: &[String],
+        peers: &[String],
+        instance_id: Option<&str>,
+    ) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        self.ensure_mutations_allowed("transfer_add_peers").await?;
+        let clean_hashes: Vec<String> = hashes
+            .iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .collect();
+        let clean_peers: Vec<String> = peers
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if clean_hashes.is_empty() || clean_peers.is_empty() {
+            return Err(MonarrError::Parse(
+                "hashes and peers cannot be empty for transfer_add_peers".into(),
+            ));
+        }
+        let mut results = serde_json::Map::new();
+        if let Some(inst) = instance_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let qb = self.transfers.qbit_backend(Some(inst)).await?;
+            self.ensure_qbit_backend_writable(&qb, "transfer_add_peers")
+                .await?;
+            let resp = qb.add_peers(&clean_hashes, &clean_peers).await?;
+            results.insert(qb.instance_id().to_string(), resp);
+        } else {
+            let mut grouped: std::collections::BTreeMap<
+                String,
+                (Arc<QbittorrentBackend>, Vec<String>),
+            > = std::collections::BTreeMap::new();
+            for h in &clean_hashes {
+                let qb = self.transfers.find_qbit_backend_for_transfer(h).await?;
+                self.ensure_qbit_backend_writable(&qb, "transfer_add_peers")
+                    .await?;
+                grouped
+                    .entry(qb.instance_id().to_ascii_lowercase())
+                    .or_insert_with(|| (qb, Vec::new()))
+                    .1
+                    .push(h.clone());
+            }
+            for (_, (qb, group_hashes)) in grouped {
+                let id = qb.instance_id().to_string();
+                let resp = qb.add_peers(&group_hashes, &clean_peers).await?;
+                results.insert(id, resp);
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "hashes": clean_hashes,
+            "peers_count": clean_peers.len(),
+            "results": results,
+        }))
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn torrent_create(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::BtExternal)?;
+        let default_mode = if cfg!(feature = "maker") {
+            "local"
+        } else {
+            "remote"
+        };
+        let mode = req
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_mode.to_string());
+
+        match mode.as_str() {
+            "local" => {
+                #[cfg(feature = "maker")]
+                {
+                    let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+                    let preflight_only = req
+                        .get("preflight_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !dry_run && !preflight_only {
+                        self.ensure_mutations_allowed("torrent_create").await?;
+                    }
+                    let raw_source = req
+                        .get("source_path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            MonarrError::Parse("torrent_create requires 'source_path'".into())
+                        })?;
+                    let (source_roots, output_roots, default_out_dir) = {
+                        let cfg = self.config.read().await;
+                        let mut src_roots = configured_download_roots_for_config(&cfg);
+                        for p in cfg.storage.media_roots.iter().chain([
+                            &cfg.media.tv_root,
+                            &cfg.media.movie_root,
+                            &cfg.media.music_root,
+                            &cfg.media.book_root,
+                        ]) {
+                            if !p.as_os_str().is_empty() && !src_roots.contains(p) {
+                                src_roots.push(p.clone());
+                            }
+                        }
+                        let torrents_dir = cfg.general.data_dir.join("torrents");
+                        let mut out_roots = vec![torrents_dir.clone()];
+                        out_roots.extend(src_roots.iter().cloned());
+                        (src_roots, out_roots, torrents_dir)
+                    };
+                    let src_canon =
+                        validate_and_resolve_transfer_location(raw_source, &source_roots)?;
+                    if !src_canon.exists() {
+                        return Err(MonarrError::NotFound(format!(
+                            "source_path '{}' does not exist",
+                            src_canon.display()
+                        )));
+                    }
+
+                    let trackers: Vec<String> = req
+                        .get("trackers")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    let private = req.get("private").and_then(Value::as_bool).unwrap_or(true);
+                    let piece_size = req.get("piece_size").and_then(Value::as_u64);
+                    let comment = req
+                        .get("comment")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let source_tag = req
+                        .get("source_tag")
+                        .or_else(|| req.get("source"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let run_btn_preflight = req
+                        .get("btn_preflight")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let is_season_pack = req
+                        .get("is_season_pack")
+                        .and_then(Value::as_bool)
+                        .unwrap_or_else(|| src_canon.is_dir());
+                    let release_name = req
+                        .get("release_name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            let name = src_canon
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "release".into());
+                            if src_canon.is_file() {
+                                src_canon
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or(name)
+                            } else {
+                                name
+                            }
+                        });
+
+                    let btn_report = if run_btn_preflight {
+                        let p = src_canon.clone();
+                        let rn = release_name.clone();
+                        let rep = tokio::task::spawn_blocking(move || {
+                            monarr_maker::validate_btn_upload_preflight(&p, &rn, is_season_pack)
+                        })
+                        .await
+                        .map_err(|e| {
+                            MonarrError::Internal(format!("btn preflight task failed: {e}"))
+                        })??;
+                        Some(rep)
+                    } else {
+                        None
+                    };
+
+                    if let Some(ref rep) = btn_report {
+                        if !rep.ok {
+                            if preflight_only || dry_run {
+                                return Ok(json!({
+                                    "ok": false,
+                                    "mode": "local",
+                                    "dry_run": true,
+                                    "source_path": src_canon,
+                                    "btn_preflight": rep,
+                                }));
+                            }
+                            return Err(MonarrError::Policy(format!(
+                                "BTN upload preflight failed: {}",
+                                rep.errors.join("; ")
+                            )));
+                        }
+                    }
+                    if preflight_only {
+                        return Ok(json!({
+                            "ok": true,
+                            "mode": "local",
+                            "dry_run": true,
+                            "source_path": src_canon,
+                            "btn_preflight": btn_report,
+                        }));
+                    }
+
+                    let out_path = if let Some(raw_out) = req
+                        .get("output_path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let resolved =
+                            validate_and_resolve_transfer_location(raw_out, &output_roots)?;
+                        let is_torrent = resolved
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("torrent"));
+                        if !is_torrent {
+                            return Err(MonarrError::Policy(
+                                "output_path must end with '.torrent'".into(),
+                            ));
+                        }
+                        resolved
+                    } else {
+                        let base = src_canon
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "output".into());
+                        default_out_dir.join(format!("{base}.torrent"))
+                    };
+
+                    if dry_run {
+                        return Ok(json!({
+                            "ok": true,
+                            "mode": "local",
+                            "dry_run": true,
+                            "source_path": src_canon,
+                            "output_path": out_path,
+                            "private": private,
+                            "piece_size": piece_size,
+                            "source_tag": source_tag,
+                            "tracker_count": trackers.len(),
+                            "btn_preflight": btn_report,
+                        }));
+                    }
+
+                    let is_btn = run_btn_preflight
+                        || source_tag
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("BTN"))
+                        || trackers.iter().any(|u| {
+                            url::Url::parse(u)
+                                .ok()
+                                .and_then(|p| {
+                                    p.host_str()
+                                        .map(monarr_core::is_immutable_btn_tracker_domain)
+                                })
+                                .unwrap_or(false)
+                        });
+                    let mut opts = if is_btn && private {
+                        monarr_maker::MakeTorrentOptions::btn_preset(
+                            src_canon.clone(),
+                            trackers,
+                            format!("Monarr/{}", env!("CARGO_PKG_VERSION")),
+                        )
+                    } else {
+                        monarr_maker::MakeTorrentOptions {
+                            input_path: src_canon.clone(),
+                            announce_urls: trackers,
+                            private,
+                            piece_length: piece_size,
+                            source_tag,
+                            entropy: None,
+                            randomize_entropy: false,
+                            comment: comment.clone(),
+                            created_by: format!("Monarr/{}", env!("CARGO_PKG_VERSION")),
+                        }
+                    };
+                    if piece_size.is_some() {
+                        opts.piece_length = piece_size;
+                    }
+                    if comment.is_some() {
+                        opts.comment = comment;
+                    }
+
+                    let out_c = out_path.clone();
+                    let built = tokio::task::spawn_blocking(move || -> Result<_> {
+                        let built = monarr_maker::build_torrent(&opts)?;
+                        Self::write_private_file_0600(&out_c, &built.bytes)?;
+                        Ok(built)
+                    })
+                    .await
+                    .map_err(|e| {
+                        MonarrError::Internal(format!("make torrent task failed: {e}"))
+                    })??;
+
+                    Ok(json!({
+                        "ok": true,
+                        "mode": "local",
+                        "dry_run": false,
+                        "source_path": src_canon,
+                        "output_path": out_path,
+                        "info_hash_v1": built.metainfo.info_hash_v1_hex,
+                        "piece_length": built.metainfo.piece_length,
+                        "pieces": built.metainfo.pieces_v1.len(),
+                        "private": built.metainfo.is_private,
+                        "total_size": built.metainfo.total_size,
+                        "btn_preflight": btn_report,
+                    }))
+                }
+                #[cfg(not(feature = "maker"))]
+                {
+                    let _ = req;
+                    Err(MonarrError::ModuleUnavailable(
+                        "maker feature is not compiled in this binary".into(),
+                    ))
+                }
+            }
+            "remote" => {
+                let inst = req
+                    .get("instance_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let qb = self.transfers.qbit_backend(inst).await?;
+                let sub_action = req
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                if sub_action.as_deref() == Some("status") {
+                    let task_id = req
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let tasks = qb.creator_status(task_id).await?;
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": "remote",
+                        "instance_id": qb.instance_id(),
+                        "tasks": tasks,
+                    }));
+                }
+                self.ensure_mutations_allowed("torrent_create").await?;
+                self.ensure_qbit_backend_writable(&qb, "torrent_create")
+                    .await?;
+                if sub_action.as_deref() == Some("delete") {
+                    let task_id = req
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            MonarrError::Parse(
+                                "remote torrent_create delete requires 'task_id'".into(),
+                            )
+                        })?;
+                    qb.creator_delete_task(task_id).await?;
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": "remote",
+                        "instance_id": qb.instance_id(),
+                        "deleted_task_id": task_id,
+                    }));
+                }
+
+                let source_path = req
+                    .get("source_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        MonarrError::Parse("torrent_create requires 'source_path'".into())
+                    })?
+                    .to_string();
+                let creator_req = monarr_core::QbitTorrentCreatorRequest {
+                    source_path,
+                    torrent_file_path: req
+                        .get("output_path")
+                        .or_else(|| req.get("torrent_file_path"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    format: req
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    piece_size: req.get("piece_size").and_then(Value::as_u64),
+                    private: req.get("private").and_then(Value::as_bool),
+                    start_seeding: req.get("start_seeding").and_then(Value::as_bool),
+                    comment: req
+                        .get("comment")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    source: req
+                        .get("source_tag")
+                        .or_else(|| req.get("source"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    trackers: req
+                        .get("trackers")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default(),
+                    url_seeds: req
+                        .get("url_seeds")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default(),
+                    optimize_alignment: req.get("optimize_alignment").and_then(Value::as_bool),
+                    padded_file_size_limit: req
+                        .get("padded_file_size_limit")
+                        .and_then(Value::as_i64),
+                };
+                let task_id = qb.creator_add_task(&creator_req).await?;
+                let status = qb.creator_status(Some(&task_id)).await.ok();
+                Ok(json!({
+                    "ok": true,
+                    "mode": "remote",
+                    "instance_id": qb.instance_id(),
+                    "task_id": task_id,
+                    "status": status,
+                }))
+            }
+            other => Err(MonarrError::Parse(format!(
+                "invalid torrent_create mode '{other}'; expected 'local' or 'remote'"
+            ))),
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -14513,25 +17448,36 @@ impl MonarrRuntime {
                     Ok(json!({ "ok": false, "error": "plex feature disabled in build" }))
                 }
             }
-            "qbit.password" => {
+            k if k == "qbit.password"
+                || k == "clients.qbittorrent.password"
+                || (k.starts_with("clients.qbittorrent.") && k.ends_with(".password")) =>
+            {
                 let qb_opt = {
                     let cfg = self.config.read().await;
-                    cfg.clients
-                        .qbittorrent
-                        .clone()
-                        .or_else(|| cfg.clients.qbittorrent_instances.first().cloned())
+                    let all = cfg.clients.all_qbittorrent_configs();
+                    if let Some(inst_id) = k
+                        .strip_prefix("clients.qbittorrent.")
+                        .and_then(|s| s.strip_suffix(".password"))
+                    {
+                        all.iter()
+                            .find(|q| q.effective_instance_id().eq_ignore_ascii_case(inst_id))
+                            .cloned()
+                            .or_else(|| all.into_iter().next())
+                    } else {
+                        all.into_iter().next()
+                    }
                 };
                 let Some(qb) = qb_opt else {
                     return Ok(json!({
                         "ok": false,
-                        "error": "No qBittorrent URL configured in monarr.toml (hide this card if using native monarr-bt)."
+                        "error": "No qBittorrent URL configured in monarr.toml."
                     }));
                 };
                 let base = qb.url.trim().trim_end_matches('/');
                 if base.is_empty() {
                     return Ok(json!({
                         "ok": false,
-                        "error": "No qBittorrent URL configured in monarr.toml (hide this card if using native monarr-bt)."
+                        "error": "No qBittorrent URL configured in monarr.toml."
                     }));
                 }
                 let http = &self.http_client_no_proxy;
@@ -14562,7 +17508,15 @@ impl MonarrRuntime {
                     }
                 }
 
-                let vault_pass = self.open_vault_secret_opt("qbit.password").await?;
+                let mut vault_pass = self.open_vault_secret_opt(k).await?;
+                if vault_pass.is_none() {
+                    for candidate_key in qb.vault_password_keys() {
+                        if let Some(sec) = self.open_vault_secret_opt(&candidate_key).await? {
+                            vault_pass = Some(sec);
+                            break;
+                        }
+                    }
+                }
                 let cfg_pass = {
                     let raw = qb.password.expose_secret().trim();
                     if raw.is_empty() || raw.starts_with("${secret:") || raw == "[REDACTED]" {
@@ -14574,7 +17528,7 @@ impl MonarrRuntime {
                 let Some(pass) = vault_pass.or(cfg_pass) else {
                     return Ok(json!({
                         "ok": false,
-                        "error": "qBittorrent requires WebUI login — save qbit.password first."
+                        "error": format!("qBittorrent requires WebUI login — save {k} first.")
                     }));
                 };
 
@@ -14902,7 +17856,6 @@ impl MonarrRuntime {
     }
 
     #[cfg(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
@@ -14999,7 +17952,6 @@ impl MonarrRuntime {
     }
 
     #[cfg(not(any(
-        feature = "bt-native",
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
@@ -15015,29 +17967,74 @@ impl MonarrRuntime {
     }
 }
 
+fn default_module_restart_policy() -> monarr_kernel::ModuleRestartPolicy {
+    monarr_kernel::ModuleRestartPolicy::bounded_default()
+}
+
+#[cfg(feature = "mediaserver")]
+fn collect_mediaserver_allowed_roots(cfg: &MonarrConfig) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for p in cfg
+        .storage
+        .media_roots
+        .iter()
+        .chain(cfg.media.discovery_roots.iter())
+        .chain([
+            &cfg.media.tv_root,
+            &cfg.media.movie_root,
+            &cfg.media.music_root,
+            &cfg.media.book_root,
+        ])
+    {
+        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+            roots.push(p.clone());
+        }
+    }
+    roots
+}
+
 async fn resolve_secret_string_placeholder(
     db: &Database,
     vault: &SecretVault,
     field: &mut SecretString,
-) {
+) -> bool {
     let raw = field.expose_secret().trim().to_string();
     let Some(key_raw) = raw
         .strip_prefix("${secret:")
         .and_then(|rest| rest.strip_suffix('}'))
     else {
-        return;
+        return false;
     };
     let Ok(key) = validate_secret_key(key_raw) else {
-        return;
+        warn!(
+            placeholder = %key_raw,
+            "invalid vault secret placeholder key in config; clearing placeholder"
+        );
+        *field = SecretString::new(String::new());
+        return true;
     };
     match db.get_vault_secret_blob(&key).await {
         Ok(Some(blob)) => match vault.open(&key, &blob.ciphertext, &blob.nonce) {
             Ok(secret) => *field = secret,
-            Err(err) => warn!(key = %key, error = %err, "failed decrypting vault placeholder"),
+            Err(err) => {
+                warn!(key = %key, error = %err, "failed decrypting vault placeholder; clearing");
+                *field = SecretString::new(String::new());
+            }
         },
-        Ok(None) => warn!(key = %key, "vault secret referenced in config is not set yet"),
-        Err(err) => warn!(key = %key, error = %err, "failed reading vault placeholder from DB"),
+        Ok(None) => {
+            warn!(
+                key = %key,
+                "vault secret referenced in config is not set yet; clearing placeholder"
+            );
+            *field = SecretString::new(String::new());
+        }
+        Err(err) => {
+            warn!(key = %key, error = %err, "failed reading vault placeholder from DB; clearing");
+            *field = SecretString::new(String::new());
+        }
     }
+    true
 }
 
 async fn resolve_opt_secret_placeholder(
@@ -15045,8 +18042,14 @@ async fn resolve_opt_secret_placeholder(
     vault: &SecretVault,
     field: &mut Option<SecretString>,
 ) {
-    if let Some(ref mut s) = field {
-        resolve_secret_string_placeholder(db, vault, s).await;
+    let clear_none = if let Some(ref mut s) = field {
+        let was_template = resolve_secret_string_placeholder(db, vault, s).await;
+        was_template && s.expose_secret().trim().is_empty()
+    } else {
+        false
+    };
+    if clear_none {
+        *field = None;
     }
 }
 
@@ -15057,20 +18060,25 @@ fn read_linux_rss_mib() -> Option<f64> {
     Some((bytes as f64) / (1024.0 * 1024.0))
 }
 
-fn decode_vault_key_env(raw: &str) -> Result<[u8; 32]> {
+fn decode_vault_key_env(raw: &str) -> Result<monarr_core::Zeroizing<[u8; 32]>> {
     use base64::Engine as _;
     if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
-        let bytes = hex::decode(raw)
-            .map_err(|e| MonarrError::Config(format!("invalid hex MONARR_VAULT_KEY: {e}")))?;
+        let bytes = monarr_core::Zeroizing::new(
+            hex::decode(raw)
+                .map_err(|e| MonarrError::Config(format!("invalid hex MONARR_VAULT_KEY: {e}")))?,
+        );
         if bytes.len() == 32 {
-            let mut out = [0u8; 32];
+            let mut out = monarr_core::Zeroizing::new([0u8; 32]);
             out.copy_from_slice(&bytes);
             return Ok(out);
         }
     }
-    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw) {
+    if let Ok(bytes) = base64::engine::general_purpose::STANDARD
+        .decode(raw)
+        .map(monarr_core::Zeroizing::new)
+    {
         if bytes.len() == 32 {
-            let mut out = [0u8; 32];
+            let mut out = monarr_core::Zeroizing::new([0u8; 32]);
             out.copy_from_slice(&bytes);
             return Ok(out);
         }
@@ -15098,14 +18106,15 @@ pub(crate) fn init_persistent_vault(
         return Ok((vault, "env:MONARR_VAULT_KEY_FILE"));
     }
     if let Some(raw_key) = vault_key_env.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut decoded = decode_vault_key_env(raw_key)?;
-        let vault = SecretVault::from_raw_key(decoded);
-        decoded.fill(0);
+        let decoded = decode_vault_key_env(raw_key)?;
+        let vault = SecretVault::from_raw_key(*decoded);
         return Ok((vault, "env:MONARR_VAULT_KEY"));
     }
     let hidden_path = SecretVault::key_path_for(data_dir);
     let plain_path = data_dir.join("vault.key");
-    let vault = if !hidden_path.exists() && plain_path.exists() {
+    let vault = if std::fs::symlink_metadata(&hidden_path).is_err()
+        && std::fs::symlink_metadata(&plain_path).is_ok()
+    {
         SecretVault::load_from_key_file(&plain_path)?
     } else {
         SecretVault::load_or_init_at_path(&hidden_path)?
@@ -15129,6 +18138,11 @@ async fn resolve_config_vault_placeholders(
     }
     if let Some(ref mut qb) = cfg.clients.qbittorrent {
         resolve_secret_string_placeholder(db, vault, &mut qb.password).await;
+        resolve_opt_secret_placeholder(db, vault, &mut qb.api_key).await;
+    }
+    for qb in &mut cfg.clients.qbittorrent_instances {
+        resolve_secret_string_placeholder(db, vault, &mut qb.password).await;
+        resolve_opt_secret_placeholder(db, vault, &mut qb.api_key).await;
     }
     if let Some(ref mut tr) = cfg.clients.transmission {
         resolve_opt_secret_placeholder(db, vault, &mut tr.password).await;
@@ -15139,6 +18153,10 @@ async fn resolve_config_vault_placeholders(
     resolve_opt_secret_placeholder(db, vault, &mut cfg.media.opensubtitles_api_key).await;
     resolve_opt_secret_placeholder(db, vault, &mut cfg.plex.token).await;
     resolve_opt_secret_placeholder(db, vault, &mut cfg.web.auth_token).await;
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.web.sonarr_compat_api_key).await;
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.web.radarr_compat_api_key).await;
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.web.seerr_compat_api_key).await;
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.web.torznab_api_key).await;
     resolve_opt_secret_placeholder(db, vault, &mut cfg.mcp.auth_token).await;
     for net in &mut cfg.racer.irc_networks {
         resolve_opt_secret_placeholder(db, vault, &mut net.nickserv_password).await;
@@ -16674,7 +19692,6 @@ impl monarr_postprocess::PostProcessJobHandler for FeedsPostProcessHandler {
 }
 
 #[cfg(any(
-    feature = "bt-native",
     feature = "bt-external",
     feature = "usenet",
     feature = "crossseed",
@@ -19292,62 +22309,11 @@ fn is_secret_config_key(key: &str) -> bool {
     )
 }
 
-const STRICT_WHITELIST_TRACKER_DOMAINS: &[&str] =
-    &["broadcasthe.net", "landof.tv", "passthepopcorn.me"];
-
-fn is_strict_whitelist_domain_entry(raw: &str) -> bool {
-    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let host = reqwest::Url::parse(&trimmed)
-        .ok()
-        .and_then(|u| {
-            u.host_str()
-                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
-        })
-        .unwrap_or(trimmed);
-    STRICT_WHITELIST_TRACKER_DOMAINS
-        .iter()
-        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
-}
-
 pub(crate) fn validate_config_patch_policy(
     current: &MonarrConfig,
     candidate: &MonarrConfig,
-    patch: &Value,
+    _patch: &Value,
 ) -> Result<()> {
-    if let Some(raw_list) = patch
-        .pointer("/bt_native/approved_private_trackers")
-        .and_then(Value::as_array)
-    {
-        for entry in raw_list {
-            if let Some(s) = entry.as_str() {
-                if is_strict_whitelist_domain_entry(s) {
-                    return Err(MonarrError::Policy(format!(
-                        "cannot add strict-whitelist tracker '{s}' to bt_native.approved_private_trackers via runtime config patch; edit monarr.toml directly and restart"
-                    )));
-                }
-            }
-        }
-    }
-    if candidate.bt_native.approved_private_trackers != current.bt_native.approved_private_trackers
-    {
-        if let Some(strict) = candidate
-            .bt_native
-            .approved_private_trackers
-            .iter()
-            .find(|d| is_strict_whitelist_domain_entry(d))
-        {
-            return Err(MonarrError::Policy(format!(
-                "cannot add strict-whitelist tracker '{strict}' to bt_native.approved_private_trackers via runtime config patch; edit monarr.toml directly and restart"
-            )));
-        }
-        return Err(MonarrError::Policy(
-            "modifying bt_native.approved_private_trackers via runtime config patch is forbidden; edit monarr.toml directly and restart"
-                .into(),
-        ));
-    }
     if current.mcp.read_only && !candidate.mcp.read_only {
         return Err(MonarrError::Policy(
             "cannot weaken mcp.read_only from true to false via runtime config patch; edit monarr.toml directly and restart"
@@ -19366,7 +22332,6 @@ pub(crate) fn validate_config_patch_policy(
 }
 
 #[cfg(any(
-    feature = "bt-native",
     feature = "bt-external",
     feature = "usenet",
     feature = "crossseed",
@@ -19381,10 +22346,16 @@ fn configured_download_roots_for_config(cfg: &MonarrConfig) -> Vec<std::path::Pa
         .filter(|p| !p.as_os_str().is_empty())
         .cloned()
         .collect();
-    if !cfg.bt_native.download_dir.as_os_str().is_empty() {
-        roots.push(cfg.bt_native.download_dir.clone());
+    for qb in cfg.clients.all_qbittorrent_configs() {
+        for m in qb.path_mappings {
+            let local = std::path::PathBuf::from(m.local_prefix.trim());
+            if !local.as_os_str().is_empty() && !roots.contains(&local) {
+                roots.push(local);
+            }
+        }
     }
-    if !cfg.usenet.download_dir.as_os_str().is_empty() {
+    if !cfg.usenet.download_dir.as_os_str().is_empty() && !roots.contains(&cfg.usenet.download_dir)
+    {
         roots.push(cfg.usenet.download_dir.clone());
     }
     if roots.is_empty() {
@@ -19394,14 +22365,12 @@ fn configured_download_roots_for_config(cfg: &MonarrConfig) -> Vec<std::path::Pa
             def.rebase_default_data_paths();
         }
         roots.extend(def.storage.download_roots);
-        roots.push(def.bt_native.download_dir);
         roots.push(def.usenet.download_dir);
     }
     roots
 }
 
 #[cfg(any(
-    feature = "bt-native",
     feature = "bt-external",
     feature = "usenet",
     feature = "crossseed",
@@ -19427,7 +22396,6 @@ fn lexical_normalize_location(path: &std::path::Path) -> Result<std::path::PathB
 }
 
 #[cfg(any(
-    feature = "bt-native",
     feature = "bt-external",
     feature = "usenet",
     feature = "crossseed",
@@ -19486,7 +22454,6 @@ fn canonicalize_with_existing_ancestor(path: &std::path::Path) -> Result<std::pa
 }
 
 #[cfg(any(
-    feature = "bt-native",
     feature = "bt-external",
     feature = "usenet",
     feature = "crossseed",
@@ -19869,17 +22836,27 @@ fn runtime_secret_fallback(cfg: &MonarrConfig, key: &str) -> Option<String> {
         "plex.token" => non_template_secret(cfg.effective_plex_config().token.as_ref()),
         "media.tmdb_api_key" => non_template_secret(cfg.media.tmdb_api_key.as_ref()),
         "media.tvdb_api_key" => non_template_secret(cfg.media.tvdb_api_key.as_ref()),
-        "qbit.password" => cfg
-            .clients
-            .qbittorrent
-            .as_ref()
-            .and_then(|q| non_template_secret(Some(&q.password)))
-            .or_else(|| {
-                cfg.clients
-                    .qbittorrent_instances
-                    .iter()
+        k if k == "qbit.password"
+            || k == "clients.qbittorrent.password"
+            || (k.starts_with("clients.qbittorrent.") && k.ends_with(".password")) =>
+        {
+            let all = cfg.clients.all_qbittorrent_configs();
+            if let Some(inst_id) = k
+                .strip_prefix("clients.qbittorrent.")
+                .and_then(|s| s.strip_suffix(".password"))
+            {
+                all.iter()
+                    .find(|q| q.effective_instance_id().eq_ignore_ascii_case(inst_id))
+                    .and_then(|q| non_template_secret(Some(&q.password)))
+                    .or_else(|| {
+                        all.iter()
+                            .find_map(|q| non_template_secret(Some(&q.password)))
+                    })
+            } else {
+                all.iter()
                     .find_map(|q| non_template_secret(Some(&q.password)))
-            }),
+            }
+        }
         "irc.nickserv_password" => cfg
             .racer
             .irc_networks
@@ -20185,12 +23162,13 @@ fn format_verify_ok(default_msg: &str, details: Value) -> Value {
     })
 }
 
-#[cfg(feature = "bt-native")]
-fn classify_torrent_stall(
-    info: &TransferInfo,
-    detail: Option<&Value>,
-    telem: Option<&Value>,
-) -> Value {
+#[cfg(any(
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian"
+))]
+fn classify_torrent_stall(info: &TransferInfo, detail: Option<&Value>) -> Value {
     use monarr_core::TransferState;
     let client_state_lc = info
         .client_state
@@ -20203,61 +23181,10 @@ fn classify_torrent_stall(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let counters = telem.and_then(|t| t.get("counters"));
-    let vpn_kill_switch_blocks = counters
-        .and_then(|c| c.get("vpn_kill_switch_blocks"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let iface_down = telem
-        .and_then(|t| t.get("network_guard"))
-        .and_then(|n| n.get("interface_up"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let disk_fault_stops = counters
-        .and_then(|c| c.get("disk_fault_stops"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let write_budget_wait_count = counters
-        .and_then(|c| c.get("write_budget_wait_count"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let write_queue_pending_bytes = counters
-        .and_then(|c| c.get("write_queue_pending_bytes"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-
-    let bt_entry = telem
-        .and_then(|t| t.get("torrents"))
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter().find(|entry| {
-                entry
-                    .get("info_hash")
-                    .and_then(Value::as_str)
-                    .is_some_and(|h| h.eq_ignore_ascii_case(&info.info_hash))
-            })
-        });
-    let bt_connected_peers = bt_entry
-        .and_then(|e| e.get("connected_peers"))
-        .and_then(Value::as_u64);
-    let bt_recent_announce_err = bt_entry
-        .and_then(|e| e.get("recent_announces"))
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.last())
-        .is_some_and(|a| {
-            a.get("error")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-                || a.get("ok").and_then(Value::as_bool) == Some(false)
-        });
-
     let peers = detail
         .and_then(|d| d.get("peers"))
         .and_then(Value::as_array);
-    let peer_count = peers
-        .map(|p| p.len() as u64)
-        .or(bt_connected_peers)
-        .unwrap_or(0);
+    let peer_count = peers.map(|p| p.len() as u64).unwrap_or(0);
     let dl_limit = detail
         .and_then(|d| d.get("download_limit_bps"))
         .and_then(Value::as_i64)
@@ -20310,8 +23237,6 @@ fn classify_torrent_stall(
         || tracker_status_lc.contains("no space")
         || tracker_status_lc.contains("enospc")
         || tracker_status_lc.contains("disk full")
-        || (disk_fault_stops > 0
-            && matches!(info.state, TransferState::Paused | TransferState::Error))
     {
         (
             "disk_full_auto_paused",
@@ -20328,15 +23253,6 @@ fn classify_torrent_stall(
         || matches!(client_state_lc.as_str(), "queueddl" | "queuedup")
     {
         ("queued", "Transfer is queued waiting for an active slot.")
-    } else if (vpn_kill_switch_blocks > 0 || iface_down)
-        && peer_count == 0
-        && info.download_rate_bps == 0
-        && info.upload_rate_bps == 0
-    {
-        (
-            "vpn_kill_switch_blocked",
-            "Outbound/inbound peer traffic is blocked by the VPN interface kill switch.",
-        )
     } else if (info.state == TransferState::Error
         || tracker_status_lc.contains("unregistered")
         || tracker_status_lc.contains("rejected")
@@ -20344,23 +23260,12 @@ fn classify_torrent_stall(
         || tracker_status_lc.contains("forbidden")
         || tracker_status_lc.contains("banned")
         || tracker_status_lc.contains("dormant")
-        || tracker_err_in_detail
-        || bt_recent_announce_err)
+        || tracker_err_in_detail)
         && info.download_rate_bps == 0
     {
         (
             "tracker_rejected",
             "Tracker returned an error, rejection, unregistered status, or dormant announce state.",
-        )
-    } else if matches!(
-        info.state,
-        TransferState::Downloading | TransferState::FetchingMetadata
-    ) && (write_budget_wait_count > 0 || write_queue_pending_bytes >= 32 * 1024 * 1024)
-        && info.download_rate_bps < 256 * 1024
-    {
-        (
-            "disk_write_backpressure",
-            "Disk write queue is saturated and applying backpressure to piece downloads.",
         )
     } else if (dl_limit > 0
         && info.state == TransferState::Downloading
@@ -20427,10 +23332,6 @@ fn classify_torrent_stall(
             "tracker_status": info.tracker_status,
             "download_limit_bps": dl_limit,
             "upload_limit_bps": ul_limit,
-            "vpn_kill_switch_blocks": vpn_kill_switch_blocks,
-            "disk_fault_stops": disk_fault_stops,
-            "write_budget_wait_count": write_budget_wait_count,
-            "write_queue_pending_bytes": write_queue_pending_bytes,
         }
     })
 }
@@ -20457,7 +23358,6 @@ mod tests {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = dir.to_path_buf();
         cfg.general.db_path = Some(dir.join("monarr.db"));
-        cfg.bt_native.listen_addr = "127.0.0.1:0".to_string();
         cfg
     }
 
@@ -21384,6 +24284,7 @@ mod tests {
             read_only: true,
             allowed_write_categories: vec![],
             audit_concurrency: 4,
+            ..Default::default()
         });
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
         let disc = rt.discover_local_arr().await.expect("discover_local_arr");
@@ -21680,6 +24581,7 @@ mod tests {
                 read_only: false,
                 allowed_write_categories: Vec::new(),
                 audit_concurrency: 4,
+                ..Default::default()
             });
             cfg.racer
                 .irc_networks
@@ -22167,22 +25069,26 @@ mod tests {
         assert!(!pin_login["token"].as_str().unwrap().is_empty());
 
         // C#12: Kometa __fetch_original returns original poster bytes from originals_store.
-        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
-        let rel = monarr_arr::postops::kometa::overlays::OverlayOriginalsStore::sanitized_rel_path(
-            &item.id,
-            "image/jpeg",
-        );
-        rt.kometa
-            .compositor()
-            .originals_store()
-            .write_atomic(&rel, &fake_jpeg)
-            .expect("write original poster");
-        let fetched = rt
-            .kometa_overlay_preview(&item.id, json!({ "__fetch_original": true }))
-            .await
-            .expect("fetch original poster");
-        assert_eq!(fetched["content_type"], json!("image/jpeg"));
-        assert_eq!(fetched["bytes"], json!(fake_jpeg.len()));
+        #[cfg(feature = "collections")]
+        {
+            let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+            let rel =
+                monarr_arr::postops::kometa::overlays::OverlayOriginalsStore::sanitized_rel_path(
+                    &item.id,
+                    "image/jpeg",
+                );
+            rt.kometa
+                .compositor()
+                .originals_store()
+                .write_atomic(&rel, &fake_jpeg)
+                .expect("write original poster");
+            let fetched = rt
+                .kometa_overlay_preview(&item.id, json!({ "__fetch_original": true }))
+                .await
+                .expect("fetch original poster");
+            assert_eq!(fetched["content_type"], json!("image/jpeg"));
+            assert_eq!(fetched["bytes"], json!(fake_jpeg.len()));
+        }
     }
 
     #[test]
@@ -22300,17 +25206,17 @@ mod tests {
             .expect("build runtime");
 
         let modules = rt.list_modules().await;
-        assert_eq!(ModuleId::ALL.len(), 24);
-        assert_eq!(modules.len(), 24);
-        let compiled_count = modules.iter().filter(|m| m.compiled).count();
+        assert_eq!(ModuleId::ALL.len(), 23);
+        assert_eq!(modules.len(), 23);
+        let _compiled_count = modules.iter().filter(|m| m.compiled).count();
         #[cfg(feature = "full")]
         assert_eq!(
-            compiled_count, 24,
-            "full build must compile all 24 ModuleIds"
+            _compiled_count, 23,
+            "full build must compile all 23 ModuleIds"
         );
         #[cfg(all(feature = "nas-mediacenter", not(feature = "full")))]
         assert_eq!(
-            compiled_count, 17,
+            _compiled_count, 17,
             "nas-mediacenter build must compile exactly 17 ModuleIds"
         );
 
@@ -22420,7 +25326,6 @@ mod tests {
         cfg.web.enable_mcp_http = true;
         cfg.web.enable_sonarr_compat = true;
         cfg.web.enable_radarr_compat = true;
-        cfg.web.enable_qbit_compat = true;
         cfg.web.enable_torznab_proxy = true;
         let rt = MonarrRuntime::build(cfg.clone())
             .await
@@ -22547,9 +25452,6 @@ mod tests {
             ModuleId::BtExternal,
             ModuleId::Mcp,
         ];
-        if rt.registry.is_compiled_sync(ModuleId::BtNative) {
-            to_disable.push(ModuleId::BtNative);
-        }
         if rt.registry.is_compiled_sync(ModuleId::Usenet) {
             to_disable.push(ModuleId::Usenet);
         }
@@ -22587,7 +25489,7 @@ mod tests {
             ("/prowlarr/api/v1/indexer", "indexers"),
             ("/sonarr/api/v3/series", "media-tv"),
             ("/radarr/api/v3/movie", "media-movies"),
-            ("/qbit/api/v2/app/version", "bt-external"),
+            ("/api/v1/qbit/instances", "bt-external"),
         ];
         for (path, expected_mod) in disabled_json_checks {
             let r = client
@@ -22782,34 +25684,13 @@ mod tests {
         // 3. nas-mediacenter not_compiled checks (REST, MCP tool, and patch_config rejection)
         #[cfg(all(feature = "nas-mediacenter", not(feature = "full")))]
         {
-            let bt_nc = client
+            let bt_gone = client
                 .get(format!("{base}/api/v1/transfers/bt-telemetry"))
                 .header("Authorization", auth)
                 .send()
                 .await
                 .expect("GET /api/v1/transfers/bt-telemetry");
-            let status = bt_nc.status().as_u16();
-            let h_unavail = bt_nc
-                .headers()
-                .get("x-monarr-module-unavailable")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let h_state = bt_nc
-                .headers()
-                .get("x-monarr-module-state")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let body: Value = bt_nc.json().await.expect("bt telemetry json");
-            assert_503_json(
-                status,
-                h_unavail,
-                h_state,
-                &body,
-                "not_compiled",
-                "module_not_compiled",
-                "bt-native",
-                "/api/v1/transfers/bt-telemetry",
-            );
+            assert_eq!(bt_gone.status().as_u16(), 410);
 
             let mcp_nc = client
                 .post(format!("{base}/mcp"))
@@ -22843,12 +25724,12 @@ mod tests {
             let patch_nc = client
                 .patch(format!("{base}/api/v1/config"))
                 .header("Authorization", auth)
-                .json(&json!({ "modules": { "bt-native": true } }))
+                .json(&json!({ "modules": { "media-server": true } }))
                 .send()
                 .await
                 .expect("patch uncompiled module");
             assert_eq!(patch_nc.status().as_u16(), 503);
-            assert!(!rt.registry.is_enabled_sync(ModuleId::BtNative));
+            assert!(!rt.registry.is_enabled_sync(ModuleId::MediaServer));
         }
 
         // 4. Intentionally Open endpoints stay 200 while optional modules (incl. requests) are disabled,
@@ -22942,7 +25823,7 @@ mod tests {
             "/prowlarr/api/v1/indexer",
             "/sonarr/api/v3/series",
             "/radarr/api/v3/movie",
-            "/qbit/api/v2/app/version",
+            "/api/v1/qbit/instances",
             "/torznab/all/api?t=caps&apikey=p4a-secret-token",
         ] {
             let r = client
@@ -23073,34 +25954,21 @@ mod tests {
             rt.toggle_module(ModuleId::BtExternal, false)
                 .await
                 .expect("disable bt-external");
-            let btn_res = monarr_core::TransferBackend::add_transfer(
-                &rt.transfers,
-                monarr_core::AddTransferRequest {
-                    source: monarr_core::TransferSource::Magnet(
-                        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=https%3A%2F%2Flandof.tv%2Fannounce".to_string(),
-                    ),
-                    save_path: None,
-                    category: Some("tv".to_string()),
-                    tags: vec![],
-                    paused: true,
-                    skip_hash_check: false,
-                    preferred_backend: None,
-                    tracker_hint: Some("broadcasthe.net".to_string()),
-                    auto_tmm: None,
-                    content_layout: None,
-                    preferred_backend_name: None,
-                    initial_file_priorities: None,
-                    ratio_limit: None,
-                    seeding_time_limit_mins: None,
-                },
-            )
-            .await;
+            let mut btn_req = monarr_core::AddTransferRequest::from_source(
+                monarr_core::TransferSource::Magnet(
+                    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=https%3A%2F%2Flandof.tv%2Fannounce".to_string(),
+                ),
+            );
+            btn_req.category = Some("tv".to_string());
+            btn_req.paused = true;
+            btn_req.tracker_hint = Some("broadcasthe.net".to_string());
+            let btn_res = monarr_core::TransferBackend::add_transfer(&rt.transfers, btn_req).await;
             assert!(
                 matches!(
                     btn_res,
                     Err(MonarrError::ModuleDisabled(ModuleId::BtExternal))
                 ),
-                "disabling bt-external must fail closed with ModuleDisabled(BtExternal) for BTN (never falling back to NativeBt): {btn_res:?}"
+                "disabling bt-external must fail closed with ModuleDisabled(BtExternal) for BTN: {btn_res:?}"
             );
         }
 
@@ -23495,6 +26363,7 @@ mod tests {
             read_only: false,
             allowed_write_categories: Vec::new(),
             audit_concurrency: 4,
+            ..Default::default()
         });
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
@@ -23701,7 +26570,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn patch_config_rejects_approved_private_trackers_and_mcp_weakening() {
+    async fn patch_config_rejects_mcp_weakening() {
         let tmp = TempDirGuard::new("monarr-patch-policy");
         let mut cfg = test_monarr_config(&tmp.0);
         cfg.mcp.read_only = true;
@@ -23709,10 +26578,6 @@ mod tests {
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         for bad_patch in [
-            json!({ "bt_native": { "approved_private_trackers": ["broadcasthe.net"] } }),
-            json!({ "bt_native": { "approved_private_trackers": ["landof.tv."] } }),
-            json!({ "bt_native": { "approved_private_trackers": ["https://tracker.broadcasthe.net/announce"] } }),
-            json!({ "bt_native": { "approved_private_trackers": ["other-private.example"] } }),
             json!({ "mcp": { "read_only": false } }),
             json!({ "mcp": { "require_explicit_confirm_for_destructive": false } }),
         ] {
@@ -23728,7 +26593,6 @@ mod tests {
 
         // Verify live config remained completely unchanged after rejected patches.
         let cfg_after = rt.config.read().await;
-        assert!(cfg_after.bt_native.approved_private_trackers.is_empty());
         assert!(cfg_after.mcp.read_only);
         assert!(cfg_after.mcp.require_explicit_confirm_for_destructive);
         drop(cfg_after);
@@ -23753,7 +26617,6 @@ mod tests {
 
         let mut cfg = test_monarr_config(&tmp.0);
         cfg.storage.download_roots = vec![dl_root.clone()];
-        cfg.bt_native.download_dir = dl_root.clone();
         cfg.usenet.download_dir = dl_root.clone();
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
@@ -23806,7 +26669,151 @@ mod tests {
         let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
     }
 
-    #[cfg(feature = "bt-native")]
+    #[cfg(feature = "bt-external")]
+    #[tokio::test]
+    async fn control_transfer_safe_hardlink_preserves_nlink2_and_unlinks_unshared_file() {
+        let tmp = TempDirGuard::new("monarr-safe-hl-ctrl");
+        let dl_root = tmp.0.join("downloads");
+        let lib_root = tmp.0.join("library");
+        std::fs::create_dir_all(dl_root.join("Show.S01")).unwrap();
+        std::fs::create_dir_all(&lib_root).unwrap();
+
+        let shared_file = dl_root.join("Show.S01/ep1.mkv");
+        let lib_hardlink = lib_root.join("ep1.mkv");
+        let unshared_file = dl_root.join("Show.S01/sample.mkv");
+        std::fs::write(&shared_file, b"shared-payload").unwrap();
+        std::fs::hard_link(&shared_file, &lib_hardlink).unwrap();
+        std::fs::write(&unshared_file, b"unshared-sample").unwrap();
+
+        let mut cfg = test_monarr_config(&tmp.0);
+        cfg.storage.download_roots = vec![dl_root.clone()];
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+
+        struct SafeHlMockBackend {
+            transfers: tokio::sync::Mutex<Vec<TransferInfo>>,
+            removed_policies: tokio::sync::Mutex<Vec<(String, DeletePolicy)>>,
+        }
+        #[async_trait]
+        impl TransferBackend for SafeHlMockBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "safe_hl_mock_qbit"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.transfers.lock().await.clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .transfers
+                    .lock()
+                    .await
+                    .iter()
+                    .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                    .cloned())
+            }
+            async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                info_hash: &str,
+                action: TransferAction,
+                delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                if action == TransferAction::Remove {
+                    self.removed_policies
+                        .lock()
+                        .await
+                        .push((info_hash.to_string(), delete_policy));
+                    self.transfers
+                        .lock()
+                        .await
+                        .retain(|t| !t.info_hash.eq_ignore_ascii_case(info_hash));
+                }
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let backend = Arc::new(SafeHlMockBackend {
+            transfers: tokio::sync::Mutex::new(vec![TransferInfo {
+                id: hash.into(),
+                info_hash: hash.into(),
+                name: "Show.S01".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                state: monarr_core::TransferState::Seeding,
+                save_path: dl_root.clone(),
+                files: vec![
+                    monarr_core::TransferFile {
+                        index: 0,
+                        path: shared_file.clone(),
+                        size_bytes: 14,
+                        progress: 1.0,
+                        ..Default::default()
+                    },
+                    monarr_core::TransferFile {
+                        index: 1,
+                        path: unshared_file.clone(),
+                        size_bytes: 15,
+                        progress: 1.0,
+                        ..Default::default()
+                    },
+                ],
+                ..TransferInfo::default()
+            }]),
+            removed_policies: tokio::sync::Mutex::new(Vec::new()),
+        });
+        rt.transfers.register_backend(backend.clone()).await;
+
+        // Dry-run preview via transfer_batch_control reports 1 hardlink preserved & 1 unshared file to delete.
+        let preview = rt
+            .transfer_batch_control(json!({
+                "hashes": [hash],
+                "action": { "action": "remove", "delete_policy": "safe_hardlink" },
+                "dry_run": true,
+            }))
+            .await
+            .expect("safe_hardlink dry_run preview");
+        assert_eq!(preview["dry_run"], json!(true));
+        assert_eq!(preview["hardlinks_preserved"], json!(1));
+        assert_eq!(preview["unshared_files_to_delete"], json!(1));
+        assert!(unshared_file.exists());
+        assert!(shared_file.exists());
+
+        // Live control_transfer(Remove, SafeHardlink) removes torrent with TorrentOnly (deleteFiles=false),
+        // preserves nlink==2 file, and unlinks verified nlink==1 file!
+        rt.control_transfer(hash, TransferAction::Remove, DeletePolicy::SafeHardlink)
+            .await
+            .expect("safe_hardlink control_transfer");
+
+        assert_eq!(
+            *backend.removed_policies.lock().await,
+            vec![(hash.to_string(), DeletePolicy::TorrentOnly)]
+        );
+        assert!(
+            shared_file.exists(),
+            "hardlinked file (nlink == 2) must be preserved"
+        );
+        assert!(lib_hardlink.exists(), "library hardlink must remain intact");
+        assert!(
+            !unshared_file.exists(),
+            "unshared file (nlink == 1) must be unlinked to prevent silent orphan leaks"
+        );
+
+        let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+    }
+
+    #[cfg(any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
     #[test]
     fn classify_torrent_stall_deterministically_attributes_all_causes() {
         use monarr_core::TransferState;
@@ -23814,7 +26821,7 @@ mod tests {
             id: "t-1".into(),
             info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
             name: "Test.Torrent".into(),
-            backend: TransferBackendKind::NativeBt,
+            backend: TransferBackendKind::Qbittorrent,
             state,
             is_private: true,
             tracker_domain: Some("tracker.example".into()),
@@ -23838,87 +26845,72 @@ mod tests {
             seeding_time_limit_mins: None,
             inactive_seeding_time_limit_mins: None,
             client_state: None,
+            ..TransferInfo::default()
         };
 
         // 1. disk_full_auto_paused
         let mut t = base_transfer(TransferState::Paused);
         t.tracker_status = Some("ENOSPC: no space left on device".into());
         assert_eq!(
-            classify_torrent_stall(&t, None, None)["cause"],
+            classify_torrent_stall(&t, None)["cause"],
             "disk_full_auto_paused"
         );
 
         // 2. paused
         let t = base_transfer(TransferState::Paused);
-        assert_eq!(classify_torrent_stall(&t, None, None)["cause"], "paused");
+        assert_eq!(classify_torrent_stall(&t, None)["cause"], "paused");
 
         // 3. queued
         let t = base_transfer(TransferState::Queued);
-        assert_eq!(classify_torrent_stall(&t, None, None)["cause"], "queued");
+        assert_eq!(classify_torrent_stall(&t, None)["cause"], "queued");
 
-        // 4. vpn_kill_switch_blocked
-        let t = base_transfer(TransferState::Downloading);
-        let vpn_telem = json!({ "counters": { "vpn_kill_switch_blocks": 3 } });
-        assert_eq!(
-            classify_torrent_stall(&t, None, Some(&vpn_telem))["cause"],
-            "vpn_kill_switch_blocked"
-        );
-
-        // 5. tracker_rejected
+        // 4. tracker_rejected
         let mut t = base_transfer(TransferState::Downloading);
         t.tracker_status = Some("unregistered torrent".into());
         assert_eq!(
-            classify_torrent_stall(&t, None, None)["cause"],
+            classify_torrent_stall(&t, None)["cause"],
             "tracker_rejected"
         );
 
-        // 6. disk_write_backpressure
-        let t = base_transfer(TransferState::Downloading);
-        let bp_telem = json!({ "counters": { "write_budget_wait_count": 12 } });
-        assert_eq!(
-            classify_torrent_stall(&t, None, Some(&bp_telem))["cause"],
-            "disk_write_backpressure"
-        );
-
-        // 7. rate_limited
+        // 5. rate_limited
         let mut t = base_transfer(TransferState::Downloading);
         t.download_rate_bps = 950_000;
         let rl_detail = json!({ "download_limit_bps": 1_000_000, "peers": [{ "flags": "ID" }] });
         assert_eq!(
-            classify_torrent_stall(&t, Some(&rl_detail), None)["cause"],
+            classify_torrent_stall(&t, Some(&rl_detail))["cause"],
             "rate_limited"
         );
 
-        // 8. zero_peers
+        // 6. zero_peers
         let t = base_transfer(TransferState::Downloading);
         let zp_detail = json!({ "peers": [] });
         assert_eq!(
-            classify_torrent_stall(&t, Some(&zp_detail), None)["cause"],
+            classify_torrent_stall(&t, Some(&zp_detail))["cause"],
             "zero_peers"
         );
 
-        // 9. all_peers_choked
+        // 7. all_peers_choked
         let t = base_transfer(TransferState::Downloading);
         let choked_detail = json!({ "peers": [{ "flags": "I" }, { "flags": "I" }] });
         assert_eq!(
-            classify_torrent_stall(&t, Some(&choked_detail), None)["cause"],
+            classify_torrent_stall(&t, Some(&choked_detail))["cause"],
             "all_peers_choked"
         );
 
-        // 10. no_needed_pieces_available
+        // 8. no_needed_pieces_available
         let t = base_transfer(TransferState::Downloading);
         let no_need_detail = json!({ "peers": [{ "flags": "" }, { "flags": "U" }] });
         assert_eq!(
-            classify_torrent_stall(&t, Some(&no_need_detail), None)["cause"],
+            classify_torrent_stall(&t, Some(&no_need_detail))["cause"],
             "no_needed_pieces_available"
         );
 
-        // 11. healthy
+        // 9. healthy
         let mut t = base_transfer(TransferState::Downloading);
         t.download_rate_bps = 10_000_000;
         let ok_detail = json!({ "download_limit_bps": 0, "peers": [{ "flags": "ID" }] });
         assert_eq!(
-            classify_torrent_stall(&t, Some(&ok_detail), None)["cause"],
+            classify_torrent_stall(&t, Some(&ok_detail))["cause"],
             "healthy"
         );
     }
@@ -24296,5 +27288,487 @@ mod tests {
             .is_some_and(|s| s.contains("synced")));
 
         let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+    }
+
+    #[cfg(feature = "bt-external")]
+    #[tokio::test]
+    async fn qbit_531_managed_hook_tuner_db_and_read_only_guards() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir_path =
+            std::env::temp_dir().join(format!("monarr-qbit531-rt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_path).expect("tempdir");
+        let _guard = TempDirGuard(dir_path.clone());
+        let profile_dir = dir_path.join("qbit-profile");
+        let hook_secret_path = dir_path.join("hook.secret");
+        let dl_root = dir_path.join("downloads");
+        std::fs::create_dir_all(&dl_root).unwrap();
+
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir_path.join("data");
+        cfg.storage.download_roots = vec![dl_root.clone()];
+        cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
+            id: Some("seedbox".into()),
+            url: "http://127.0.0.1:1".into(),
+            username: "admin".into(),
+            mode: monarr_core::QbittorrentMode::Managed,
+            profile_dir: Some(profile_dir.to_string_lossy().to_string()),
+            hook_enabled: true,
+            hook_secret_path: Some(hook_secret_path.to_string_lossy().to_string()),
+            read_only: false,
+            ..Default::default()
+        });
+        cfg.clients
+            .qbittorrent_instances
+            .push(monarr_core::config::QbittorrentConfig {
+                id: Some("ro-node".into()),
+                url: "http://127.0.0.1:2".into(),
+                username: "admin".into(),
+                read_only: true,
+                ..Default::default()
+            });
+
+        let rt = MonarrRuntime::build(cfg).await.expect("runtime build");
+
+        // 1. init_config writes MigrationVersion=12, seals random qbt_ key in vault, writes 0600 hook secret, never leaks raw secret.
+        let init = rt
+            .qbit_managed_action("seedbox", json!({ "action": "init_config" }))
+            .await
+            .expect("init_config");
+        assert_eq!(init["ok"], true);
+        assert_eq!(init["vault_key"], "clients.qbittorrent.seedbox.api_key");
+        assert_eq!(init["hook_secret_written"], true);
+        let init_text = serde_json::to_string(&init).unwrap();
+        assert!(
+            !init_text.contains("qbt_"),
+            "init_config JSON must never leak raw qbt_ API key"
+        );
+        let stored_key = rt
+            .open_vault_secret_opt("clients.qbittorrent.seedbox.api_key")
+            .await
+            .unwrap()
+            .expect("vault api_key persisted");
+        assert!(monarr_core::is_valid_qbit_api_key(
+            stored_key.expose_secret()
+        ));
+
+        // 2. Upgrade guard blocks v5.4.0 and prereleases fail-closed.
+        let v540_err = rt
+            .qbit_managed_action(
+                "seedbox",
+                json!({ "action": "upgrade", "target_version": "v5.4.0", "dry_run": false }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(v540_err, MonarrError::Policy(_)));
+        let pre_err = rt
+            .qbit_managed_action(
+                "seedbox",
+                json!({ "action": "upgrade", "target_version": "v5.3.1rc1", "dry_run": false }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(pre_err, MonarrError::Policy(_)));
+        let check_531 = rt
+            .qbit_managed_action(
+                "seedbox",
+                json!({ "action": "check_upgrade", "target_version": "5.3.1" }),
+            )
+            .await
+            .expect("check_upgrade");
+        assert_eq!(check_531["upgrade_guard"]["allowed"], true);
+
+        // 3. Hook ingest: rejects bad sig, replay (>30s), insecure perms, accepts valid HMAC & records telemetry.
+        let secret = monarr_clients::qbit_hook::read_hook_secret_file(&hook_secret_path).unwrap();
+        let body = br#"{"instance_id":"seedbox","event":"finished","torrent_id":"deadbeef01","category":"tv-btn"}"#;
+        let now = chrono::Utc::now().timestamp();
+        let good_sig = monarr_clients::qbit_hook::sign_hook_payload(
+            secret.expose_secret().as_bytes(),
+            now,
+            body,
+        );
+        assert!(rt
+            .qbit_hook_ingest("seedbox", &now.to_string(), "sha256=bad", body)
+            .await
+            .is_err());
+        let old_ts = now - 60;
+        let old_sig = monarr_clients::qbit_hook::sign_hook_payload(
+            secret.expose_secret().as_bytes(),
+            old_ts,
+            body,
+        );
+        assert!(rt
+            .qbit_hook_ingest("seedbox", &old_ts.to_string(), &old_sig, body)
+            .await
+            .is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook_secret_path, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            assert!(rt
+                .qbit_hook_ingest("seedbox", &now.to_string(), &good_sig, body)
+                .await
+                .is_err());
+            std::fs::set_permissions(&hook_secret_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+
+        let accepted = rt
+            .qbit_hook_ingest("seedbox", &now.to_string(), &good_sig, body)
+            .await
+            .expect("valid hook accepted");
+        assert_eq!(accepted["accepted"], true);
+        assert_eq!(accepted["event"], "finished");
+        assert_eq!(accepted["torrent_id"], "deadbeef01");
+
+        let managed_st = rt
+            .qbit_managed_status("seedbox")
+            .await
+            .expect("managed status");
+        assert_eq!(managed_st["hook_status"]["enabled"], true);
+        assert_eq!(managed_st["hook_status"]["total_hooks"], 1);
+        assert_eq!(managed_st["hook_status"]["last_event"], "finished");
+
+        // 4. Tuner defaults (disabled + dry_run=true) & control transitions + read_only fail-closed.
+        let ts0 = rt.qbit_tuner_status("seedbox").await.expect("tuner status");
+        assert_eq!(ts0["enabled"], false);
+        assert_eq!(ts0["dry_run"], true);
+        let ts1 = rt
+            .qbit_tuner_control("seedbox", json!({ "action": "enable" }))
+            .await
+            .expect("tuner enable");
+        assert_eq!(ts1["status"]["enabled"], true);
+        assert_eq!(ts1["status"]["dry_run"], true);
+        let ts2 = rt
+            .qbit_tuner_control(
+                "seedbox",
+                json!({ "action": "set_dry_run", "dry_run": false }),
+            )
+            .await
+            .expect("tuner set_dry_run");
+        assert_eq!(ts2["status"]["dry_run"], false);
+
+        // read_only instance rejects mutating controls fail-closed.
+        assert!(matches!(
+            rt.qbit_session_control("ro-node", "pause").await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            rt.qbit_tuner_control("ro-node", json!({ "action": "enable" }))
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            rt.qbit_managed_action("ro-node", json!({ "action": "stop" }))
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            rt.qbit_rotate_api_key("ro-node").await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        // 5. Fleet IP audit & db health (non-existent torrents.db returns exists=false).
+        let ip_audit = rt.qbit_fleet_ip_audit().await.expect("ip audit");
+        assert_eq!(ip_audit["max_allowed"], 3);
+        assert_eq!(ip_audit["exceeded"], false);
+        let db_h = rt.qbit_db_health("seedbox").await.expect("db health");
+        assert_eq!(db_h["exists"], false);
+
+        // 6. Local torrent_create enforces canonical root confinement & BTN preflight when maker is compiled.
+        #[cfg(feature = "maker")]
+        {
+            assert!(matches!(
+                rt.torrent_create(json!({
+                    "mode": "local",
+                    "source_path": "/etc/passwd",
+                    "dry_run": true
+                }))
+                .await,
+                Err(MonarrError::Policy(_))
+            ));
+            let media_file = dl_root.join("Show.S01E01.1080p.WEB-DL-NTb.mkv");
+            std::fs::write(&media_file, b"sample-video-payload-123456").unwrap();
+            let created = rt
+                .torrent_create(json!({
+                    "mode": "local",
+                    "source_path": media_file.to_string_lossy(),
+                    "trackers": ["https://landof.tv/secretpasskey123/announce"],
+                    "private": true,
+                    "btn_preflight": true
+                }))
+                .await
+                .expect("local torrent_create");
+            assert_eq!(created["ok"], true);
+            assert_eq!(created["private"], true);
+            assert_eq!(created["btn_preflight"]["ok"], true);
+            assert!(
+                !serde_json::to_string(&created)
+                    .unwrap()
+                    .contains("secretpasskey123"),
+                "torrent_create response must never leak tracker passkey"
+            );
+        }
+
+        let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+    }
+
+    #[cfg(feature = "bt-external")]
+    #[tokio::test]
+    async fn qbit_boot_resolves_vault_placeholders_for_primary_and_fleet_api_keys() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir_path =
+            std::env::temp_dir().join(format!("monarr-qbit531-boot-sec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_path).expect("tempdir");
+        let _guard = TempDirGuard(dir_path.clone());
+        let data_dir = dir_path.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let primary_key = "qbt_0000000000000000000000000001";
+        let fleet_key = "qbt_0000000000000000000000000002";
+        assert!(monarr_core::is_valid_qbit_api_key(primary_key));
+        assert!(monarr_core::is_valid_qbit_api_key(fleet_key));
+
+        // Pre-seed SQLite Vault directly and drop the exclusive DB handle before booting
+        // MonarrRuntime (simulating restart with `${secret:...}` templates in monarr.toml).
+        {
+            let mut seed_cfg = MonarrConfig::default();
+            seed_cfg.general.data_dir = data_dir.clone();
+            seed_cfg.rebase_default_data_paths();
+            let seed_db = Database::open(&seed_cfg.resolved_db_path()).expect("seed db");
+            let key_file_env = std::env::var("MONARR_VAULT_KEY_FILE").ok();
+            let key_env = std::env::var("MONARR_VAULT_KEY").ok();
+            let (vault, _) = init_persistent_vault(
+                &seed_cfg.general.data_dir,
+                key_file_env.as_deref(),
+                key_env.as_deref(),
+            )
+            .expect("seed vault");
+            for (slot, val, label) in [
+                (
+                    "clients.qbittorrent.primary.api_key",
+                    primary_key,
+                    "Primary API Key",
+                ),
+                (
+                    "clients.qbittorrent.primary.password",
+                    "primary-pass-123",
+                    "Primary Password",
+                ),
+                (
+                    "clients.qbittorrent.node2.api_key",
+                    fleet_key,
+                    "Node2 API Key",
+                ),
+                (
+                    "clients.qbittorrent.node2.password",
+                    "node2-pass-456",
+                    "Node2 Password",
+                ),
+            ] {
+                let (ct, nonce) = vault.seal(slot, val).unwrap();
+                let hint = mask_secret_hint(val);
+                seed_db
+                    .upsert_vault_secret(slot, &ct, &nonce, label, &hint)
+                    .await
+                    .unwrap();
+            }
+            drop(seed_db);
+        }
+
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = data_dir;
+        cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
+            id: Some("primary".into()),
+            url: "http://127.0.0.1:1".into(),
+            username: "admin".into(),
+            password: SecretString::new("${secret:clients.qbittorrent.primary.password}"),
+            api_key: Some(SecretString::new(
+                "${secret:clients.qbittorrent.primary.api_key}",
+            )),
+            ..Default::default()
+        });
+        cfg.clients
+            .qbittorrent_instances
+            .push(monarr_core::config::QbittorrentConfig {
+                id: Some("node2".into()),
+                url: "http://127.0.0.1:2".into(),
+                username: String::new(),
+                password: SecretString::new("${secret:clients.qbittorrent.node2.password}"),
+                api_key: Some(SecretString::new(
+                    "${secret:clients.qbittorrent.node2.api_key}",
+                )),
+                ..Default::default()
+            });
+        // Also verify an unset ${secret:...} placeholder on a 3rd instance boots cleanly without literal leak.
+        cfg.clients
+            .qbittorrent_instances
+            .push(monarr_core::config::QbittorrentConfig {
+                id: Some("unset-node".into()),
+                url: "http://127.0.0.1:3".into(),
+                username: "admin".into(),
+                password: SecretString::new("${secret:clients.qbittorrent.unset.password}"),
+                api_key: Some(SecretString::new(
+                    "${secret:clients.qbittorrent.unset.api_key}",
+                )),
+                ..Default::default()
+            });
+
+        let rt = MonarrRuntime::build(cfg)
+            .await
+            .expect("boot with placeholders");
+        let live_cfg = rt.config.read().await;
+        let p = live_cfg.clients.qbittorrent.as_ref().unwrap();
+        assert_eq!(p.password.expose_secret(), "primary-pass-123");
+        assert_eq!(
+            p.api_key.as_ref().map(|s| s.expose_secret()),
+            Some(primary_key)
+        );
+        let n2 = live_cfg
+            .clients
+            .qbittorrent_instances
+            .iter()
+            .find(|q| q.effective_instance_id() == "node2")
+            .unwrap();
+        assert_eq!(n2.password.expose_secret(), "node2-pass-456");
+        assert_eq!(
+            n2.api_key.as_ref().map(|s| s.expose_secret()),
+            Some(fleet_key)
+        );
+        drop(live_cfg);
+
+        // Verify all 3 backends initialized cleanly (no Config error on unresolved placeholder).
+        assert_eq!(rt.transfers.qbit_backends().await.len(), 3);
+        let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+    }
+
+    #[cfg(feature = "mediaserver")]
+    #[test]
+    fn mediaserver_allowed_roots_collects_configured_roots_and_stays_fail_closed_when_empty() {
+        let mut cfg = MonarrConfig::default();
+        cfg.storage.media_roots = vec![std::path::PathBuf::from("/media/lib")];
+        cfg.media.discovery_roots = vec![std::path::PathBuf::from("/media/extra")];
+        cfg.media.tv_root = std::path::PathBuf::from("/media/tv");
+        cfg.media.movie_root = std::path::PathBuf::from("/media/movies");
+        cfg.media.music_root = std::path::PathBuf::from("/media/lib"); // duplicate
+        cfg.media.book_root = std::path::PathBuf::new(); // empty
+
+        let roots = collect_mediaserver_allowed_roots(&cfg);
+        assert_eq!(
+            roots,
+            vec![
+                std::path::PathBuf::from("/media/lib"),
+                std::path::PathBuf::from("/media/extra"),
+                std::path::PathBuf::from("/media/tv"),
+                std::path::PathBuf::from("/media/movies"),
+            ]
+        );
+
+        let mut empty_cfg = MonarrConfig::default();
+        empty_cfg.storage.media_roots.clear();
+        empty_cfg.media.discovery_roots.clear();
+        empty_cfg.media.tv_root = std::path::PathBuf::new();
+        empty_cfg.media.movie_root = std::path::PathBuf::new();
+        empty_cfg.media.music_root = std::path::PathBuf::new();
+        empty_cfg.media.book_root = std::path::PathBuf::new();
+        assert!(collect_mediaserver_allowed_roots(&empty_cfg).is_empty());
+
+        #[cfg(feature = "web")]
+        {
+            let (sess_hdr, sess_nonce) = monarr_web::internal_session_auth_header();
+            let (lan_hdr, lan_nonce) = monarr_web::internal_lan_bypass_header();
+            assert!(!sess_hdr.is_empty() && !sess_nonce.is_empty());
+            assert!(!lan_hdr.is_empty() && !lan_nonce.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn unresolved_vault_placeholders_are_cleared_instead_of_leaking_literals() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let vault = SecretVault::from_raw_key([0x5A; 32]);
+        let (ct, nonce) = vault
+            .seal("web.torznab_api_key", "resolved-torznab")
+            .unwrap();
+        db.upsert_vault_secret(
+            "web.torznab_api_key",
+            &ct,
+            &nonce,
+            "Torznab Key",
+            &mask_secret_hint("resolved-torznab"),
+        )
+        .await
+        .unwrap();
+
+        let mut cfg = MonarrConfig::default();
+        cfg.web.auth_token = Some(SecretString::new("${secret:web.auth_token}"));
+        cfg.web.torznab_api_key = Some(SecretString::new("${secret:web.torznab_api_key}"));
+        cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
+            password: SecretString::new("${secret:clients.qbittorrent.missing.password}"),
+            api_key: Some(SecretString::new(
+                "${secret:clients.qbittorrent.missing.api_key}",
+            )),
+            ..Default::default()
+        });
+
+        resolve_config_vault_placeholders(&db, &vault, &mut cfg).await;
+
+        assert!(
+            cfg.web.auth_token.is_none(),
+            "unresolved Option<SecretString> template must clear to None"
+        );
+        assert_eq!(
+            cfg.web.torznab_api_key.as_ref().map(|s| s.expose_secret()),
+            Some("resolved-torznab")
+        );
+        let qb = cfg.clients.qbittorrent.as_ref().unwrap();
+        assert!(
+            qb.password.expose_secret().is_empty(),
+            "unresolved SecretString template must clear to empty string"
+        );
+        assert!(qb.api_key.is_none());
+    }
+
+    #[test]
+    fn default_module_restart_policy_is_bounded_with_backoff() {
+        let policy = default_module_restart_policy();
+        assert!(policy.enabled);
+        assert!(policy.max_restarts > 0 && policy.max_restarts <= 10);
+        assert!(policy.base_backoff >= std::time::Duration::from_secs(1));
+        assert!(policy.max_backoff >= policy.base_backoff);
+        assert!(policy.stable_reset_after > std::time::Duration::ZERO);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_persistent_vault_rejects_symlink_vault_key_and_decodes_hex_env() {
+        let tmp = TempDirGuard::new("monarr-vault-symlink-hygiene");
+        let hex_key = "ab".repeat(32);
+        let decoded = decode_vault_key_env(&hex_key).expect("64-hex key decodes cleanly");
+        assert_eq!(*decoded, [0xAB; 32]);
+
+        let real_key = tmp.0.join("real.key");
+        std::fs::write(&real_key, format!("{hex_key}\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&real_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let data_dir = tmp.0.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let sym_plain = data_dir.join("vault.key");
+        std::os::unix::fs::symlink(&real_key, &sym_plain).unwrap();
+        assert!(
+            init_persistent_vault(&data_dir, None, None).is_err(),
+            "symlinked plain vault.key in data_dir must be rejected"
+        );
     }
 }

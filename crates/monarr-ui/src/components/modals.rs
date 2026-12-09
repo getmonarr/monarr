@@ -1,18 +1,18 @@
 use crate::api::{
-    api_delete, api_get, api_patch, api_post, api_post_form, arr_field, b_field, fmt_bytes,
-    i_field, item_fanart_url, item_poster_url, s_field, spawn_mutation, url_encode,
+    api_post_form, arr_field, b_field, fmt_bytes, i_field, item_fanart_url, item_poster_url,
+    s_field, spawn_mutation, spawn_req_cb, spawn_req_res, url_encode,
 };
-use crate::components::icons::IconKind;
+use crate::components::dom as sk;
+use crate::components::dom::{self, IconKind};
 use crate::components::overlays::safe_http_url;
+use crate::json_lite::{json, Value};
 use crate::state::{AppState, ISearchTarget};
-use crate::views::schedule::kit as sk;
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use ui_kit as k;
 use wasm_bindgen_futures::spawn_local;
 
-#[component]
-pub fn GlobalModals() -> impl IntoView {
+#[inline(never)]
+pub fn global_modals() -> AnyView {
     let app = expect_context::<AppState>();
     vec![
         detail_drawer(app),
@@ -68,31 +68,24 @@ fn modal_shell(
     .into_any()
 }
 
-fn h2_el(style: &'static str, kids: Vec<AnyView>) -> AnyView {
-    view! { <h2 style=style>{kids}</h2> }.into_any()
+fn h2_cls(cls: &'static str, kids: Vec<AnyView>) -> AnyView {
+    dom::h2_cls(cls, kids)
 }
 
 fn h3_el(cls: &'static str, text: String) -> AnyView {
-    view! { <h3 class=cls>{text}</h3> }.into_any()
+    dom::h3_t(cls, text)
 }
 
 fn img_el(cls: &'static str, src: String, alt: String) -> AnyView {
-    view! { <img class=cls src=src alt=alt /> }.into_any()
-}
-
-fn bg_div(cls: &'static str, style: String) -> AnyView {
-    view! { <div class=cls style=style></div> }.into_any()
+    dom::img(cls, src, alt, false)
 }
 
 fn div_role(cls: &'static str, role: &'static str, kids: Vec<AnyView>) -> AnyView {
-    view! { <div class=cls role=role>{kids}</div> }.into_any()
+    dom::el_role(cls, role, String::new(), false, kids)
 }
 
 fn ext_link_btn(href: String, label: &'static str) -> AnyView {
-    view! {
-        <a class="btn xs" href=href target="_blank" rel="noopener noreferrer">{label}</a>
-    }
-    .into_any()
+    dom::ext_link("btn xs", href, label)
 }
 
 fn input_ph_str(ph: String, sig: RwSignal<String>) -> AnyView {
@@ -170,23 +163,24 @@ fn detail_drawer(app: AppState) -> AnyView {
             rename_out.set(Value::Null);
             art_candidates.set(Value::Null);
             let id = target.item_id.clone();
-            spawn_local(async move {
-                let res = api_get(&format!("/api/v1/library/{}/provenance", url_encode(&id))).await;
-                loading.set(false);
-                match res {
-                    Ok(v) => {
-                        if let Some(item) = v.get("item") {
-                            mon_edit.set(b_field(item, &["monitored"]));
-                            let qp = s_field(item, &["quality_profile"]);
-                            if !qp.is_empty() {
-                                prof_edit.set(qp.to_string());
-                            }
+            spawn_req_cb(
+                app,
+                "GET",
+                crate::api::fmt_wrap("/api/v1/library/", &(url_encode(&id)), "/provenance"),
+                None,
+                Some(loading),
+                "Failed to load provenance",
+                Box::new(move |v| {
+                    if let Some(item) = v.get("item") {
+                        let _ = mon_edit.try_set(b_field(item, &["monitored"]));
+                        let qp = s_field(item, &["quality_profile"]);
+                        if !qp.is_empty() {
+                            let _ = prof_edit.try_set(qp.to_string());
                         }
-                        prov.set(v);
                     }
-                    Err(e) => app.toast("danger", format!("Failed to load provenance: {e}")),
-                }
-            });
+                    let _ = prov.try_set(v);
+                }),
+            );
         }
     });
 
@@ -248,21 +242,17 @@ fn detail_drawer(app: AppState) -> AnyView {
                 let head = k::div(
                     "drawer-head",
                     vec![
-                        sk::el_s(
-                            "",
-                            "min-width:0;",
+                        dom::el(
+                            "mw-0",
                             vec![
-                                h2_el(
-                                    "font-size:17px;",
-                                    vec![sk::sensitive(display_title.clone())],
-                                ),
-                                k::div_text("card-sub", format!("{kind} · {year}")),
+                                h2_cls("fs-17", vec![dom::sensitive(display_title.clone())]),
+                                k::div_text("card-sub", crate::api::sbuf!(kind, " · ", year)),
                             ],
                         ),
                         k::div(
                             "flex wrap",
                             vec![
-                                sk::btn_icon(
+                                dom::btn_icon(
                                     "btn sm primary",
                                     IconKind::Search,
                                     14,
@@ -276,7 +266,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                         }));
                                     },
                                 ),
-                                sk::btn_icon(
+                                dom::btn_icon(
                                     "btn sm danger",
                                     IconKind::Trash,
                                     14,
@@ -309,7 +299,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                 .map(|(t, label)| {
                     let id_art = id_for_art.get_value();
                     let id_ren = id_for_art.get_value();
-                    sk::btn_dyn(
+                    dom::btn_dyn(
                         move || {
                             if active_tab.get() == t {
                                 "subnav-tab active"
@@ -322,29 +312,35 @@ fn detail_drawer(app: AppState) -> AnyView {
                         move || {
                             active_tab.set(t.to_string());
                             if t == "artwork" && art_candidates.get_untracked().is_null() {
-                                let id = id_art.clone();
-                                spawn_local(async move {
-                                    if let Ok(v) = api_get(&format!(
-                                        "/api/v1/library/{}/artwork/candidates",
-                                        url_encode(&id)
-                                    ))
-                                    .await
-                                    {
-                                        art_candidates.set(v);
-                                    }
-                                });
+                                spawn_req_res(
+                                    "GET",
+                                    crate::api::fmt_wrap(
+                                        "/api/v1/library/",
+                                        &(url_encode(&id_art)),
+                                        "/artwork/candidates",
+                                    ),
+                                    None,
+                                    Box::new(move |res| {
+                                        if let Ok(v) = res {
+                                            let _ = art_candidates.try_set(v);
+                                        }
+                                    }),
+                                );
                             } else if t == "files" && rename_out.get_untracked().is_null() {
-                                let id = id_ren.clone();
-                                spawn_local(async move {
-                                    if let Ok(v) = api_get(&format!(
-                                        "/api/v1/library/{}/rename-preview",
-                                        url_encode(&id)
-                                    ))
-                                    .await
-                                    {
-                                        rename_out.set(v);
-                                    }
-                                });
+                                spawn_req_res(
+                                    "GET",
+                                    crate::api::fmt_wrap(
+                                        "/api/v1/library/",
+                                        &(url_encode(&id_ren)),
+                                        "/rename-preview",
+                                    ),
+                                    None,
+                                    Box::new(move |res| {
+                                        if let Ok(v) = res {
+                                            let _ = rename_out.try_set(v);
+                                        }
+                                    }),
+                                );
                             }
                         },
                     )
@@ -354,7 +350,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                 tab_btns.push(k::show_if(
                     Box::new(move || app.is_module_compiled("media-subtitles")),
                     Box::new(move || {
-                        sk::btn_dyn(
+                        dom::btn_dyn(
                             move || {
                                 if active_tab.get() == "subtitles" {
                                     "subnav-tab active"
@@ -369,11 +365,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                     }),
                 ));
 
-                let subnav = sk::el_s(
-                    "subnav-bar",
-                    "padding:8px 20px;",
-                    vec![k::div("subnav-tabs", tab_btns)],
-                );
+                let subnav = dom::el("subnav-bar p-8-20", vec![k::div("subnav-tabs", tab_btns)]);
 
                 let mut hero_kids = Vec::new();
                 if !fanart.is_empty() || !poster.is_empty() {
@@ -382,9 +374,11 @@ fn detail_drawer(app: AppState) -> AnyView {
                     } else {
                         poster.clone()
                     };
-                    hero_kids.push(bg_div(
-                        "detail-hero-bg",
-                        format!("background-image:url('{bg}');"),
+                    hero_kids.push(dom::img(
+                        "detail-hero-bg backdrop-img",
+                        bg,
+                        String::new(),
+                        true,
                     ));
                 }
                 if !poster.is_empty() {
@@ -393,7 +387,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                 let mut hero_body_kids = vec![k::div(
                     "flex wrap",
                     vec![
-                        sk::status_badge(
+                        dom::status_badge(
                             if monitored { "ok" } else { "info" },
                             if monitored {
                                 "Monitored"
@@ -402,7 +396,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                             }
                             .to_string(),
                         ),
-                        sk::status_badge(
+                        dom::status_badge(
                             if hnr_locked { "warn" } else { "ok" },
                             if hnr_locked {
                                 "HnR Protected"
@@ -411,9 +405,9 @@ fn detail_drawer(app: AppState) -> AnyView {
                             }
                             .to_string(),
                         ),
-                        sk::status_badge(
+                        dom::status_badge(
                             if max_nlink > 1 { "accent" } else { "info" },
-                            format!("Max nlink: {max_nlink}"),
+                            crate::api::fmt_pre("Max nlink: ", &(max_nlink)),
                         ),
                     ],
                 )];
@@ -426,7 +420,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                         prov_step(
                             "prov-step done",
                             "1. Catalog",
-                            format!("{} IDs", ext_ids.len()),
+                            crate::api::fmt_suf(&(ext_ids.len()), " IDs"),
                         ),
                         prov_step(
                             if nodes.is_empty() {
@@ -435,7 +429,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                 "prov-step done"
                             },
                             "2. Nodes",
-                            format!("{} items", nodes.len()),
+                            crate::api::fmt_suf(&(nodes.len()), " items"),
                         ),
                         prov_step(
                             if bindings.is_empty() {
@@ -444,7 +438,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                 "prov-step active"
                             },
                             "3. Transfers",
-                            format!("{} bound", bindings.len()),
+                            crate::api::fmt_suf(&(bindings.len()), " bound"),
                         ),
                         prov_step(
                             if files.is_empty() {
@@ -453,7 +447,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                 "prov-step done"
                             },
                             "4. Hardlinks",
-                            format!("{} files", files.len()),
+                            crate::api::fmt_suf(&(files.len()), " files"),
                         ),
                         prov_step(
                             if grabs.is_empty() {
@@ -462,7 +456,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                 "prov-step done"
                             },
                             "5. Grab Log",
-                            format!("{} grabs", grabs.len()),
+                            crate::api::fmt_suf(&(grabs.len()), " grabs"),
                         ),
                     ],
                 ));
@@ -494,10 +488,14 @@ fn detail_drawer(app: AppState) -> AnyView {
                                     let ntitle = s_field(n, &["title"]).to_string();
                                     let label = s_field(n, &["code", "label"]).to_string();
                                     let label_disp = if label.is_empty() {
-                                        format!(
-                                            "S{:02}E{:02}",
-                                            i_field(n, &["season"]),
-                                            i_field(n, &["episode", "number"])
+                                        crate::api::sbuf!(
+                                            "S",
+                                            crate::api::PadVal(&(i_field(n, &["season"])), 2),
+                                            "E",
+                                            crate::api::PadVal(
+                                                &(i_field(n, &["episode", "number"])),
+                                                2
+                                            )
                                         )
                                     } else {
                                         label
@@ -545,13 +543,17 @@ fn detail_drawer(app: AppState) -> AnyView {
                                 vec![
                                     k::span(
                                         "field-hint",
-                                        format!("Showing first 120 of {total} nodes"),
+                                        crate::api::fmt_wrap(
+                                            "Showing first 120 of ",
+                                            &(total),
+                                            " nodes",
+                                        ),
                                     ),
-                                    k::span("badge", format!("{total} total")),
+                                    k::span("badge", crate::api::fmt_suf(&(total), " total")),
                                 ],
                             )
                         } else {
-                            k::span("badge", format!("{total} total"))
+                            k::span("badge", crate::api::fmt_suf(&(total), " total"))
                         };
                         k::div(
                             "stack fill-pane",
@@ -738,31 +740,14 @@ fn detail_drawer(app: AppState) -> AnyView {
                                                             "btn xs primary",
                                                             "Pin Poster",
                                                             Box::new(move || {
-                                                                let id_p = id_pin.clone();
-                                                                let url_p = u_pin.clone();
-                                                                spawn_local(async move {
-                                                                    match api_post(
-                                                                        &format!(
-                                                                            "/api/v1/library/{}/artwork/pin",
-                                                                            url_encode(&id_p)
-                                                                        ),
-                                                                        json!({ "kind": "poster", "url": url_p }),
-                                                                    )
-                                                                    .await
-                                                                    {
-                                                                        Ok(_) => {
-                                                                            app.toast(
-                                                                                "ok",
-                                                                                "Poster pinned",
-                                                                            );
-                                                                            app.trigger_refresh();
-                                                                        }
-                                                                        Err(e) => app.toast(
-                                                                            "danger",
-                                                                            e.to_string(),
-                                                                        ),
-                                                                    }
-                                                                });
+                                                                spawn_mutation(
+                                                                    app,
+                                                                    "POST",
+                                                                    crate::api::fmt_wrap("/api/v1/library/", &(url_encode(&id_pin)), "/artwork/pin"),
+                                                                    Some(json!({ "kind": "poster", "url": u_pin })),
+                                                                    "Poster pinned",
+                                                                    None,
+                                                                );
                                                             }),
                                                         )],
                                                     ),
@@ -786,7 +771,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                             .map(|e| {
                                 let prov_name = s_field(e, &["provider", "source"]);
                                 let val = s_field(e, &["external_id", "value", "id"]);
-                                k::span("badge mono", format!("{prov_name}: {val}"))
+                                k::span("badge mono", crate::api::sbuf!(prov_name, ": ", val))
                             })
                             .collect();
                         k::div(
@@ -810,31 +795,26 @@ fn detail_drawer(app: AppState) -> AnyView {
                                             let id_s = id_for_save.get_value();
                                             let mon = mon_edit.get_untracked();
                                             let qp = prof_edit.get_untracked();
-                                            spawn_local(async move {
-                                                match api_patch(
-                                                    &format!("/api/v1/tv/{}", url_encode(&id_s)),
+                                            spawn_mutation(
+                                                app,
+                                                "PATCH",
+                                                crate::api::fmt_pre(
+                                                    "/api/v1/tv/",
+                                                    &(url_encode(&id_s)),
+                                                ),
+                                                Some(
                                                     json!({ "monitored": mon, "quality_profile": qp }),
-                                                )
-                                                .await
-                                                {
-                                                    Ok(_) => {
-                                                        app.toast("ok", "Item updated");
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                }
-                                            });
+                                                ),
+                                                "Item updated",
+                                                None,
+                                            );
                                         }),
                                     )],
                                 ),
                                 k::div(
                                     "subbox",
                                     vec![
-                                        sk::div_ts(
-                                            "field-label",
-                                            "margin-bottom:6px;",
-                                            "External IDs".to_string(),
-                                        ),
+                                        dom::div_t("field-label mb-6", "External IDs".to_string()),
                                         k::div("flex wrap", ext_badges),
                                     ],
                                 ),
@@ -855,7 +835,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                     vec![
                         k::show_if(
                             Box::new(move || loading.get()),
-                            Box::new(|| sk::el_s("skeleton", "height:120px;", vec![])),
+                            Box::new(|| dom::el("skeleton h-120", vec![])),
                         ),
                         k::div("detail-hero", hero_kids),
                         tab_overview,
@@ -880,31 +860,30 @@ pub(crate) mod ui_kit {
     use super::*;
 
     pub fn dyn_v(f: Box<dyn Fn() -> AnyView + Send + Sync>) -> AnyView {
-        view! { {move || f()} }.into_any()
+        dom::dyn_v_boxed(f)
     }
 
     pub fn show_if(
         when: Box<dyn Fn() -> bool + Send + Sync>,
         body: Box<dyn Fn() -> AnyView + Send + Sync>,
     ) -> AnyView {
-        let memo = Memo::new(move |_| when());
-        view! { {move || if memo.get() { body() } else { ().into_any() }} }.into_any()
+        dom::show_if_boxed(when, body)
     }
 
     pub fn div(cls: &'static str, children: Vec<AnyView>) -> AnyView {
-        view! { <div class=cls>{children}</div> }.into_any()
+        dom::el(cls, children)
     }
 
     pub fn div_text(cls: &'static str, text: String) -> AnyView {
-        view! { <div class=cls>{text}</div> }.into_any()
+        dom::div_t(cls, text)
     }
 
     pub fn span(cls: &'static str, text: String) -> AnyView {
-        view! { <span class=cls>{text}</span> }.into_any()
+        dom::span_t(cls, text)
     }
 
     pub fn strong(text: String) -> AnyView {
-        view! { <strong>{text}</strong> }.into_any()
+        dom::strong_t(text)
     }
 
     pub fn card_head(title: String, right: AnyView) -> AnyView {
@@ -912,7 +891,7 @@ pub(crate) mod ui_kit {
     }
 
     pub fn btn(cls: &'static str, label: &'static str, cb: Box<dyn Fn()>) -> AnyView {
-        view! { <button class=cls type="button" on:click=move |_| cb()>{label}</button> }.into_any()
+        dom::btn_boxed(cls, label.to_string(), false, cb)
     }
 
     pub fn btn_dis(
@@ -922,12 +901,7 @@ pub(crate) mod ui_kit {
         title: &'static str,
         cb: Box<dyn Fn()>,
     ) -> AnyView {
-        view! {
-            <button class=cls type="button" disabled=disabled title=title on:click=move |_| cb()>
-                {label}
-            </button>
-        }
-        .into_any()
+        dom::btn_dis_fn(cls, label, disabled, title, cb)
     }
 
     pub fn input(
@@ -936,36 +910,11 @@ pub(crate) mod ui_kit {
         ph: &'static str,
         sig: RwSignal<String>,
     ) -> AnyView {
-        let mut children: Vec<AnyView> = Vec::with_capacity(2);
-        if !label.is_empty() {
-            children.push(view! { <label class="field-label">{label}</label> }.into_any());
-        }
-        children.push(
-            view! {
-                <input
-                    type=ty
-                    placeholder=ph
-                    prop:value=move || sig.get()
-                    on:input=move |ev| sig.set(event_target_value(&ev))
-                />
-            }
-            .into_any(),
-        );
-        div("field", children)
+        dom::field_input_ty(label, ty, ph, sig)
     }
 
     pub fn check(label: &'static str, sig: RwSignal<bool>) -> AnyView {
-        view! {
-            <label class="check-row">
-                <input
-                    type="checkbox"
-                    prop:checked=move || sig.get()
-                    on:change=move |ev| sig.set(event_target_checked(&ev))
-                />
-                <span>{label}</span>
-            </label>
-        }
-        .into_any()
+        dom::checkbox_row("check-row", label, sig)
     }
 
     pub fn select(
@@ -973,80 +922,33 @@ pub(crate) mod ui_kit {
         sig: RwSignal<String>,
         opts: &'static [(&'static str, &'static str)],
     ) -> AnyView {
-        let mut children: Vec<AnyView> = Vec::with_capacity(2);
-        if !label.is_empty() {
-            children.push(view! { <label class="field-label">{label}</label> }.into_any());
-        }
-        let opt_views: Vec<AnyView> = opts
-            .iter()
-            .map(|&(v, l)| view! { <option value=v>{l}</option> }.into_any())
-            .collect();
-        children.push(
-            view! {
-                <select prop:value=move || sig.get() on:change=move |ev| sig.set(event_target_value(&ev))>
-                    {opt_views}
-                </select>
-            }
-            .into_any(),
-        );
-        div("field", children)
+        dom::field_select(label, sig, opts)
     }
 
     pub fn select_dyn(sig: RwSignal<String>, opts: Vec<(String, String)>) -> AnyView {
-        let opt_views: Vec<AnyView> = opts
-            .into_iter()
-            .map(|(v, l)| view! { <option value=v>{l}</option> }.into_any())
-            .collect();
-        view! {
-            <select style="flex:1;min-width:160px;" prop:value=move || sig.get() on:change=move |ev| sig.set(event_target_value(&ev))>
-                {opt_views}
-            </select>
-        }
-        .into_any()
+        dom::select_sig("f-160", opts, sig)
     }
 
     pub fn table(
         headers: &'static [&'static str],
         rows: Vec<Vec<AnyView>>,
-        max_h: &'static str,
+        extra_cls: &'static str,
     ) -> AnyView {
-        table_cls(headers, rows, "", max_h)
+        table_cls(headers, rows, extra_cls, "")
     }
 
     pub fn table_cls(
         headers: &'static [&'static str],
         rows: Vec<Vec<AnyView>>,
         extra_cls: &'static str,
-        max_h: &'static str,
+        wrap_cls: &'static str,
     ) -> AnyView {
-        let ths: Vec<AnyView> = headers
-            .iter()
-            .map(|&h| view! { <th>{h}</th> }.into_any())
-            .collect();
-        let trs: Vec<AnyView> = rows
-            .into_iter()
-            .map(|cells| {
-                let tds: Vec<AnyView> = cells
-                    .into_iter()
-                    .map(|c| view! { <td>{c}</td> }.into_any())
-                    .collect();
-                view! { <tr>{tds}</tr> }.into_any()
-            })
-            .collect();
         let cls = if extra_cls.is_empty() {
-            "table-wrap".to_string()
+            wrap_cls
         } else {
-            format!("table-wrap {extra_cls}")
+            extra_cls
         };
-        view! {
-            <div class=cls style=max_h>
-                <table>
-                    <thead><tr>{ths}</tr></thead>
-                    <tbody>{trs}</tbody>
-                </table>
-            </div>
-        }
-        .into_any()
+        dom::table_cells(headers, rows, cls)
     }
 
     pub fn render_sub_candidates(
@@ -1085,8 +987,8 @@ pub(crate) mod ui_kit {
                     let forced = b_field(cand, &["forced"]);
                     let hi = b_field(cand, &["hearing_impaired"]);
                     let bl = b_field(&entry, &["blacklisted"]);
-                    let flags = format!(
-                        "{lang}{}{}",
+                    let flags = crate::api::sbuf!(
+                        lang,
                         if forced { " [F]" } else { "" },
                         if hi { " [HI]" } else { "" }
                     );
@@ -1114,9 +1016,10 @@ pub(crate) mod ui_kit {
                             spawn_mutation(
                                 app,
                                 "POST",
-                                format!(
-                                    "/api/v1/subtitles/files/{}/download",
-                                    url_encode(&fid_req)
+                                crate::api::fmt_wrap(
+                                    "/api/v1/subtitles/files/",
+                                    &(url_encode(&fid_req)),
+                                    "/download",
                                 ),
                                 Some(payload.clone()),
                                 "Subtitle download queued",
@@ -1125,7 +1028,7 @@ pub(crate) mod ui_kit {
                         }),
                     );
                     vec![
-                        span("mono", format!("{score}%")),
+                        span("mono", crate::api::fmt_suf(&(score), "%")),
                         span("badge", flags),
                         span("", prov),
                         span("trunc sensitive-text", rel),
@@ -1136,7 +1039,7 @@ pub(crate) mod ui_kit {
             table(
                 &["Score", "Lang", "Provider", "Release", "Action"],
                 rows,
-                "max-height:var(--scroll-sm);",
+                "scroll-sm",
             )
         };
         let mut children = vec![card_head(heading, btn("btn xs", "Clear", on_clear))];
@@ -1171,56 +1074,60 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
             profiles.set(Vec::new());
             return;
         }
-        spawn_local(async move {
-            match api_get(&format!(
-                "/api/v1/subtitles/items/{}/tracks",
-                url_encode(&id)
-            ))
-            .await
-            {
-                Ok(v) => {
-                    sel_prof.set(if b_field(&v, &["disabled"]) {
-                        "__disabled__".to_string()
-                    } else {
-                        s_field(&v, &["profile_id"]).to_string()
-                    });
-                    if up_file_id.get_untracked().is_empty() {
-                        if let Some(first) = arr_field(&v, &["files"]).first() {
-                            up_file_id.set(s_field(first, &["media_file_id"]).to_string());
-                        }
+        spawn_req_cb(
+            app,
+            "GET",
+            crate::api::fmt_wrap("/api/v1/subtitles/items/", &(url_encode(&id)), "/tracks"),
+            None,
+            None,
+            "Failed to load subtitles",
+            Box::new(move |v| {
+                let _ = sel_prof.try_set(if b_field(&v, &["disabled"]) {
+                    "__disabled__".to_string()
+                } else {
+                    s_field(&v, &["profile_id"]).to_string()
+                });
+                if up_file_id.get_untracked().is_empty() {
+                    if let Some(first) = arr_field(&v, &["files"]).first() {
+                        let _ = up_file_id.try_set(s_field(first, &["media_file_id"]).to_string());
                     }
-                    data.set(v);
                 }
-                Err(e) => app.toast("danger", format!("Failed to load subtitles: {e}")),
-            }
-            if let Ok(v) = api_get("/api/v1/subtitles/profiles").await {
-                profiles.set(arr_field(&v, &["profiles", "items"]).to_vec());
-            }
-        });
+                let _ = data.try_set(v);
+            }),
+        );
+        spawn_req_res(
+            "GET",
+            "/api/v1/subtitles/profiles".to_string(),
+            None,
+            Box::new(move |res| {
+                if let Ok(v) = res {
+                    let _ = profiles.try_set(arr_field(&v, &["profiles", "items"]).to_vec());
+                }
+            }),
+        );
     });
 
     let run_search = move |fid_opt: Option<String>| {
         let id = id_sv.get_value();
-        searching.set(true);
-        spawn_local(async move {
-            let body = fid_opt
-                .map(|fid| json!({ "file_id": fid }))
-                .unwrap_or_else(|| json!({}));
-            let res = api_post(
-                &format!("/api/v1/subtitles/items/{}/search", url_encode(&id)),
-                body,
-            )
-            .await;
-            searching.set(false);
-            match res {
-                Ok(v) => {
-                    let cnt = arr_field(&v, &["candidates"]).len();
-                    search_res.set(v);
-                    app.toast("ok", format!("Found {cnt} subtitle candidate(s)"));
-                }
-                Err(e) => app.toast("danger", e.to_string()),
-            }
-        });
+        let body = fid_opt
+            .map(|fid| json!({ "file_id": fid }))
+            .unwrap_or_else(|| json!({}));
+        spawn_req_cb(
+            app,
+            "POST",
+            crate::api::fmt_wrap("/api/v1/subtitles/items/", &(url_encode(&id)), "/search"),
+            Some(body),
+            Some(searching),
+            "Subtitle search failed",
+            Box::new(move |v| {
+                let cnt = arr_field(&v, &["candidates"]).len();
+                let _ = search_res.try_set(v);
+                app.toast(
+                    "ok",
+                    crate::api::fmt_wrap("Found ", &(cnt), " subtitle candidate(s)"),
+                );
+            }),
+        );
     };
 
     let prof_card = k::div(
@@ -1273,7 +1180,11 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
                             spawn_mutation(
                                 app,
                                 "PUT",
-                                format!("/api/v1/subtitles/items/{}/profile", url_encode(&id)),
+                                crate::api::fmt_wrap(
+                                    "/api/v1/subtitles/items/",
+                                    &(url_encode(&id)),
+                                    "/profile",
+                                ),
                                 Some(body),
                                 "Subtitle profile updated",
                                 Some(local_tick),
@@ -1306,9 +1217,10 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
                 if sr.is_null() {
                     return sk::empty();
                 }
-                let heading = format!(
-                    "Search Candidates ({})",
-                    arr_field(&sr, &["candidates"]).len()
+                let heading = crate::api::fmt_wrap(
+                    "Search Candidates (",
+                    &(arr_field(&sr, &["candidates"]).len()),
+                    ")",
                 );
                 k::render_sub_candidates(
                     app,
@@ -1343,22 +1255,18 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
                             .map(|ms| {
                                 let ml = s_field(ms, &["lang"]);
                                 if b_field(ms, &["is_upgrade"]) {
-                                    format!("Upgrade:{ml}")
+                                    crate::api::fmt_pre("Upgrade:", &(ml))
                                 } else {
-                                    format!("Missing:{ml}")
+                                    crate::api::fmt_pre("Missing:", &(ml))
                                 }
                             })
                             .collect::<Vec<_>>()
                             .join(" · ");
-                        let summary = format!(
-                            "{embedded} embedded · {} sidecar{}",
-                            tracks.len(),
-                            if missing.is_empty() {
+                        let summary = crate::api::sbuf!(embedded, " embedded · ", tracks.len(), " sidecar", if missing.is_empty() {
                                 String::new()
                             } else {
-                                format!(" · {missing}")
-                            }
-                        );
+                                crate::api::fmt_pre(" · ", &(missing))
+                            });
                         let fid_s = fid;
                         let tracks_view = if tracks.is_empty() {
                             k::div_text("field-hint", "No sidecar subtitle tracks stored.".to_string())
@@ -1375,7 +1283,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
                                     let off_ms = i_field(&t, &["sync_offset_ms"]);
                                     let sync_lbl = if synced {
                                         if off_ms != 0 {
-                                            format!("Synced ({off_ms}ms)")
+                                            crate::api::fmt_wrap("Synced (", &(off_ms), "ms)")
                                         } else {
                                             "Synced".to_string()
                                         }
@@ -1391,37 +1299,39 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
                                         "flex",
                                         vec![
                                             k::btn("btn xs", "Sync", Box::new(move || {
-                                                let tid_c = tid_sy.clone();
                                                 let body = json!({ "video_path": vp, "sidecar_path": sp });
-                                                spawn_local(async move {
-                                                    match api_post(&format!("/api/v1/subtitles/tracks/{}/sync", url_encode(&tid_c)), body).await {
-                                                        Ok(v) if b_field(&v, &["synced"]) => {
+                                                spawn_req_cb(
+                                                    app,
+                                                    "POST",
+                                                    crate::api::fmt_wrap("/api/v1/subtitles/tracks/", &(url_encode(&tid_sy)), "/sync"),
+                                                    Some(body),
+                                                    None,
+                                                    "Subtitle sync failed",
+                                                    Box::new(move |v| {
+                                                        if b_field(&v, &["synced"]) {
                                                             let off = i_field(&v, &["offset_ms", "sync_offset_ms"]);
-                                                            let msg = if off != 0 { format!("Subtitle synced ({off} ms)") } else { "Subtitle synced".to_string() };
+                                                            let msg = if off != 0 { crate::api::fmt_wrap("Subtitle synced (", &(off), " ms)") } else { "Subtitle synced".to_string() };
                                                             app.toast("ok", msg);
-                                                            local_tick.update(|n| *n += 1);
-                                                        }
-                                                        Ok(v) => {
+                                                        } else {
                                                             let err = s_field(&v, &["error", "message"]);
                                                             app.toast("danger", if err.is_empty() { "Subtitle sync failed" } else { err });
-                                                            local_tick.update(|n| *n += 1);
                                                         }
-                                                        Err(e) => app.toast("danger", e.to_string()),
-                                                    }
-                                                });
+                                                        local_tick.update(|n| *n += 1);
+                                                    }),
+                                                );
                                             })),
                                             k::btn("btn xs warning", "Blacklist", Box::new(move || {
-                                                spawn_mutation(app, "POST", format!("/api/v1/subtitles/tracks/{}/blacklist", url_encode(&tid_bl)), Some(json!({ "reason": "blacklisted via UI" })), "Subtitle blacklisted", Some(local_tick));
+                                                spawn_mutation(app, "POST", crate::api::fmt_wrap("/api/v1/subtitles/tracks/", &(url_encode(&tid_bl)), "/blacklist"), Some(json!({ "reason": "blacklisted via UI" })), "Subtitle blacklisted", Some(local_tick));
                                             })),
                                             k::btn("btn xs danger", "Delete", Box::new(move || {
-                                                spawn_mutation(app, "DELETE", format!("/api/v1/subtitles/tracks/{}", url_encode(&tid_dl)), None, "Subtitle track deleted", Some(local_tick));
+                                                spawn_mutation(app, "DELETE", crate::api::fmt_pre("/api/v1/subtitles/tracks/", &(url_encode(&tid_dl))), None, "Subtitle track deleted", Some(local_tick));
                                             })),
                                         ],
                                     );
                                     vec![
                                         k::span("badge", lang),
                                         k::span("", if prov.is_empty() { "sidecar".to_string() } else { prov }),
-                                        k::span("mono", if score > 0 { format!("{score}%") } else { "—".to_string() }),
+                                        k::span("mono", if score > 0 { crate::api::fmt_suf(&(score), "%") } else { "—".to_string() }),
                                         k::span(if synced { "badge ok" } else { "badge info" }, sync_lbl),
                                         acts,
                                     ]
@@ -1510,7 +1420,11 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
                         );
                         spawn_local(async move {
                             match api_post_form(
-                                &format!("/api/v1/subtitles/files/{}/upload", url_encode(&fid)),
+                                &crate::api::fmt_wrap(
+                                    "/api/v1/subtitles/files/",
+                                    &(url_encode(&fid)),
+                                    "/upload",
+                                ),
                                 &form,
                             )
                             .await
@@ -1563,29 +1477,23 @@ fn interactive_search_modal(app: AppState) -> AnyView {
         if let Some(t) = app.isearch_target.get() {
             loading.set(true);
             results.set(Vec::new());
-            let id = t.item_id.clone();
-            let query = t.query.clone();
-            let node_id = t.node_id.clone();
-            spawn_local(async move {
-                let payload = json!({ "query": query, "node_id": node_id });
-                let res = api_post(
-                    &format!("/api/v1/library/{}/search", url_encode(&id)),
-                    payload,
-                )
-                .await;
-                loading.set(false);
-                match res {
-                    Ok(v) => {
-                        let list = if let Some(arr) = v.as_array() {
-                            arr.clone()
-                        } else {
-                            arr_field(&v, &["results", "candidates", "releases"]).to_vec()
-                        };
-                        results.set(list);
-                    }
-                    Err(e) => app.toast("danger", format!("Search failed: {e}")),
-                }
-            });
+            let payload = json!({ "query": t.query, "node_id": t.node_id });
+            spawn_req_cb(
+                app,
+                "POST",
+                crate::api::fmt_wrap("/api/v1/library/", &(url_encode(&t.item_id)), "/search"),
+                Some(payload),
+                Some(loading),
+                "Search failed",
+                Box::new(move |v| {
+                    let list = if let Some(arr) = v.as_array() {
+                        arr.clone()
+                    } else {
+                        arr_field(&v, &["results", "candidates", "releases"]).to_vec()
+                    };
+                    let _ = results.try_set(list);
+                }),
+            );
         }
     });
 
@@ -1604,7 +1512,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                 ]
                 .into_iter()
                 .map(|(m, lbl)| {
-                    sk::btn_dyn(
+                    dom::btn_dyn(
                         move || {
                             if filter_mode.get() == m {
                                 "chip active"
@@ -1623,7 +1531,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                     k::div("chip-bar", chips),
                     k::show_if(
                         Box::new(move || loading.get()),
-                        Box::new(|| sk::el_s("skeleton", "height:140px;", vec![])),
+                        Box::new(|| dom::el("skeleton h-140", vec![])),
                     ),
                     k::show_if(
                         Box::new(move || !loading.get()),
@@ -1671,20 +1579,12 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                         );
                                         let id_g = item_id.get_value();
                                         let cand = r;
-                                        let mut rel_kids = vec![sk::div_ts(
-                                            "sensitive-text",
-                                            "font-weight:600;",
-                                            r_title,
-                                        )];
+                                        let mut rel_kids = vec![dom::div_t("sensitive-text fw-600", r_title)];
                                         if !rejs.is_empty() {
-                                            rel_kids.push(sk::div_ts(
-                                                "field-hint",
-                                                "color:var(--danger-fg);",
-                                                rejs,
-                                            ));
+                                            rel_kids.push(dom::div_t("field-hint fg-danger", rejs));
                                         }
                                         vec![
-                                            sk::status_badge(
+                                            dom::status_badge(
                                                 if approved { "ok" } else { "danger" },
                                                 if approved { "Approved" } else { "Rejected" }
                                                     .to_string(),
@@ -1692,7 +1592,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                             k::div("", rel_kids),
                                             k::span("badge", qual),
                                             k::span("mono", score.to_string()),
-                                            k::span("mono", format!("{idx} · {sz}")),
+                                            k::span("mono", crate::api::sbuf!(idx, " · ", sz)),
                                             k::btn(
                                                 if approved {
                                                     "btn xs primary"
@@ -1701,28 +1601,20 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                                 },
                                                 if approved { "Grab" } else { "Force Grab" },
                                                 Box::new(move || {
-                                                    let id_p = id_g.clone();
-                                                    let c = cand.clone();
-                                                    spawn_local(async move {
-                                                        match api_post(
-                                                            &format!(
-                                                                "/api/v1/library/{}/grab",
-                                                                url_encode(&id_p)
-                                                            ),
-                                                            json!({ "candidate": c, "force": !approved }),
-                                                        )
-                                                        .await
-                                                        {
-                                                            Ok(_) => app.toast(
+                                                    spawn_req_cb(
+                                                        app,
+                                                        "POST",
+                                                        crate::api::fmt_wrap("/api/v1/library/", &(url_encode(&id_g)), "/grab"),
+                                                        Some(json!({ "candidate": cand, "force": !approved })),
+                                                        None,
+                                                        "Grab failed",
+                                                        Box::new(move |_| {
+                                                            app.toast(
                                                                 "ok",
                                                                 "Release grabbed & queued",
-                                                            ),
-                                                            Err(e) => app.toast(
-                                                                "danger",
-                                                                format!("Grab failed: {e}"),
-                                                            ),
-                                                        }
-                                                    });
+                                                            );
+                                                        }),
+                                                    );
                                                 }),
                                             ),
                                         ]
@@ -1755,7 +1647,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                         k::div(
                             "",
                             vec![
-                                h3_el("", format!("Interactive Search — {}", target.title)),
+                                h3_el("", crate::api::fmt_pre("Interactive Search — ", &(target.title))),
                                 k::div_text(
                                     "card-sub",
                                     "Exact quality parsing, custom-format scoring & rejection reasons".to_string(),
@@ -1785,25 +1677,39 @@ fn help_assistant_modal(app: AppState) -> AnyView {
     Effect::new(move |_| {
         if app.help_ctx.get().is_some() {
             output.set(String::new());
-            spawn_local(async move {
-                if let Ok(v) = api_get("/api/v1/assistant/status").await {
-                    status.set(v);
-                }
-            });
+            spawn_req_res(
+                "GET",
+                "/api/v1/assistant/status".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let _ = status.try_set(v);
+                    }
+                }),
+            );
         }
     });
 
     let run_assistant = move |ep: &'static str, topic: String| {
         busy.set(true);
         let n = note.get_untracked();
-        spawn_local(async move {
-            let res = api_post(ep, json!({ "topic": topic, "note": n })).await;
-            busy.set(false);
-            match res {
-                Ok(v) => output.set(serde_json::to_string_pretty(&v).unwrap_or_default()),
-                Err(e) => output.set(format!("Error: {e}")),
-            }
-        });
+        spawn_req_res(
+            "POST",
+            ep.to_string(),
+            Some(json!({ "topic": topic, "note": n })),
+            Box::new(move |res| {
+                let _ = busy.try_set(false);
+                match res {
+                    Ok(v) => {
+                        let _ = output
+                            .try_set(crate::json_lite::to_string_pretty(&v).unwrap_or_default());
+                    }
+                    Err(e) => {
+                        let _ = output.try_set(crate::api::fmt_pre("Error: ", &(e)));
+                    }
+                }
+            }),
+        );
     };
 
     k::show_if(
@@ -1828,17 +1734,11 @@ fn help_assistant_modal(app: AppState) -> AnyView {
                         let txt = if st.is_null() {
                             "Checking assistant status...".to_string()
                         } else {
-                            format!("Sidecar: {backend} · ready={ready}")
+                            crate::api::sbuf!("Sidecar: ", backend, " · ready=", ready)
                         };
                         k::div_text("field-hint", txt)
                     })),
-                    sk::input_sig(
-                        "text",
-                        "",
-                        "",
-                        "Optional question or diagnostic note...",
-                        note,
-                    ),
+                    sk::input_sig("text", "", "Optional question or diagnostic note...", note),
                     k::div(
                         "flex wrap",
                         vec![
@@ -1864,16 +1764,16 @@ fn help_assistant_modal(app: AppState) -> AnyView {
                                 "btn",
                                 "Send TV Alert",
                                 Box::new(move || {
-                                    let t = topic_tv.clone();
-                                    let n = note.get_untracked();
-                                    spawn_local(async move {
-                                        let _ = api_post(
-                                            "/api/v1/tv-alerts",
-                                            json!({ "title": t, "message": n }),
-                                        )
-                                        .await;
-                                        app.toast("ok", "TV Alert sent");
-                                    });
+                                    spawn_req_res(
+                                        "POST",
+                                        "/api/v1/tv-alerts".to_string(),
+                                        Some(
+                                            json!({ "title": topic_tv, "message": note.get_untracked() }),
+                                        ),
+                                        Box::new(move |_| {
+                                            app.toast("ok", "TV Alert sent");
+                                        }),
+                                    );
                                 }),
                             ),
                         ],
@@ -1897,7 +1797,7 @@ fn help_assistant_modal(app: AppState) -> AnyView {
                         k::div(
                             "",
                             vec![
-                                h3_el("", format!("Help & AI Assistant — {topic}")),
+                                h3_el("", crate::api::fmt_pre("Help & AI Assistant — ", &(topic))),
                                 k::div_text(
                                     "card-sub",
                                     "Contextual diagnostics & remediation".to_string(),
@@ -2022,7 +1922,7 @@ fn pr_merge_modal(app: AppState) -> AnyView {
         let status_lbl = if status == "pr_merged" {
             "Merged · awaiting deploy".to_string()
         } else {
-            format!("Status: {status}")
+            crate::api::fmt_pre("Status: ", &(status))
         };
         let blast_cls = match blast_radius.as_str() {
             "high" => "badge danger",
@@ -2036,7 +1936,7 @@ fn pr_merge_modal(app: AppState) -> AnyView {
         );
         let can_merge = has_pr && status == "verified_pass" && !head_sha.is_empty();
         let high_blast = can_merge && blast_radius == "high" && pr_number > 0;
-        let expected_phrase = format!("merge #{pr_number}");
+        let expected_phrase = crate::api::fmt_pre("merge #", &(pr_number));
         let expected_for_btn = expected_phrase.clone();
         let wait_hint = if status == "pr_merged" {
             Some("PR merged; awaiting NAS build & deploy.")
@@ -2057,10 +1957,16 @@ fn pr_merge_modal(app: AppState) -> AnyView {
 
         let mut summary_badges = vec![k::span(status_badge_cls, status_lbl)];
         if !blast_radius.is_empty() {
-            summary_badges.push(k::span(blast_cls, format!("Blast: {blast_radius}")));
+            summary_badges.push(k::span(
+                blast_cls,
+                crate::api::fmt_pre("Blast: ", &(blast_radius)),
+            ));
         }
         if !ver_status.is_empty() {
-            summary_badges.push(k::span("badge mono", format!("Verifier: {ver_status}")));
+            summary_badges.push(k::span(
+                "badge mono",
+                crate::api::fmt_pre("Verifier: ", &(ver_status)),
+            ));
         }
         if let Some(url) = safe_pr_url {
             summary_badges.push(ext_link_btn(url, "Open PR"));
@@ -2074,13 +1980,13 @@ fn pr_merge_modal(app: AppState) -> AnyView {
         if !root_cause.is_empty() {
             summary_kids.push(k::div_text(
                 "field-hint",
-                format!("Root cause: {root_cause}"),
+                crate::api::fmt_pre("Root cause: ", &(root_cause)),
             ));
         }
         if !ver_summary.is_empty() {
             summary_kids.push(k::div_text(
                 "field-hint",
-                format!("Verification: {ver_summary}"),
+                crate::api::fmt_pre("Verification: ", &(ver_summary)),
             ));
         }
 
@@ -2102,8 +2008,10 @@ fn pr_merge_modal(app: AppState) -> AnyView {
                     vec![
                         k::span(
                             "field-label",
-                            format!(
-                                "High blast-radius guard — type \"{expected_phrase}\" to confirm"
+                            crate::api::fmt_wrap(
+                                "High blast-radius guard — type \"",
+                                &(expected_phrase),
+                                "\" to confirm",
                             ),
                         ),
                         input_ph_str(expected_phrase, phrase),
@@ -2122,24 +2030,19 @@ fn pr_merge_modal(app: AppState) -> AnyView {
                     Box::new(move || busy.get()),
                     "",
                     Box::new(move || {
-                        busy.set(true);
-                        let id_p = id_retry.clone();
-                        spawn_local(async move {
-                            let res = api_post(
-                                "/api/v1/assistant/incidents/retry",
-                                json!({ "id": id_p }),
-                            )
-                            .await;
-                            busy.set(false);
-                            match res {
-                                Ok(_) => {
-                                    app.pr_merge_target.set(None);
-                                    app.toast("ok", "Auto-repair queued");
-                                    app.trigger_refresh();
-                                }
-                                Err(e) => app.toast("danger", e.to_string()),
-                            }
-                        });
+                        spawn_req_cb(
+                            app,
+                            "POST",
+                            "/api/v1/assistant/incidents/retry".to_string(),
+                            Some(json!({ "id": id_retry })),
+                            Some(busy),
+                            "Auto-repair failed",
+                            Box::new(move |_| {
+                                let _ = app.pr_merge_target.try_set(None);
+                                app.toast("ok", "Auto-repair queued");
+                                app.trigger_refresh();
+                            }),
+                        );
                     }),
                 ));
             }
@@ -2154,30 +2057,28 @@ fn pr_merge_modal(app: AppState) -> AnyView {
                     }),
                     "",
                     Box::new(move || {
-                        busy.set(true);
-                        let id_p = id_merge.clone();
-                        let sha_p = sha_merge.clone();
                         let phrase_val = phrase.get_untracked().trim().to_string();
-                        spawn_local(async move {
-                            let mut body = json!({ "head_sha": sha_p });
-                            if !phrase_val.is_empty() {
-                                body["confirm_phrase"] = json!(phrase_val);
-                            }
-                            let res = api_post(
-                                &format!("/api/v1/assistant/incidents/{}/merge", url_encode(&id_p)),
-                                body,
-                            )
-                            .await;
-                            busy.set(false);
-                            match res {
-                                Ok(_) => {
-                                    app.pr_merge_target.set(None);
-                                    app.toast("ok", "PR merged");
-                                    app.trigger_refresh();
-                                }
-                                Err(e) => app.toast("danger", e.to_string()),
-                            }
-                        });
+                        let mut body = json!({ "head_sha": sha_merge });
+                        if !phrase_val.is_empty() {
+                            body["confirm_phrase"] = json!(phrase_val);
+                        }
+                        spawn_req_cb(
+                            app,
+                            "POST",
+                            crate::api::fmt_wrap(
+                                "/api/v1/assistant/incidents/",
+                                &(url_encode(&id_merge)),
+                                "/merge",
+                            ),
+                            Some(body),
+                            Some(busy),
+                            "PR merge failed",
+                            Box::new(move |_| {
+                                let _ = app.pr_merge_target.try_set(None);
+                                app.toast("ok", "PR merged");
+                                app.trigger_refresh();
+                            }),
+                        );
                     }),
                 ));
             }
@@ -2221,17 +2122,20 @@ fn unified_delete_modal(app: AppState) -> AnyView {
             ack.set(false);
             preview.set(Value::Null);
             if target.ids.len() == 1 {
-                let id = target.ids[0].clone();
-                spawn_local(async move {
-                    if let Ok(v) = api_get(&format!(
-                        "/api/v1/library/{}/delete-preview",
-                        url_encode(&id)
-                    ))
-                    .await
-                    {
-                        preview.set(v);
-                    }
-                });
+                spawn_req_res(
+                    "GET",
+                    crate::api::fmt_wrap(
+                        "/api/v1/library/",
+                        &(url_encode(&target.ids[0])),
+                        "/delete-preview",
+                    ),
+                    None,
+                    Box::new(move |res| {
+                        if let Ok(v) = res {
+                            let _ = preview.try_set(v);
+                        }
+                    }),
+                );
             }
         }
     });
@@ -2279,35 +2183,44 @@ fn unified_delete_modal(app: AppState) -> AnyView {
                         Box::new(move || !ack.get() || busy.get()),
                         "",
                         Box::new(move || {
-                            busy.set(true);
-                            let ids_c = ids.clone();
                             let df = delete_files.get_untracked();
                             let ex = add_exclusion.get_untracked();
-                            spawn_local(async move {
-                                let res = if ids_c.len() == 1 {
-                                    api_delete(&format!(
-                                        "/api/v1/library/{}?delete_files={df}&add_exclusion={ex}",
-                                        url_encode(&ids_c[0])
-                                    ))
-                                    .await
-                                } else {
-                                    api_post(
-                                        "/api/v1/library/bulk-delete",
-                                        json!({ "ids": ids_c, "delete_files": df, "add_exclusion": ex }),
-                                    )
-                                    .await
-                                };
-                                busy.set(false);
-                                match res {
-                                    Ok(_) => {
-                                        app.delete_target.set(None);
-                                        app.detail_target.set(None);
-                                        app.toast("ok", "Deleted from library");
-                                        app.trigger_refresh();
-                                    }
-                                    Err(e) => app.toast("danger", format!("Delete failed: {e}")),
-                                }
-                            });
+                            let (method, path, body) = if ids.len() == 1 {
+                                (
+                                    "DELETE",
+                                    crate::api::sbuf!(
+                                        "/api/v1/library/",
+                                        url_encode(&ids[0]),
+                                        "?delete_files=",
+                                        df,
+                                        "&add_exclusion=",
+                                        ex
+                                    ),
+                                    None,
+                                )
+                            } else {
+                                (
+                                    "POST",
+                                    "/api/v1/library/bulk-delete".to_string(),
+                                    Some(
+                                        json!({ "ids": ids, "delete_files": df, "add_exclusion": ex }),
+                                    ),
+                                )
+                            };
+                            spawn_req_cb(
+                                app,
+                                method,
+                                path,
+                                body,
+                                Some(busy),
+                                "Delete failed",
+                                Box::new(move |_| {
+                                    let _ = app.delete_target.try_set(None);
+                                    let _ = app.detail_target.try_set(None);
+                                    app.toast("ok", "Deleted from library");
+                                    app.trigger_refresh();
+                                }),
+                            );
                         }),
                     ),
                 ];
@@ -2321,8 +2234,11 @@ fn unified_delete_modal(app: AppState) -> AnyView {
                         k::div(
                             "",
                             vec![
-                                h3_el("", format!("Delete — {label}")),
-                                k::div_text("card-sub", format!("{cnt} catalog item(s) selected")),
+                                h3_el("", crate::api::fmt_pre("Delete — ", &(label))),
+                                k::div_text(
+                                    "card-sub",
+                                    crate::api::fmt_suf(&(cnt), " catalog item(s) selected"),
+                                ),
                             ],
                         ),
                         k::btn(
@@ -2345,6 +2261,8 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
     let busy = RwSignal::new(false);
     let audit_loading = RwSignal::new(false);
     let audit_matches = RwSignal::new(Vec::<Value>::new());
+    let dry_run_preview = RwSignal::new(Value::Null);
+    let dry_run_busy = RwSignal::new(false);
 
     Effect::new(move |_| {
         if let Some(target) = app.transfer_remove_target.get() {
@@ -2353,8 +2271,14 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
             audit_matches.set(Vec::new());
             audit_loading.set(true);
             let hashes = target.hashes.clone();
-            spawn_local(async move {
-                if let Ok(v) = api_get("/api/v1/guardian/audit").await {
+            spawn_req_cb(
+                app,
+                "GET",
+                "/api/v1/guardian/audit".to_string(),
+                None,
+                Some(audit_loading),
+                "",
+                Box::new(move |v| {
                     let entries = arr_field(&v, &["entries", "items", "transfers"]);
                     let matched: Vec<Value> = entries
                         .iter()
@@ -2364,11 +2288,38 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                         })
                         .cloned()
                         .collect();
-                    audit_matches.set(matched);
-                }
-                audit_loading.set(false);
-            });
+                    let _ = audit_matches.try_set(matched);
+                }),
+            );
         }
+    });
+
+    Effect::new(move |_| {
+        let pol = delete_policy.get();
+        let Some(target) = app.transfer_remove_target.get() else {
+            dry_run_preview.set(Value::Null);
+            return;
+        };
+        let hashes = target.hashes;
+        if hashes.is_empty() {
+            dry_run_preview.set(Value::Null);
+            return;
+        }
+        spawn_req_cb(
+            app,
+            "POST",
+            "/api/v1/transfers/batch".to_string(),
+            Some(json!({
+                "hashes": hashes,
+                "action": { "action": "remove", "delete_policy": pol },
+                "dry_run": true
+            })),
+            Some(dry_run_busy),
+            "",
+            Box::new(move |v| {
+                let _ = dry_run_preview.try_set(v);
+            }),
+        );
     });
 
     k::show_if(
@@ -2414,7 +2365,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                             "banner danger",
                             "alert",
                             vec![
-                                sk::status_badge("danger", format!("HnR Risk ({hnr_count})")),
+                                sk::status_badge("danger", crate::api::fmt_wrap("HnR Risk (", &(hnr_count), ")")),
                                 k::span(
                                     "",
                                     "Active Hit-and-Run obligation detected! Removing before meeting seed time/ratio may incur tracker penalties.".to_string(),
@@ -2429,7 +2380,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                             vec![
                                 sk::status_badge(
                                     "warn",
-                                    format!("Hardlinks nlink > 1 ({hardlink_files} files)"),
+                                    crate::api::fmt_wrap("Hardlinks nlink > 1 (", &(hardlink_files), " files)"),
                                 ),
                                 k::span(
                                     "",
@@ -2457,19 +2408,21 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                             } else {
                                 "info"
                             };
-                            verdict_kids.push(sk::el_s(
-                                "row",
-                                "font-size:12px;",
+                            verdict_kids.push(dom::el(
+                                "row fs-12",
                                 vec![
-                                    sk::div_ts("sensitive-text trunc", "flex:1;", nm),
-                                    sk::status_badge(tone, format!("{cls} · nlink>1: {hl}")),
+                                    dom::div_t("sensitive-text trunc f-1", nm),
+                                    dom::status_badge(
+                                        tone,
+                                        crate::api::sbuf!(cls, " · nlink>1: ", hl),
+                                    ),
                                 ],
                             ));
                             if !reason.is_empty() {
                                 verdict_kids.push(k::div_text("field-hint sensitive-text", reason));
                             }
                         }
-                        kids.push(sk::el_s("subbox stack", "gap:4px;", verdict_kids));
+                        kids.push(dom::el("subbox stack g-4", verdict_kids));
                     }
                     if hnr_count == 0 && hardlink_files == 0 && hl_torrents == 0 {
                         kids.push(k::div_text(
@@ -2477,12 +2430,50 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                             "No active HnR lock or shared hardlink (nlink > 1) conflicts reported. Default policy keeps all files on disk.".to_string(),
                         ));
                     }
-                    sk::el_s("stack", "gap:8px;", kids)
+                    let dr = dry_run_preview.get();
+                    if dry_run_busy.get() {
+                        kids.push(k::div_text(
+                            "field-hint",
+                            "Computing dry-run file impact preview...".to_string(),
+                        ));
+                    } else if !dr.is_null() {
+                        let preserved = i_field(
+                            &dr,
+                            &["hardlinks_preserved", "preserved_files", "shared_hardlinks"],
+                        )
+                        .max(0);
+                        let unshared = i_field(
+                            &dr,
+                            &[
+                                "unshared_files_to_delete",
+                                "unshared_files",
+                                "files_to_delete",
+                            ],
+                        )
+                        .max(0);
+                        let note = s_field(&dr, &["summary", "message"]).to_string();
+                        let summary_line = if !note.is_empty() {
+                            note
+                        } else {
+                            crate::api::sbuf!(
+                                "Dry-run preview: ",
+                                unshared,
+                                " unshared file(s) will be removed · ",
+                                preserved,
+                                " shared hardlink(s) preserved"
+                            )
+                        };
+                        kids.push(div_role(
+                            "banner info",
+                            "status",
+                            vec![k::span("mono fs-12", summary_line)],
+                        ));
+                    }
+                    dom::el("stack g-8", kids)
                 }));
 
-                let policy_box = sk::el_s(
-                    "subbox stack",
-                    "gap:8px;",
+                let policy_box = dom::el(
+                    "subbox stack g-8",
                     vec![
                         k::div_text("field-label", "Delete Policy".to_string()),
                         radio_row(
@@ -2491,7 +2482,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                             delete_policy,
                             vec![
                                 k::strong("Remove torrent only — keep disk files".to_string()),
-                                sk::text(" (torrent_only · default)"),
+                                dom::text(" (torrent_only · default)"),
                             ],
                         ),
                         radio_row(
@@ -2500,7 +2491,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                             delete_policy,
                             vec![
                                 k::strong("Remove torrent + unshared files".to_string()),
-                                sk::text(" (safe_hardlink — preserves nlink > 1 inodes)"),
+                                dom::text(" (safe_hardlink — preserves nlink > 1 inodes)"),
                             ],
                         ),
                     ],
@@ -2509,9 +2500,12 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                 let phase2 = check_dyn(
                     ack,
                     Box::new(move || {
-                        format!(
-                            "Phase-2 Confirm: remove {count} transfer(s) using policy '{}'",
-                            delete_policy.get()
+                        crate::api::sbuf!(
+                            "Phase-2 Confirm: remove ",
+                            count,
+                            " transfer(s) using policy '",
+                            delete_policy.get(),
+                            "'"
                         )
                     }),
                 );
@@ -2528,40 +2522,37 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                         Box::new(move || !ack.get() || busy.get() || audit_loading.get()),
                         "",
                         Box::new(move || {
-                            busy.set(true);
                             let list = hashes.clone();
+                            let cnt = list.len();
                             let pol = delete_policy.get_untracked();
-                            spawn_local(async move {
-                                let mut ok = 0usize;
-                                let mut first_err: Option<String> = None;
-                                for h in &list {
-                                    match api_post(
-                                        &format!("/api/v1/transfers/{}/control", url_encode(h)),
-                                        json!({ "action": "remove", "delete_policy": pol }),
-                                    )
-                                    .await
-                                    {
-                                        Ok(_) => ok += 1,
-                                        Err(e) => {
-                                            if first_err.is_none() {
-                                                first_err = Some(e.to_string());
-                                            }
-                                        }
-                                    }
-                                }
-                                busy.set(false);
-                                if let Some(err) = first_err {
-                                    app.toast(
-                                        "danger",
-                                        format!("Removed {ok}/{}; error: {err}", list.len()),
-                                    );
-                                } else {
+                            let pol_msg = pol.clone();
+                            spawn_req_cb(
+                                app,
+                                "POST",
+                                "/api/v1/transfers/batch".to_string(),
+                                Some(json!({
+                                    "hashes": list,
+                                    "action": { "action": "remove", "delete_policy": pol },
+                                    "dry_run": false
+                                })),
+                                Some(busy),
+                                "Remove failed",
+                                Box::new(move |_| {
                                     app.transfer_remove_target.set(None);
                                     app.escape_tick.update(|n| *n += 1);
-                                    app.toast("ok", format!("Removed {ok} transfer(s) ({pol})"));
-                                }
-                                app.trigger_refresh();
-                            });
+                                    app.toast(
+                                        "ok",
+                                        crate::api::sbuf!(
+                                            "Removed ",
+                                            cnt,
+                                            " transfer(s) (",
+                                            pol_msg,
+                                            ")"
+                                        ),
+                                    );
+                                    app.trigger_refresh();
+                                }),
+                            );
                         }),
                     ),
                 ];
@@ -2572,15 +2563,19 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                     "Remove Transfer Confirmation",
                     Box::new(move || app.transfer_remove_target.set(None)),
                     vec![
-                        sk::el_s(
-                            "",
-                            "min-width:0;",
+                        dom::el(
+                            "mw-0",
                             vec![
-                                h3_el("sensitive-text trunc", format!("Remove Transfer — {label}")),
+                                h3_el(
+                                    "sensitive-text trunc",
+                                    crate::api::fmt_pre("Remove Transfer — ", &(label)),
+                                ),
                                 k::div_text(
                                     "card-sub sensitive-text",
-                                    format!(
-                                        "{count} transfer(s) · {tracker}{}",
+                                    crate::api::sbuf!(
+                                        count,
+                                        " transfer(s) · ",
+                                        tracker,
                                         if is_private {
                                             " · Private Tracker"
                                         } else {

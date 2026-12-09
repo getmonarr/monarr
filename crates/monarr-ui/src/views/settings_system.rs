@@ -1,14 +1,11 @@
 use crate::api::{
     api_get, api_patch, api_post, arr_field, b_field, copy_to_clipboard, f_field, fmt_bytes,
-    i_field, s_field, short_iso_time, url_encode, window,
+    fmt_fixed1, i_field, s_field, short_iso_time, url_encode, window,
 };
-use crate::components::icons::IconKind;
-use crate::components::modals::ui_kit as k;
+use crate::components::dom::{self as d, IconKind};
+use crate::json_lite::{json, Value};
 use crate::state::AppState;
-use crate::views::schedule::kit as sk;
-use crate::views::settings_setup::set_kit as hk;
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
 
 #[derive(Clone, Copy)]
@@ -29,17 +26,17 @@ struct CfgForm {
 impl CfgForm {
     fn new() -> Self {
         Self {
-            lock_mutations: hk::sig_bool(false),
-            guardian_dry_run: hk::sig_bool(true),
-            disable_qbt_limits: hk::sig_bool(false),
-            torznab_proxy: hk::sig_bool(false),
-            assistant_url: hk::sig_str(""),
-            tv_gateway_url: hk::sig_str(""),
-            import_mode: hk::sig_str("hardlink_or_copy"),
-            preserve_hardlinks: hk::sig_bool(true),
-            sidecar_read: hk::sig_bool(true),
-            sidecar_write: hk::sig_bool(false),
-            dirty: hk::sig_bool(false),
+            lock_mutations: d::sig_bool(false),
+            guardian_dry_run: d::sig_bool(true),
+            disable_qbt_limits: d::sig_bool(false),
+            torznab_proxy: d::sig_bool(false),
+            assistant_url: d::sig_str(""),
+            tv_gateway_url: d::sig_str(""),
+            import_mode: d::sig_str("hardlink_or_copy"),
+            preserve_hardlinks: d::sig_bool(true),
+            sidecar_read: d::sig_bool(true),
+            sidecar_write: d::sig_bool(false),
+            dirty: d::sig_bool(false),
         }
     }
 
@@ -87,7 +84,7 @@ fn fmt_uptime(secs: i64) -> String {
     let d = secs / 86_400;
     let h = (secs % 86_400) / 3600;
     let m = (secs % 3600) / 60;
-    format!("{d}d {h}h {m}m")
+    crate::api::sbuf!(d, "d ", h, "h ", m, "m")
 }
 
 fn validate_optional_url(label: &str, raw: &str) -> Result<Value, String> {
@@ -99,10 +96,13 @@ fn validate_optional_url(label: &str, raw: &str) -> Result<Value, String> {
     let rest = lower
         .strip_prefix("http://")
         .or_else(|| lower.strip_prefix("https://"))
-        .ok_or_else(|| format!("{label} must start with http:// or https://"))?;
+        .ok_or_else(|| crate::api::fmt_suf(&(label), " must start with http:// or https://"))?;
     let host = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
     if host.is_empty() {
-        return Err(format!("{label} must include a hostname or IP"));
+        return Err(crate::api::fmt_suf(
+            &(label),
+            " must include a hostname or IP",
+        ));
     }
     Ok(json!(t))
 }
@@ -121,12 +121,12 @@ fn mcp_url_for(cfg: &Value) -> String {
     } else {
         raw_path
     };
-    format!("{origin}{http_path}")
+    crate::api::sbuf!(origin, http_path)
 }
 
 fn mcp_snippet(tab: &str, mcp_url: &str) -> String {
     match tab {
-        "json" => serde_json::to_string_pretty(&json!({
+        "json" => crate::json_lite::to_string_pretty(&json!({
             "mcpServers": {
                 "monarr": {
                     "url": mcp_url,
@@ -137,9 +137,7 @@ fn mcp_snippet(tab: &str, mcp_url: &str) -> String {
             }
         }))
         .unwrap_or_default(),
-        "curl" => format!(
-            "curl -sS -X POST \"{mcp_url}\" \\\n  -H \"Content-Type: application/json\" \\\n  -H \"Authorization: Bearer <YOUR_MCP_TOKEN>\" \\\n  -d '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}'"
-        ),
+        "curl" => crate::api::fmt_wrap("curl -sS -X POST \"", &(mcp_url), "\" \\\n  -H \"Content-Type: application/json\" \\\n  -H \"Authorization: Bearer <YOUR_MCP_TOKEN>\" \\\n  -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'"),
         _ => mcp_url.to_string(),
     }
 }
@@ -162,7 +160,7 @@ fn outcome_tone(outcome: &str) -> &'static str {
 }
 
 fn cfg_checkbox(label: &'static str, sig: RwSignal<bool>, dirty: RwSignal<bool>) -> AnyView {
-    hk::check_ex(
+    d::check_ex(
         label,
         Box::new(move || sig.get()),
         Box::new(|| false),
@@ -180,14 +178,13 @@ fn cfg_url_field(
     sig: RwSignal<String>,
     dirty: RwSignal<bool>,
 ) -> AnyView {
-    k::div(
+    d::el(
         "field",
         vec![
-            hk::label_for(id, label.to_string()),
-            hk::input_ex(hk::InputCfg {
+            d::label_for(id, label.to_string()),
+            d::input_ex(d::InputCfg {
                 id,
                 cls: "input-sm",
-                style: "",
                 min: "",
                 step: "",
                 ty: Box::new(|| "url"),
@@ -214,12 +211,12 @@ fn render_health_kpis(tel: &Value) -> AnyView {
     let uptime_detail = if started.is_empty() {
         "Daemon uptime".to_string()
     } else {
-        format!("Since {started}")
+        crate::api::fmt_pre("Since ", &(started))
     };
 
     let rss_opt = tel.get("process_rss_bytes").and_then(Value::as_u64);
     let rss_val = match rss_opt {
-        Some(b) => format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0)),
+        Some(b) => crate::api::fmt_suf(&(fmt_fixed1(b as f64 / (1024.0 * 1024.0))), " MiB"),
         None if loaded => "Unavailable".to_string(),
         None => "—".to_string(),
     };
@@ -239,7 +236,16 @@ fn render_health_kpis(tel: &Value) -> AnyView {
         "—".to_string()
     };
     let http_detail = if loaded {
-        format!("{in_flight} active · {s4xx} 4xx · {s5xx} 5xx · {slow} >1s")
+        crate::api::sbuf!(
+            in_flight,
+            " active · ",
+            s4xx,
+            " 4xx · ",
+            s5xx,
+            " 5xx · ",
+            slow,
+            " >1s"
+        )
     } else {
         "Loading HTTP metrics...".to_string()
     };
@@ -264,18 +270,27 @@ fn render_health_kpis(tel: &Value) -> AnyView {
     let ws_detail = if !loaded {
         "Loading WebSocket streams...".to_string()
     } else if ws_err > 0 {
-        format!("{ws_ev} events · {ws_gl} globe · {ws_tot} total · {ws_err} err")
+        crate::api::sbuf!(
+            ws_ev,
+            " events · ",
+            ws_gl,
+            " globe · ",
+            ws_tot,
+            " total · ",
+            ws_err,
+            " err"
+        )
     } else {
-        format!("{ws_ev} events · {ws_gl} globe · {ws_tot} total")
+        crate::api::sbuf!(ws_ev, " events · ", ws_gl, " globe · ", ws_tot, " total")
     };
 
-    k::div(
+    d::el(
         "kpi-grid",
         vec![
-            sk::kpi_card("Runtime Uptime", uptime, uptime_detail),
-            sk::kpi_card("Memory RSS", rss_val, rss_detail),
-            hk::kpi_tone("HTTP Traffic & Errors", http_val, http_detail, http_tone),
-            sk::kpi_card("Live WebSockets", ws_val, ws_detail),
+            d::kpi_card("Runtime Uptime", uptime, uptime_detail),
+            d::kpi_card("Memory RSS", rss_val, rss_detail),
+            d::kpi_tone("HTTP Traffic & Errors", http_val, http_detail, http_tone),
+            d::kpi_card("Live WebSockets", ws_val, ws_detail),
         ],
     )
 }
@@ -283,14 +298,14 @@ fn render_health_kpis(tel: &Value) -> AnyView {
 fn render_mcp_card(
     app: AppState,
     cfg: RwSignal<Value>,
-    mcp_tab: RwSignal<&'static str>,
+    mcp_tab: RwSignal<String>,
     mcp_audit: RwSignal<Vec<Value>>,
     audit_unavail: RwSignal<bool>,
 ) -> AnyView {
-    let head = sk::card_head(
+    let head = d::card_head(
         "MCP Control Plane",
         "Model Context Protocol bridge, security guardrails & recent tool audit log",
-        vec![k::dyn_v(Box::new(move || {
+        vec![d::dyn_v_boxed(Box::new(move || {
             let c = cfg.get();
             let mcp_cfg = c.get("mcp").unwrap_or(&Value::Null);
             let web_cfg = c.get("web").unwrap_or(&Value::Null);
@@ -304,15 +319,15 @@ fn render_mcp_card(
             let enable_http = b_field(mcp_cfg, &["enable_http"])
                 && (web_cfg.is_null() || b_field(web_cfg, &["enable_mcp_http"]));
             let enable_stdio = b_field(mcp_cfg, &["enable_stdio"]);
-            k::div(
+            d::el(
                 "flex wrap",
                 vec![
-                    sk::status_badge(badge_tone, badge_lbl),
-                    sk::status_badge(
+                    d::status_badge(badge_tone, badge_lbl),
+                    d::status_badge(
                         if enable_http { "ok" } else { "info" },
                         if enable_http { "HTTP On" } else { "HTTP Off" }.to_string(),
                     ),
-                    sk::status_badge(
+                    d::status_badge(
                         if enable_stdio { "ok" } else { "info" },
                         if enable_stdio {
                             "Stdio On"
@@ -326,7 +341,7 @@ fn render_mcp_card(
         }))],
     );
 
-    let guardrails = k::dyn_v(Box::new(move || {
+    let guardrails = d::dyn_v_boxed(Box::new(move || {
         let c = cfg.get();
         let mcp_cfg = c.get("mcp").unwrap_or(&Value::Null);
         let read_only = b_field(mcp_cfg, &["read_only"]);
@@ -348,21 +363,20 @@ fn render_mcp_card(
             .map(ToString::to_string)
             .collect();
         let toolsets_badge = if toolsets.is_empty() {
-            k::span("badge info", "Toolsets: All Active".to_string())
+            d::span_t("badge info", "Toolsets: All Active".to_string())
         } else {
             let joined = toolsets.join(", ");
             let cnt = toolsets.len();
-            hk::span_ex(
+            d::span_t_title(
                 "badge accent",
-                "",
                 joined,
-                format!("Toolsets: {cnt} scoped"),
+                crate::api::fmt_wrap("Toolsets: ", &(cnt), " scoped"),
             )
         };
-        k::div(
+        d::el(
             "flex wrap",
             vec![
-                hk::badge_icon(
+                d::badge_icon(
                     if read_only { "ok" } else { "warn" },
                     if read_only {
                         "Read-Only (Fail-Closed)"
@@ -376,7 +390,7 @@ fn render_mcp_card(
                         IconKind::Sliders
                     },
                 ),
-                hk::badge_icon(
+                d::badge_icon(
                     if confirm_req { "ok" } else { "warn" },
                     if confirm_req {
                         "Destructive Confirm Required"
@@ -386,7 +400,7 @@ fn render_mcp_card(
                     .to_string(),
                     IconKind::Shield,
                 ),
-                sk::status_badge(
+                d::status_badge(
                     if fence_untrusted { "ok" } else { "warn" },
                     if fence_untrusted {
                         "Untrusted Data Fencing"
@@ -395,7 +409,7 @@ fn render_mcp_card(
                     }
                     .to_string(),
                 ),
-                sk::status_badge(
+                d::status_badge(
                     if has_mcp_tok { "accent" } else { "info" },
                     if has_mcp_tok {
                         "Auth: Dedicated MCP Token"
@@ -409,29 +423,30 @@ fn render_mcp_card(
         )
     }));
 
-    let snippets = k::div(
+    let snippets = d::el(
         "subbox stack",
         vec![
-            k::div(
+            d::el(
                 "row",
                 vec![
-                    hk::div_role(
+                    d::el_role(
                         "segmented",
-                        "",
                         "tablist",
-                        "MCP Quick-Connect Snippets",
+                        "MCP Quick-Connect Snippets".to_string(),
+                        false,
                         vec![
-                            hk::tab_btn(mcp_tab, "endpoint", "Endpoint URL"),
-                            hk::tab_btn(mcp_tab, "json", "Claude / Cursor / AGY JSON"),
-                            hk::tab_btn(mcp_tab, "curl", "curl Probe"),
+                            d::tab_btn(mcp_tab, "endpoint", "Endpoint URL"),
+                            d::tab_btn(mcp_tab, "json", "Claude / Cursor / AGY JSON"),
+                            d::tab_btn(mcp_tab, "curl", "curl Probe"),
                         ],
                     ),
-                    k::btn(
+                    d::btn_boxed(
                         "btn sm primary",
-                        "Copy Snippet",
+                        "Copy Snippet".to_string(),
+                        false,
                         Box::new(move || {
                             let snippet = mcp_snippet(
-                                mcp_tab.get_untracked(),
+                                mcp_tab.get_untracked().as_str(),
                                 &mcp_url_for(&cfg.get_untracked()),
                             );
                             copy_to_clipboard(app, snippet, "Copied MCP quick-connect snippet");
@@ -439,32 +454,34 @@ fn render_mcp_card(
                     ),
                 ],
             ),
-            hk::pre_dyn(
-                "code-block",
-                "max-height:var(--scroll-xs);",
-                Box::new(move || mcp_snippet(mcp_tab.get(), &mcp_url_for(&cfg.get()))),
+            d::pre_dyn(
+                "code-block scroll-xs",
+                Box::new(move || mcp_snippet(mcp_tab.get().as_str(), &mcp_url_for(&cfg.get()))),
             ),
-            k::div(
+            d::el(
                 "field-hint",
                 vec![
-                    sk::text("Never embed live tokens in shared configs — replace "),
-                    k::span("mono", "<YOUR_MCP_TOKEN>".to_string()),
-                    sk::text(" with your configured MCP or Web bearer token."),
+                    d::text("Never embed live tokens in shared configs — replace "),
+                    d::span_t("mono", "<YOUR_MCP_TOKEN>".to_string()),
+                    d::text(" with your configured MCP or Web bearer token."),
                 ],
             ),
         ],
     );
 
-    let audit_log = k::dyn_v(Box::new(move || {
+    let audit_log = d::dyn_v_boxed(Box::new(move || {
         let audit_rows = mcp_audit.get();
         let is_unavail = audit_unavail.get();
         let count_badge = if is_unavail {
-            k::span("badge", "Audit endpoint unavailable".to_string())
+            d::span_t("badge", "Audit endpoint unavailable".to_string())
         } else {
-            k::span("badge mono", format!("{} entries", audit_rows.len()))
+            d::span_t(
+                "badge mono",
+                crate::api::fmt_suf(&(audit_rows.len()), " entries"),
+            )
         };
         let body = if audit_rows.is_empty() {
-            sk::empty_state(
+            d::empty_state(
                 if is_unavail {
                     "MCP audit log unavailable"
                 } else {
@@ -489,50 +506,36 @@ fn render_mcp_card(
                     let detail = s_field(&r, &["detail"]).to_string();
                     let detail_title = detail.clone();
                     let tone = outcome_tone(&outcome);
-                    let mut mode_kids = vec![sk::status_badge(
+                    let mut mode_kids = vec![d::status_badge(
                         if dry_run { "info" } else { "warn" },
                         if dry_run { "Dry-Run" } else { "Live" }.to_string(),
                     )];
                     if confirmed {
-                        mode_kids.push(k::span("badge ok", "Confirmed".to_string()));
+                        mode_kids.push(d::span_t("badge ok", "Confirmed".to_string()));
                     }
-                    hk::tr_s(
-                        "",
-                        vec![
-                            hk::td_t_ex("mono nowrap", "", String::new(), ts),
-                            hk::td_t_ex("mono", "", String::new(), tool),
-                            hk::td_t_ex("", "", String::new(), action),
-                            hk::td_ex(
-                                "",
-                                "",
-                                String::new(),
-                                vec![sk::el_s("flex wrap", "gap:4px;", mode_kids)],
-                            ),
-                            hk::td_ex("", "", String::new(), vec![sk::status_badge(tone, outcome)]),
-                            hk::td_t_ex(
-                                "trunc sensitive-text",
-                                "max-width:280px;",
-                                detail_title,
-                                detail,
-                            ),
-                        ],
-                    )
+                    d::tr_cells(vec![
+                        d::td_t("mono nowrap", ts),
+                        d::td_t("mono", tool),
+                        d::td_t("", action),
+                        d::td_v("", d::el("flex wrap g-4", mode_kids)),
+                        d::td_v("", d::status_badge(tone, outcome)),
+                        d::td_t_title("trunc sensitive-text maxw-280", detail_title, detail),
+                    ])
                 })
                 .collect();
-            hk::table_raw(
+            d::table_wrap(
                 &["Time", "Tool", "Action", "Mode", "Outcome", "Detail"],
-                "max-height:var(--scroll-sm);",
+                "scroll-sm",
                 rows,
             )
         };
-        sk::el_s(
-            "stack",
-            "gap:8px;",
+        d::el(
+            "stack g-8",
             vec![
-                k::div(
+                d::el(
                     "row",
                     vec![
-                        sk::strong_s("font-size:13px;", "Recent MCP Audit Log".to_string()),
+                        d::strong_cls("fs-13", "Recent MCP Audit Log".to_string()),
                         count_badge,
                     ],
                 ),
@@ -541,7 +544,7 @@ fn render_mcp_card(
         )
     }));
 
-    k::div("card", vec![head, guardrails, snippets, audit_log])
+    d::el("card", vec![head, guardrails, snippets, audit_log])
 }
 
 fn render_config_editor_card(
@@ -610,16 +613,17 @@ fn render_config_editor_card(
         });
     };
 
-    let head = sk::card_head(
+    let head = d::card_head(
         "Live Runtime Configuration",
         "Structured policy-checked settings persisted via PATCH /api/v1/config",
         vec![
-            k::show_if(
+            d::show_if_boxed(
                 Box::new(move || form.dirty.get()),
                 Box::new(move || {
-                    k::btn(
+                    d::btn_boxed(
                         "btn sm",
-                        "Discard",
+                        "Discard".to_string(),
+                        false,
                         Box::new(move || {
                             form.hydrate(&cfg.get_untracked());
                             cfg_error.set(None);
@@ -627,7 +631,7 @@ fn render_config_editor_card(
                     )
                 }),
             ),
-            hk::btn_busy_dis(
+            d::btn_busy_dis(
                 "btn sm primary",
                 "Save Configuration",
                 "Saving...",
@@ -638,26 +642,26 @@ fn render_config_editor_card(
         ],
     );
 
-    let lock_banner = k::dyn_v(Box::new(move || {
+    let lock_banner = d::dyn_v_boxed(Box::new(move || {
         let locked = cfg
             .get()
             .pointer("/general/lock_runtime_mutations")
             .and_then(Value::as_bool)
             == Some(true);
         if !locked {
-            return sk::empty();
+            return d::empty();
         }
-        k::div(
+        d::el(
             "banner warn",
-            vec![sk::span_kids(
+            vec![d::span_kids(
                 "flex",
                 vec![
-                    sk::icon(IconKind::Lock, 15),
-                    sk::span_kids(
+                    d::icon(IconKind::Lock, 15),
+                    d::span_kids(
                         "",
                         vec![
-                            k::strong("Runtime mutations are locked".to_string()),
-                            sk::text(" — server policy rejects PATCH /api/v1/config until unlocked in monarr.toml."),
+                            d::strong_t("Runtime mutations are locked".to_string()),
+                            d::text(" — server policy rejects PATCH /api/v1/config until unlocked in monarr.toml."),
                         ],
                     ),
                 ],
@@ -665,28 +669,33 @@ fn render_config_editor_card(
         )
     }));
 
-    let err_banner = k::show_if(
+    let err_banner = d::show_if_boxed(
         Box::new(move || cfg_error.get().is_some()),
         Box::new(move || {
-            hk::div_role(
+            d::el_role(
                 "banner danger",
-                "",
                 "alert",
-                "",
+                String::new(),
+                false,
                 vec![
-                    k::dyn_v(Box::new(move || {
-                        k::span("", cfg_error.get().unwrap_or_default())
+                    d::dyn_v_boxed(Box::new(move || {
+                        d::span_t("", cfg_error.get().unwrap_or_default())
                     })),
-                    k::btn("btn xs", "Dismiss", Box::new(move || cfg_error.set(None))),
+                    d::btn_boxed(
+                        "btn xs",
+                        "Dismiss".to_string(),
+                        false,
+                        Box::new(move || cfg_error.set(None)),
+                    ),
                 ],
             )
         }),
     );
 
-    let col_safety = k::div(
+    let col_safety = d::el(
         "subbox stack",
         vec![
-            sk::strong_s("font-size:13px;", "Safety & Guardrails".to_string()),
+            d::strong_cls("fs-13", "Safety & Guardrails".to_string()),
             cfg_checkbox(
                 "Lock runtime mutations (shadow mode)",
                 form.lock_mutations,
@@ -697,19 +706,19 @@ fn render_config_editor_card(
                 form.guardian_dry_run,
                 form.dirty,
             ),
-            k::dyn_v(Box::new(move || {
+            d::dyn_v_boxed(Box::new(move || {
                 let hard_lock = cfg
                     .get()
                     .pointer("/guardian/lock_dry_run")
                     .and_then(Value::as_bool)
                     == Some(true);
                 if hard_lock {
-                    k::div_text(
+                    d::div_t(
                         "field-hint",
                         "guardian.lock_dry_run is active in monarr.toml.".to_string(),
                     )
                 } else {
-                    sk::empty()
+                    d::empty()
                 }
             })),
             cfg_checkbox(
@@ -720,10 +729,10 @@ fn render_config_editor_card(
         ],
     );
 
-    let col_web = k::div(
+    let col_web = d::el(
         "subbox stack",
         vec![
-            sk::strong_s("font-size:13px;", "Web & Integrations".to_string()),
+            d::strong_cls("fs-13", "Web & Integrations".to_string()),
             cfg_checkbox(
                 "Enable Torznab proxy (/torznab)",
                 form.torznab_proxy,
@@ -746,15 +755,15 @@ fn render_config_editor_card(
         ],
     );
 
-    let col_storage = k::div(
+    let col_storage = d::el(
         "subbox stack",
         vec![
-            sk::strong_s("font-size:13px;", "Storage & Media".to_string()),
-            k::div(
+            d::strong_cls("fs-13", "Storage & Media".to_string()),
+            d::el(
                 "field",
                 vec![
-                    hk::label_for("cfg-import-mode", "Import Mode".to_string()),
-                    hk::select_ex(
+                    d::label_for("cfg-import-mode", "Import Mode".to_string()),
+                    d::select_ex(
                         "cfg-import-mode",
                         "input-sm",
                         "",
@@ -797,34 +806,32 @@ fn render_config_editor_card(
         ],
     );
 
-    let raw_cfg = k::dyn_v(Box::new(move || {
+    let raw_cfg = d::dyn_v_boxed(Box::new(move || {
         let c = cfg.get();
         if c.is_null() {
-            return sk::empty();
+            return d::empty();
         }
-        let pretty = serde_json::to_string_pretty(&c).unwrap_or_default();
+        let pretty = crate::json_lite::to_string_pretty(&c).unwrap_or_default();
         let pretty_copy = pretty.clone();
-        hk::details_box(
+        d::details_box(
             "debug-raw",
             "",
-            "",
-            "",
-            "Full Effective Configuration (Redacted JSON)".to_string(),
-            vec![sk::el_s(
-                "stack",
-                "margin-top:8px;",
+            d::text("Full Effective Configuration (Redacted JSON)"),
+            vec![d::el(
+                "stack mt-8",
                 vec![
-                    k::div(
+                    d::el(
                         "row",
                         vec![
-                            k::span(
+                            d::span_t(
                                 "field-hint",
                                 "All SecretString credentials are automatically redacted."
                                     .to_string(),
                             ),
-                            k::btn(
+                            d::btn_boxed(
                                 "btn xs",
-                                "Copy JSON",
+                                "Copy JSON".to_string(),
+                                false,
                                 Box::new(move || {
                                     copy_to_clipboard(
                                         app,
@@ -835,9 +842,8 @@ fn render_config_editor_card(
                             ),
                         ],
                     ),
-                    hk::pre_dyn(
-                        "code-block sensitive-text",
-                        "max-height:var(--scroll-md);",
+                    d::pre_dyn(
+                        "code-block sensitive-text scroll-md",
                         Box::new(move || pretty.clone()),
                     ),
                 ],
@@ -845,34 +851,33 @@ fn render_config_editor_card(
         )
     }));
 
-    k::div(
+    d::el(
         "card",
         vec![
             head,
             lock_banner,
             err_banner,
-            k::div("three-col", vec![col_safety, col_web, col_storage]),
+            d::el("three-col", vec![col_safety, col_web, col_storage]),
             raw_cfg,
         ],
     )
 }
 
 fn render_routes_card(tel: RwSignal<Value>, route_filter: RwSignal<String>) -> AnyView {
-    k::div(
+    d::el(
         "card",
         vec![
-            sk::card_head(
+            d::card_head(
                 "Route Performance & Latency",
                 "Top normalized HTTP routes sorted by peak latency (>=500ms or 5xx highlighted)",
-                vec![sk::input_sig(
+                vec![d::input_sig(
                     "search",
-                    "input-sm",
-                    "min-width:190px;",
+                    "input-sm mw-190",
                     "Filter routes...",
                     route_filter,
                 )],
             ),
-            k::dyn_v(Box::new(move || {
+            d::dyn_v_boxed(Box::new(move || {
                 let t = tel.get();
                 let q = route_filter.get().trim().to_ascii_lowercase();
                 let filtered: Vec<Value> = arr_field(&t, &["routes"])
@@ -892,7 +897,7 @@ fn render_routes_card(tel: RwSignal<Value>, route_filter: RwSignal<String>) -> A
                     .count();
 
                 if filtered.is_empty() {
-                    return sk::empty_state(
+                    return d::empty_state(
                         if t.is_null() {
                             "Loading route telemetry..."
                         } else {
@@ -902,15 +907,21 @@ fn render_routes_card(tel: RwSignal<Value>, route_filter: RwSignal<String>) -> A
                     );
                 }
 
-                let mut badges = vec![k::span("badge mono", format!("{} routes", filtered.len()))];
+                let mut badges = vec![d::span_t(
+                    "badge mono",
+                    crate::api::fmt_suf(&(filtered.len()), " routes"),
+                )];
                 if slow_cnt > 0 {
-                    badges.push(sk::status_badge(
+                    badges.push(d::status_badge(
                         "warn",
-                        format!("{slow_cnt} slow (>=500ms)"),
+                        crate::api::fmt_suf(&(slow_cnt), " slow (>=500ms)"),
                     ));
                 }
                 if err5_cnt > 0 {
-                    badges.push(sk::status_badge("danger", format!("{err5_cnt} with 5xx")));
+                    badges.push(d::status_badge(
+                        "danger",
+                        crate::api::fmt_suf(&(err5_cnt), " with 5xx"),
+                    ));
                 }
 
                 let rows: Vec<AnyView> = filtered
@@ -924,47 +935,47 @@ fn render_routes_card(tel: RwSignal<Value>, route_filter: RwSignal<String>) -> A
                         let e5 = i_field(&r, &["errors_5xx"]);
                         let is_5xx = e5 > 0;
                         let is_slow = max_ms >= 500;
-                        let row_style = if is_5xx {
-                            "background:var(--danger-bg);"
+                        let row_cls = if is_5xx {
+                            "bg-danger"
                         } else if is_slow {
-                            "background:var(--warn-bg);"
+                            "bg-warn"
                         } else {
                             ""
                         };
                         let route_title = route.clone();
                         let max_cell = if max_ms >= 1000 {
-                            k::span("badge danger mono", format!("{max_ms} ms"))
+                            d::span_t("badge danger mono", crate::api::fmt_suf(&(max_ms), " ms"))
                         } else if is_slow {
-                            k::span("badge warn mono", format!("{max_ms} ms"))
+                            d::span_t("badge warn mono", crate::api::fmt_suf(&(max_ms), " ms"))
                         } else {
-                            k::span("", format!("{max_ms} ms"))
+                            d::span_t("", crate::api::fmt_suf(&(max_ms), " ms"))
                         };
                         let e5_cell = if is_5xx {
-                            k::span("badge danger mono", e5.to_string())
+                            d::span_t("badge danger mono", e5.to_string())
                         } else {
-                            k::span("", "0".to_string())
+                            d::span_t("", "0".to_string())
                         };
-                        hk::tr_s(
-                            row_style,
+                        d::tr_cls(
+                            row_cls,
                             vec![
-                                hk::td_t_ex("mono trunc", "max-width:200px;", route_title, route),
-                                hk::td_t_ex("mono", "", String::new(), count.to_string()),
-                                hk::td_t_ex("mono", "", String::new(), format!("{avg_ms:.1}")),
-                                hk::td_ex("mono", "", String::new(), vec![max_cell]),
-                                hk::td_t_ex("mono", "", String::new(), e4.to_string()),
-                                hk::td_ex("mono", "", String::new(), vec![e5_cell]),
+                                d::td_t_title("mono trunc maxw-200", route_title, route),
+                                d::td_t("mono", count.to_string()),
+                                d::td_t("mono", fmt_fixed1(avg_ms)),
+                                d::td_v("mono", max_cell),
+                                d::td_t("mono", e4.to_string()),
+                                d::td_v("mono", e5_cell),
                             ],
                         )
                     })
                     .collect();
 
-                k::div(
+                d::el(
                     "stack",
                     vec![
-                        k::div("flex wrap", badges),
-                        hk::table_raw(
+                        d::el("flex wrap", badges),
+                        d::table_wrap(
                             &["Route", "Reqs", "Avg ms", "Max ms", "4xx", "5xx"],
-                            "max-height:var(--scroll-lg);",
+                            "scroll-lg",
                             rows,
                         ),
                     ],
@@ -981,7 +992,7 @@ fn render_errors_panel(
     errors_unavail: RwSignal<bool>,
     busy_fp: RwSignal<Option<String>>,
 ) -> AnyView {
-    let auto_rem_chk = hk::check_ex(
+    let auto_rem_chk = d::check_ex(
         "Auto-Remediate",
         Box::new(move || {
             let err_snap = web_errors.get();
@@ -1020,15 +1031,15 @@ fn render_errors_panel(
         }),
     );
 
-    k::div(
+    d::el(
         "card",
         vec![
-            sk::card_head(
+            d::card_head(
                 "Active Site Errors",
                 "HTTP 5xx, slow routes & browser telemetry incidents",
                 vec![auto_rem_chk],
             ),
-            k::dyn_v(Box::new(move || {
+            d::dyn_v_boxed(Box::new(move || {
                 let err_snap = web_errors.get();
                 let unavail = errors_unavail.get();
                 let active_items: Vec<Value> = arr_field(&err_snap, &["items"])
@@ -1038,24 +1049,24 @@ fn render_errors_panel(
                     .collect();
 
                 if unavail && err_snap.is_null() {
-                    return sk::empty_state(
+                    return d::empty_state(
                         "Site errors endpoint unavailable",
                         "Could not query /api/v1/web/errors on this daemon.",
                     );
                 }
 
                 if active_items.is_empty() {
-                    return k::div(
+                    return d::el(
                         "banner ok",
-                        vec![sk::span_kids(
+                        vec![d::span_kids(
                             "flex",
                             vec![
-                                sk::icon(IconKind::Check, 16),
-                                sk::span_kids(
+                                d::icon(IconKind::Check, 16),
+                                d::span_kids(
                                     "",
                                     vec![
-                                        k::strong("0 active errors".to_string()),
-                                        sk::text(" — HTTP routes and UI telemetry are healthy."),
+                                        d::strong_t("0 active errors".to_string()),
+                                        d::text(" — HTTP routes and UI telemetry are healthy."),
                                     ],
                                 ),
                             ],
@@ -1063,7 +1074,7 @@ fn render_errors_panel(
                     );
                 }
 
-                k::div(
+                d::el(
                     "stack",
                     active_items
                         .into_iter()
@@ -1086,7 +1097,7 @@ fn render_errors_panel(
                             let fp_dis = fp.clone();
                             let fp_cmp = fp;
 
-                            let mut badges = vec![sk::status_badge(
+                            let mut badges = vec![d::status_badge(
                                 sev_tone,
                                 if sev.is_empty() {
                                     "error".to_string()
@@ -1095,33 +1106,33 @@ fn render_errors_panel(
                                 },
                             )];
                             if !kind.is_empty() {
-                                badges.push(k::span("badge mono", kind));
+                                badges.push(d::span_t("badge mono", kind));
                             }
                             if !route.is_empty() {
-                                badges.push(k::span("badge mono", route));
+                                badges.push(d::span_t("badge mono", route));
                             }
-                            badges.push(k::span("badge mono", format!("{cnt}x")));
+                            badges.push(d::span_t("badge mono", crate::api::fmt_suf(&(cnt), "x")));
                             if !stage.is_empty() && stage != "none" {
-                                badges.push(k::span("badge accent", stage));
+                                badges.push(d::span_t("badge accent", stage));
                             }
 
                             let mut card_kids = vec![
-                                k::div(
+                                d::el(
                                     "row",
                                     vec![
-                                        sk::el_s("flex wrap", "gap:6px;", badges),
-                                        k::span("field-hint mono", last),
+                                        d::el("flex wrap g-6", badges),
+                                        d::span_t("field-hint mono", last),
                                     ],
                                 ),
-                                sk::sensitive(msg),
+                                d::sensitive(msg),
                             ];
                             if !summary.is_empty() {
-                                card_kids.push(k::div_text("field-hint", summary));
+                                card_kids.push(d::div_t("field-hint", summary));
                             }
-                            card_kids.push(k::div(
+                            card_kids.push(d::el(
                                 "flex wrap",
                                 vec![
-                                    k::btn_dis(
+                                    d::btn_dis_fn(
                                         "btn xs primary",
                                         "Remediate",
                                         Box::new(move || {
@@ -1133,9 +1144,10 @@ fn render_errors_panel(
                                             busy_fp.set(Some(f.clone()));
                                             spawn_local(async move {
                                                 match api_post(
-                                                    &format!(
-                                                        "/api/v1/web/errors/{}/remediate",
-                                                        url_encode(&f)
+                                                    &crate::api::fmt_wrap(
+                                                        "/api/v1/web/errors/",
+                                                        &(url_encode(&f)),
+                                                        "/remediate",
                                                     ),
                                                     json!({}),
                                                 )
@@ -1151,16 +1163,18 @@ fn render_errors_panel(
                                             });
                                         }),
                                     ),
-                                    k::btn(
+                                    d::btn_boxed(
                                         "btn xs",
-                                        "Dismiss",
+                                        "Dismiss".to_string(),
+                                        false,
                                         Box::new(move || {
                                             let f = fp_dis.clone();
                                             spawn_local(async move {
                                                 match api_post(
-                                                    &format!(
-                                                        "/api/v1/web/errors/{}/dismiss",
-                                                        url_encode(&f)
+                                                    &crate::api::fmt_wrap(
+                                                        "/api/v1/web/errors/",
+                                                        &(url_encode(&f)),
+                                                        "/dismiss",
                                                     ),
                                                     json!({}),
                                                 )
@@ -1178,7 +1192,7 @@ fn render_errors_panel(
                                     ),
                                 ],
                             ));
-                            k::div("subbox stack", card_kids)
+                            d::el("subbox stack", card_kids)
                         })
                         .collect(),
                 )
@@ -1187,20 +1201,19 @@ fn render_errors_panel(
     )
 }
 
-#[component]
-pub fn SystemWorkspace() -> impl IntoView {
+pub fn system_workspace() -> AnyView {
     let app = expect_context::<AppState>();
-    let cfg = hk::sig_null();
-    let tel = hk::sig_null();
-    let web_errors = hk::sig_null();
-    let errors_unavail = hk::sig_bool(false);
-    let mcp_audit = hk::sig_vals();
-    let audit_unavail = hk::sig_bool(false);
-    let mcp_tab = RwSignal::new("endpoint");
-    let route_filter = hk::sig_str("");
-    let cfg_saving = hk::sig_bool(false);
-    let cfg_error = RwSignal::new(Option::<String>::None);
-    let busy_fp = RwSignal::new(Option::<String>::None);
+    let cfg = d::sig_null();
+    let tel = d::sig_null();
+    let web_errors = d::sig_null();
+    let errors_unavail = d::sig_bool(false);
+    let mcp_audit = d::sig_vals();
+    let audit_unavail = d::sig_bool(false);
+    let mcp_tab = d::sig_str("endpoint");
+    let route_filter = d::sig_str("");
+    let cfg_saving = d::sig_bool(false);
+    let cfg_error = d::sig_opt_str();
+    let busy_fp = d::sig_opt_str();
     let form = CfgForm::new();
 
     Effect::new(move |_| {
@@ -1232,13 +1245,13 @@ pub fn SystemWorkspace() -> impl IntoView {
         });
     });
 
-    k::div(
+    d::el(
         "page-wrap",
         vec![
-            k::dyn_v(Box::new(move || render_health_kpis(&tel.get()))),
+            d::dyn_v_boxed(Box::new(move || render_health_kpis(&tel.get()))),
             render_mcp_card(app, cfg, mcp_tab, mcp_audit, audit_unavail),
             render_config_editor_card(app, cfg, form, cfg_saving, cfg_error),
-            k::div(
+            d::el(
                 "two-col",
                 vec![
                     render_routes_card(tel, route_filter),

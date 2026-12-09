@@ -1,5 +1,5 @@
 use crate::api::{b_field, i_field, item_poster_url, s_field, schedule_date_str, strip_html_noise};
-use serde_json::Value;
+use crate::json_lite::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CalDate {
@@ -59,7 +59,13 @@ impl CalDate {
     }
 
     pub fn format_iso(self) -> String {
-        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+        crate::api::sbuf!(
+            crate::api::PadVal(&(self.year), 4),
+            "-",
+            crate::api::PadVal(&(self.month), 2),
+            "-",
+            crate::api::PadVal(&(self.day), 2)
+        )
     }
 
     /// Howard Hinnant civil-from-days / days-from-civil algorithm (days since 1970-01-01).
@@ -184,8 +190,8 @@ impl CalDate {
             0 => "Today".to_string(),
             1 => "Tomorrow".to_string(),
             -1 => "Yesterday".to_string(),
-            d if d > 1 => format!("In {d} days"),
-            d => format!("{} days ago", -d),
+            d if d > 1 => crate::api::fmt_wrap("In ", &(d), " days"),
+            d => crate::api::fmt_suf(&(-d), " days ago"),
         }
     }
 }
@@ -560,7 +566,11 @@ pub fn local_today() -> CalDate {
 #[allow(dead_code)]
 pub fn current_local_hm() -> String {
     let d = js_sys::Date::new_0();
-    format!("{:02}:{:02}", d.get_hours(), d.get_minutes())
+    crate::api::sbuf!(
+        crate::api::PadVal(&(d.get_hours()), 2),
+        ":",
+        crate::api::PadVal(&(d.get_minutes()), 2)
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -589,14 +599,22 @@ pub fn format_utc_to_local_hm(iso_utc: &str) -> Option<String> {
         if t.is_nan() {
             return None;
         }
-        Some(format!("{:02}:{:02}", d.get_hours(), d.get_minutes()))
+        Some(crate::api::sbuf!(
+            crate::api::PadVal(&(d.get_hours()), 2),
+            ":",
+            crate::api::PadVal(&(d.get_minutes()), 2)
+        ))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let hh: u8 = s[11..13].parse().ok()?;
         let mm: u8 = s[14..16].parse().ok()?;
         if hh <= 23 && mm <= 59 {
-            Some(format!("{hh:02}:{mm:02}"))
+            Some(crate::api::sbuf!(
+                crate::api::PadVal(&(hh), 2),
+                ":",
+                crate::api::PadVal(&(mm), 2)
+            ))
         } else {
             None
         }
@@ -663,7 +681,10 @@ impl CalendarEvent {
     pub fn external_links(&self) -> Vec<(&'static str, String)> {
         let mut links = Vec::new();
         if let Some(imdb) = self.imdb_id.as_deref().and_then(valid_imdb_id) {
-            links.push(("IMDb", format!("https://www.imdb.com/title/{imdb}/")));
+            links.push((
+                "IMDb",
+                crate::api::fmt_wrap("https://www.imdb.com/title/", &(imdb), "/"),
+            ));
         }
         if let Some(tmdb) = self.tmdb_id.filter(|&id| id > 0) {
             let seg = if self.kind.eq_ignore_ascii_case("movie") {
@@ -671,19 +692,25 @@ impl CalendarEvent {
             } else {
                 "tv"
             };
-            links.push(("TMDB", format!("https://www.themoviedb.org/{seg}/{tmdb}")));
+            links.push((
+                "TMDB",
+                crate::api::sbuf!("https://www.themoviedb.org/", seg, "/", tmdb),
+            ));
         }
         if let Some(tvdb) = self.tvdb_id.filter(|&id| id > 0) {
             if !self.kind.eq_ignore_ascii_case("movie") {
                 links.push((
                     "TVDB",
-                    format!("https://thetvdb.com/dereferrer/series/{tvdb}"),
+                    crate::api::fmt_pre("https://thetvdb.com/dereferrer/series/", &(tvdb)),
                 ));
             }
         }
         if let Some(tvm) = self.tvmaze_id.filter(|&id| id > 0) {
             if !self.kind.eq_ignore_ascii_case("movie") {
-                links.push(("TVMaze", format!("https://www.tvmaze.com/shows/{tvm}")));
+                links.push((
+                    "TVMaze",
+                    crate::api::fmt_pre("https://www.tvmaze.com/shows/", &(tvm)),
+                ));
             }
         }
         links
@@ -784,17 +811,7 @@ fn opt_u64(v: &Value, keys: &[&str]) -> Option<u64> {
 fn title_case_snake(raw: &str) -> String {
     raw.split('_')
         .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut chars = part.chars();
-            match chars.next() {
-                Some(first) => {
-                    let mut out = first.to_uppercase().to_string();
-                    out.push_str(&chars.as_str().to_ascii_lowercase());
-                    out
-                }
-                None => String::new(),
-            }
-        })
+        .map(crate::api::cap_first_lower_rest_ascii)
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -892,8 +909,13 @@ pub fn parse_calendar_event(v: &Value, today: CalDate, force_radar: bool) -> Cal
     let episode =
         opt_i64(v, &["episode"]).or_else(|| first_ms.and_then(|m| opt_i64(m, &["episode"])));
     let episode_code = match (season, episode) {
-        (Some(s), Some(e)) if s > 0 || e > 0 => Some(format!("S{s:02}E{e:02}")),
-        (Some(s), None) if s > 0 => Some(format!("S{s:02}")),
+        (Some(s), Some(e)) if s > 0 || e > 0 => Some(crate::api::sbuf!(
+            "S",
+            crate::api::PadVal(&(s), 2),
+            "E",
+            crate::api::PadVal(&(e), 2)
+        )),
+        (Some(s), None) if s > 0 => Some(crate::api::fmt_pre("S", &(crate::api::PadVal(&(s), 2)))),
         _ => None,
     };
 
@@ -1006,17 +1028,23 @@ pub fn parse_calendar_event(v: &Value, today: CalDate, force_radar: bool) -> Cal
         .or_else(|| first_ms.and_then(|m| opt_str(m, &["event_id"])));
     let date_key = date.map_or_else(|| "tbd".to_string(), CalDate::format_iso);
     let key = if let Some(nid) = &node_id {
-        format!("node:{nid}")
+        crate::api::fmt_pre("node:", &(nid))
     } else if let Some(eid) = &explicit_id {
-        format!("ev:{eid}")
+        crate::api::fmt_pre("ev:", &(eid))
     } else if let Some(cid) = &catalog_item_id {
-        format!("cat:{cid}:{raw_milestone}:{date_key}")
+        crate::api::sbuf!("cat:", cid, ":", raw_milestone, ":", date_key)
     } else if let Some(tid) = &title_id {
-        format!("hz:{tid}:{raw_milestone}:{date_key}")
+        crate::api::sbuf!("hz:", tid, ":", raw_milestone, ":", date_key)
     } else {
-        format!(
-            "raw:{kind}:{display_title}:{}:{date_key}",
-            episode_code.as_deref().unwrap_or("")
+        crate::api::sbuf!(
+            "raw:",
+            kind,
+            ":",
+            display_title,
+            ":",
+            episode_code.as_deref().unwrap_or(""),
+            ":",
+            date_key
         )
     };
 
@@ -1140,7 +1168,7 @@ pub fn filter_events(
     status: StatusFilter,
     query: &str,
 ) -> Vec<CalendarEvent> {
-    let q = query.trim().to_lowercase();
+    let q = query.trim().to_ascii_lowercase();
     events
         .iter()
         .filter(|ev| {
@@ -1174,21 +1202,21 @@ pub fn filter_events(
             }
 
             let date_iso = ev.date.map(CalDate::format_iso).unwrap_or_default();
-            ev.display_title.to_lowercase().contains(&q)
+            ev.display_title.to_ascii_lowercase().contains(&q)
                 || ev
                     .episode_code
                     .as_deref()
-                    .is_some_and(|c| c.to_lowercase().contains(&q))
+                    .is_some_and(|c| c.to_ascii_lowercase().contains(&q))
                 || ev
                     .episode_title
                     .as_deref()
-                    .is_some_and(|t| t.to_lowercase().contains(&q))
-                || ev.network.to_lowercase().contains(&q)
+                    .is_some_and(|t| t.to_ascii_lowercase().contains(&q))
+                || ev.network.to_ascii_lowercase().contains(&q)
                 || ev
                     .milestone_label
                     .as_deref()
-                    .is_some_and(|m| m.to_lowercase().contains(&q))
-                || ev.quality_profile.to_lowercase().contains(&q)
+                    .is_some_and(|m| m.to_ascii_lowercase().contains(&q))
+                || ev.quality_profile.to_ascii_lowercase().contains(&q)
                 || date_iso.contains(&q)
         })
         .cloned()
@@ -1205,8 +1233,8 @@ pub fn sort_day_events(events: &mut [CalendarEvent]) {
             .then_with(|| b.heat_score.cmp(&a.heat_score))
             .then_with(|| {
                 a.display_title
-                    .to_lowercase()
-                    .cmp(&b.display_title.to_lowercase())
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_title.to_ascii_lowercase())
             })
             .then_with(|| a.episode_code.cmp(&b.episode_code))
             .then_with(|| a.key.cmp(&b.key))
@@ -1263,9 +1291,17 @@ pub fn build_ics_feed(events: &[CalendarEvent]) -> String {
             continue;
         };
         let end = d.add_days(1);
-        let dtstart = format!("{:04}{:02}{:02}", d.year, d.month, d.day);
-        let dtend = format!("{:04}{:02}{:02}", end.year, end.month, end.day);
-        let uid = format!("{}@monarr.local", sanitize_ics_uid(&ev.key));
+        let dtstart = crate::api::sbuf!(
+            crate::api::PadVal(&(d.year), 4),
+            crate::api::PadVal(&(d.month), 2),
+            crate::api::PadVal(&(d.day), 2)
+        );
+        let dtend = crate::api::sbuf!(
+            crate::api::PadVal(&(end.year), 4),
+            crate::api::PadVal(&(end.month), 2),
+            crate::api::PadVal(&(end.day), 2)
+        );
+        let uid = crate::api::fmt_suf(&(sanitize_ics_uid(&ev.key)), "@monarr.local");
 
         let mut summary_raw = ev.display_title.clone();
         if let Some(code) = &ev.episode_code {
@@ -1281,15 +1317,16 @@ pub fn build_ics_feed(events: &[CalendarEvent]) -> String {
             summary_raw.push(')');
         }
 
-        let mut desc_parts: Vec<String> = vec![format!("Status: {}", ev.status.label())];
+        let mut desc_parts: Vec<String> =
+            vec![crate::api::fmt_pre("Status: ", &(ev.status.label()))];
         if let Some(hm) = &ev.local_hm {
-            desc_parts.push(format!("Time: {hm}"));
+            desc_parts.push(crate::api::fmt_pre("Time: ", &(hm)));
         }
         if !ev.network.is_empty() {
-            desc_parts.push(format!("Network: {}", ev.network));
+            desc_parts.push(crate::api::fmt_pre("Network: ", &(ev.network)));
         }
         if !ev.quality_profile.is_empty() {
-            desc_parts.push(format!("Profile: {}", ev.quality_profile));
+            desc_parts.push(crate::api::fmt_pre("Profile: ", &(ev.quality_profile)));
         }
         if !ev.overview.is_empty() {
             desc_parts.push(ev.overview.clone());
@@ -1297,11 +1334,23 @@ pub fn build_ics_feed(events: &[CalendarEvent]) -> String {
         let desc_raw = desc_parts.join("\n");
 
         out.push_str("BEGIN:VEVENT\r\n");
-        out.push_str(&format!("UID:{uid}\r\n"));
-        out.push_str(&format!("DTSTART;VALUE=DATE:{dtstart}\r\n"));
-        out.push_str(&format!("DTEND;VALUE=DATE:{dtend}\r\n"));
-        out.push_str(&format!("SUMMARY:{}\r\n", escape_ics_text(&summary_raw)));
-        out.push_str(&format!("DESCRIPTION:{}\r\n", escape_ics_text(&desc_raw)));
+        out.push_str(&crate::api::fmt_wrap("UID:", &(uid), "\r\n"));
+        out.push_str(&crate::api::fmt_wrap(
+            "DTSTART;VALUE=DATE:",
+            &(dtstart),
+            "\r\n",
+        ));
+        out.push_str(&crate::api::fmt_wrap("DTEND;VALUE=DATE:", &(dtend), "\r\n"));
+        out.push_str(&crate::api::fmt_wrap(
+            "SUMMARY:",
+            &(escape_ics_text(&summary_raw)),
+            "\r\n",
+        ));
+        out.push_str(&crate::api::fmt_wrap(
+            "DESCRIPTION:",
+            &(escape_ics_text(&desc_raw)),
+            "\r\n",
+        ));
         out.push_str("END:VEVENT\r\n");
     }
     out.push_str("END:VCALENDAR\r\n");
@@ -1311,7 +1360,7 @@ pub fn build_ics_feed(events: &[CalendarEvent]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::json_lite::json;
 
     #[test]
     fn leap_years_and_days_in_month() {

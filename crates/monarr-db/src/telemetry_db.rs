@@ -3,14 +3,15 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_core::{MonarrError, Result};
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 const TELEMETRY_DB_FILENAME: &str = "telemetry.db";
 const COALESCER_CAPACITY: usize = 256;
+const COALESCER_CTRL_CAPACITY: usize = 64;
 const COALESCER_BATCH_MAX: usize = 64;
 const COALESCER_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+const TELEMETRY_ACTOR_STACK_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum TelemetryWriteOp {
@@ -30,9 +31,14 @@ pub enum TelemetryWriteOp {
     },
 }
 
-enum CoalescerMsg {
-    Write(TelemetryWriteOp),
+struct TelemetryJob {
+    queued_at: Instant,
+    op: Box<dyn FnOnce(&mut Connection) + Send>,
+}
+
+enum TelemetryCtrlMsg {
     Flush(oneshot::Sender<Result<()>>),
+    Exec(TelemetryJob),
 }
 
 struct TelemetryManagedConn {
@@ -50,13 +56,31 @@ impl Drop for TelemetryManagedConn {
     }
 }
 
+struct TelemetryActor {
+    write_tx: Option<mpsc::Sender<TelemetryWriteOp>>,
+    ctrl_tx: Option<mpsc::Sender<TelemetryCtrlMsg>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for TelemetryActor {
+    fn drop(&mut self) {
+        self.ctrl_tx.take();
+        self.write_tx.take();
+        if let Some(handle) = self.join.take() {
+            if std::thread::current().id() != handle.thread().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 /// Isolated append-only SQLite database for high-frequency telemetry (Globe flows,
-/// indexer timings, release latency) with `EXCLUSIVE` locking, `WAL`, and a bounded
-/// coalescing batch-write actor so telemetry never contends on `monarr.db`.
+/// indexer timings, release latency) with `EXCLUSIVE` locking, `WAL`, and a dedicated
+/// single-threaded OS coalescing batch-write actor so telemetry never contends on `monarr.db`
+/// or Tokio's blocking pool.
 #[derive(Clone)]
 pub struct TelemetryDb {
-    conn: Arc<Mutex<TelemetryManagedConn>>,
-    tx: Arc<Mutex<Option<mpsc::Sender<CoalescerMsg>>>>,
+    actor: std::sync::Arc<TelemetryActor>,
 }
 
 impl TelemetryDb {
@@ -90,6 +114,8 @@ impl TelemetryDb {
     }
 
     fn configure(conn: Connection, is_file_backed: bool) -> Result<Self> {
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .map_err(|e| MonarrError::Database(format!("telemetry busy_timeout failed: {e}")))?;
         if is_file_backed {
             // Acquire EXCLUSIVE locking BEFORE entering WAL so QNAP's host sqlite3
             // never touches an exposed `-shm` file.
@@ -171,98 +197,27 @@ impl TelemetryDb {
         )
         .map_err(|e| MonarrError::Database(format!("telemetry schema init failed: {e}")))?;
 
-        let db = Self {
-            conn: Arc::new(Mutex::new(TelemetryManagedConn {
-                conn,
-                is_file_backed,
-            })),
-            tx: Arc::new(Mutex::new(None)),
-        };
-        db.ensure_coalescer_started();
-        Ok(db)
-    }
-
-    fn ensure_coalescer_started(&self) -> Option<mpsc::Sender<CoalescerMsg>> {
-        {
-            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref sender) = *guard {
-                if !sender.is_closed() {
-                    return Some(sender.clone());
-                }
-            }
-        }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return None;
-        };
-        let (tx, mut rx) = mpsc::channel::<CoalescerMsg>(COALESCER_CAPACITY);
-        let conn = Arc::clone(&self.conn);
-        handle.spawn(async move {
-            let mut batch: Vec<TelemetryWriteOp> = Vec::with_capacity(COALESCER_BATCH_MAX);
-            let mut ticker = tokio::time::interval(COALESCER_FLUSH_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    maybe = rx.recv() => {
-                        match maybe {
-                            Some(CoalescerMsg::Write(op)) => {
-                                batch.push(op);
-                                while batch.len() < COALESCER_BATCH_MAX {
-                                    match rx.try_recv() {
-                                        Ok(CoalescerMsg::Write(next)) => batch.push(next),
-                                        Ok(CoalescerMsg::Flush(ack)) => {
-                                            let res = flush_ops_blocking(&conn, std::mem::take(&mut batch)).await;
-                                            let _ = ack.send(res);
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
-                                if batch.len() >= COALESCER_BATCH_MAX {
-                                    let _ = flush_ops_blocking(&conn, std::mem::take(&mut batch)).await;
-                                }
-                            }
-                            Some(CoalescerMsg::Flush(ack)) => {
-                                let res = flush_ops_blocking(&conn, std::mem::take(&mut batch)).await;
-                                let _ = ack.send(res);
-                            }
-                            None => {
-                                if !batch.is_empty() {
-                                    let _ = flush_ops_blocking(&conn, std::mem::take(&mut batch)).await;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    _ = ticker.tick() => {
-                        if !batch.is_empty() {
-                            let _ = flush_ops_blocking(&conn, std::mem::take(&mut batch)).await;
-                        }
-                    }
-                }
-            }
-        });
-        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(tx.clone());
-        Some(tx)
+        let actor = TelemetryActor::spawn(TelemetryManagedConn {
+            conn,
+            is_file_backed,
+        })?;
+        Ok(Self {
+            actor: std::sync::Arc::new(actor),
+        })
     }
 
     pub fn enqueue(&self, op: TelemetryWriteOp) {
-        let pending = if let Some(sender) = self.ensure_coalescer_started() {
-            match sender.try_send(CoalescerMsg::Write(op)) {
-                Ok(()) => return,
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    tracing::warn!("telemetry coalescer queue full; dropping sample batch");
-                    return;
-                }
-                Err(mpsc::error::TrySendError::Closed(CoalescerMsg::Write(returned))) => returned,
-                Err(mpsc::error::TrySendError::Closed(CoalescerMsg::Flush(_))) => return,
-            }
-        } else {
-            op
+        let Some(sender) = self.actor.write_tx.as_ref() else {
+            return;
         };
-        // Fallback outside Tokio runtime or after channel close: apply synchronously.
-        let mut ops = vec![pending];
-        if let Ok(mut guard) = self.conn.lock() {
-            let _ = apply_batch(&mut guard.conn, &mut ops);
+        match sender.try_send(op) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!("telemetry coalescer queue full; dropping sample batch");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!("telemetry coalescer channel closed; dropping sample batch");
+            }
         }
     }
 
@@ -273,13 +228,14 @@ impl TelemetryDb {
     }
 
     pub async fn flush(&self) -> Result<()> {
-        if let Some(sender) = self.ensure_coalescer_started() {
-            let (ack_tx, ack_rx) = oneshot::channel();
-            if sender.send(CoalescerMsg::Flush(ack_tx)).await.is_ok() {
-                return ack_rx.await.unwrap_or_else(|_| {
-                    Err(MonarrError::Database("telemetry coalescer dropped".into()))
-                });
-            }
+        let Some(sender) = self.actor.ctrl_tx.as_ref() else {
+            return Ok(());
+        };
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if sender.send(TelemetryCtrlMsg::Flush(ack_tx)).await.is_ok() {
+            return ack_rx.await.unwrap_or_else(|_| {
+                Err(MonarrError::Database("telemetry coalescer dropped".into()))
+            });
         }
         Ok(())
     }
@@ -289,15 +245,24 @@ impl TelemetryDb {
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            let mut guard = conn
-                .lock()
-                .map_err(|_| MonarrError::Database("telemetry db mutex poisoned".into()))?;
-            f(&mut guard.conn)
-        })
-        .await
-        .map_err(|e| MonarrError::Database(format!("blocking telemetry db task failed: {e}")))?
+        let Some(sender) = self.actor.ctrl_tx.as_ref() else {
+            return Err(MonarrError::Database("telemetry db actor closed".into()));
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let job = TelemetryJob {
+            queued_at: Instant::now(),
+            op: Box::new(move |conn: &mut Connection| {
+                let res = f(conn);
+                let _ = reply_tx.send(res);
+            }),
+        };
+        sender
+            .send(TelemetryCtrlMsg::Exec(job))
+            .await
+            .map_err(|_| MonarrError::Database("telemetry db actor channel closed".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| MonarrError::Database("telemetry db actor dropped reply".into()))?
     }
 
     pub async fn prune_older_than(&self, retention_days: i64) -> Result<usize> {
@@ -344,27 +309,187 @@ impl TelemetryDb {
     }
 }
 
-async fn flush_ops_blocking(
-    conn: &Arc<Mutex<TelemetryManagedConn>>,
-    mut ops: Vec<TelemetryWriteOp>,
-) -> Result<()> {
-    if ops.is_empty() {
-        return Ok(());
+impl TelemetryActor {
+    fn spawn(mut managed: TelemetryManagedConn) -> Result<Self> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .map_err(|e| {
+                MonarrError::Database(format!("telemetry actor runtime init failed: {e}"))
+            })?;
+        let (write_tx, mut write_rx) = mpsc::channel::<TelemetryWriteOp>(COALESCER_CAPACITY);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<TelemetryCtrlMsg>(COALESCER_CTRL_CAPACITY);
+
+        let join = std::thread::Builder::new()
+            .name("monarr-telemetry-actor".to_string())
+            .stack_size(TELEMETRY_ACTOR_STACK_BYTES)
+            .spawn(move || {
+                let mut batch: Vec<TelemetryWriteOp> = Vec::with_capacity(COALESCER_BATCH_MAX);
+                let mut ticker = {
+                    let _guard = rt.enter();
+                    let mut interval = tokio::time::interval(COALESCER_FLUSH_INTERVAL);
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    interval
+                };
+                let mut ctrl_open = true;
+                let mut write_open = true;
+
+                loop {
+                    if ctrl_open {
+                        loop {
+                            match ctrl_rx.try_recv() {
+                                Ok(msg) => handle_ctrl_msg(
+                                    &mut managed,
+                                    &mut write_rx,
+                                    &mut write_open,
+                                    &mut batch,
+                                    msg,
+                                ),
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    ctrl_open = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if !ctrl_open && !write_open {
+                        break;
+                    }
+
+                    enum Wake {
+                        Ctrl(Option<TelemetryCtrlMsg>),
+                        Write(Option<TelemetryWriteOp>),
+                        Tick,
+                    }
+
+                    let wake = rt.block_on(async {
+                        tokio::select! {
+                            biased;
+                            msg = ctrl_rx.recv(), if ctrl_open => Wake::Ctrl(msg),
+                            op = write_rx.recv(), if write_open => Wake::Write(op),
+                            _ = ticker.tick(), if !batch.is_empty() => Wake::Tick,
+                        }
+                    });
+
+                    match wake {
+                        Wake::Ctrl(Some(msg)) => handle_ctrl_msg(
+                            &mut managed,
+                            &mut write_rx,
+                            &mut write_open,
+                            &mut batch,
+                            msg,
+                        ),
+                        Wake::Ctrl(None) => {
+                            ctrl_open = false;
+                        }
+                        Wake::Write(Some(op)) => {
+                            batch.push(op);
+                            while batch.len() < COALESCER_BATCH_MAX {
+                                match write_rx.try_recv() {
+                                    Ok(next) => batch.push(next),
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        write_open = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if batch.len() >= COALESCER_BATCH_MAX {
+                                apply_batch_logged(&mut managed.conn, &mut batch, "batch_full");
+                            }
+                        }
+                        Wake::Write(None) => {
+                            write_open = false;
+                        }
+                        Wake::Tick => {
+                            if !batch.is_empty() {
+                                apply_batch_logged(&mut managed.conn, &mut batch, "tick");
+                            }
+                        }
+                    }
+                }
+
+                while let Ok(op) = write_rx.try_recv() {
+                    batch.push(op);
+                    if batch.len() >= COALESCER_BATCH_MAX {
+                        apply_batch_logged(&mut managed.conn, &mut batch, "shutdown_drain");
+                    }
+                }
+                if !batch.is_empty() {
+                    apply_batch_logged(&mut managed.conn, &mut batch, "shutdown_final");
+                }
+                drop(managed);
+            })
+            .map_err(|e| {
+                MonarrError::Database(format!("failed spawning monarr-telemetry-actor: {e}"))
+            })?;
+
+        Ok(Self {
+            write_tx: Some(write_tx),
+            ctrl_tx: Some(ctrl_tx),
+            join: Some(join),
+        })
     }
-    let conn = Arc::clone(conn);
-    tokio::task::spawn_blocking(move || {
-        let wait_started = Instant::now();
-        let mut guard = conn
-            .lock()
-            .map_err(|_| MonarrError::Database("telemetry db mutex poisoned".into()))?;
-        let wait_ms = wait_started.elapsed().as_millis();
-        if wait_ms >= 25 {
-            tracing::warn!(wait_ms, "telemetry_db mutex wait exceeded threshold");
+}
+
+fn handle_ctrl_msg(
+    managed: &mut TelemetryManagedConn,
+    write_rx: &mut mpsc::Receiver<TelemetryWriteOp>,
+    write_open: &mut bool,
+    batch: &mut Vec<TelemetryWriteOp>,
+    msg: TelemetryCtrlMsg,
+) {
+    match msg {
+        TelemetryCtrlMsg::Flush(ack) => {
+            let mut flush_res = Ok(());
+            if *write_open {
+                loop {
+                    match write_rx.try_recv() {
+                        Ok(op) => {
+                            batch.push(op);
+                            if batch.len() >= COALESCER_BATCH_MAX {
+                                if let Err(e) = apply_batch(&mut managed.conn, batch) {
+                                    flush_res = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            *write_open = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if flush_res.is_ok() && !batch.is_empty() {
+                flush_res = apply_batch(&mut managed.conn, batch);
+            }
+            let _ = ack.send(flush_res);
         }
-        apply_batch(&mut guard.conn, &mut ops)
-    })
-    .await
-    .map_err(|e| MonarrError::Database(format!("telemetry flush task failed: {e}")))?
+        TelemetryCtrlMsg::Exec(job) => {
+            let wait_ms = job.queued_at.elapsed().as_millis();
+            if wait_ms >= 25 {
+                tracing::warn!(wait_ms, "telemetry_db actor wait exceeded threshold");
+            }
+            (job.op)(&mut managed.conn);
+        }
+    }
+}
+
+fn apply_batch_logged(conn: &mut Connection, ops: &mut Vec<TelemetryWriteOp>, trigger: &str) {
+    let batch_len = ops.len();
+    if let Err(err) = apply_batch(conn, ops) {
+        ops.clear();
+        tracing::warn!(
+            trigger,
+            dropped_ops = batch_len,
+            error = %err,
+            "telemetry_db batch write failed; samples dropped"
+        );
+    }
 }
 
 fn apply_batch(conn: &mut Connection, ops: &mut Vec<TelemetryWriteOp>) -> Result<()> {
@@ -569,5 +694,115 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remaining, 1);
+    }
+
+    #[test]
+    fn telemetry_db_actor_never_starves_under_saturated_spawn_blocking_pool() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let tdb = TelemetryDb::open_in_memory().unwrap();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+            let (entered_tx, mut entered_rx) = mpsc::channel::<()>(4);
+
+            let mut blockers = Vec::new();
+            for _ in 0..4 {
+                let rx = std::sync::Arc::clone(&release_rx);
+                let etx = entered_tx.clone();
+                blockers.push(tokio::task::spawn_blocking(move || {
+                    let _ = etx.try_send(());
+                    let _ = rx.lock().unwrap().recv();
+                }));
+            }
+            for _ in 0..4 {
+                entered_rx.recv().await.unwrap();
+            }
+
+            tdb.enqueue(TelemetryWriteOp::IndexerSample {
+                indexer_id: "btn".into(),
+                ok: true,
+                latency_ms: 15,
+                result_count: 3,
+                observed_at: Utc::now(),
+            });
+
+            tokio::time::timeout(Duration::from_millis(200), tdb.flush())
+                .await
+                .expect("telemetry flush must not block on saturated spawn_blocking pool")
+                .unwrap();
+
+            let count: i64 = tokio::time::timeout(
+                Duration::from_millis(200),
+                tdb.with_conn(|c| {
+                    c.query_row("SELECT COUNT(*) FROM indexer_telemetry_samples", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+                }),
+            )
+            .await
+            .expect("telemetry with_conn must not block on saturated spawn_blocking pool")
+            .unwrap();
+            assert_eq!(count, 1);
+
+            drop(release_tx);
+            for h in blockers {
+                let _ = h.await;
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn telemetry_db_sets_busy_timeout_before_wal_and_clears_failed_batch() {
+        let dir = tempdir().unwrap();
+        let main_db = dir.path().join("monarr.db");
+        let tel_path = TelemetryDb::sibling_path(&main_db);
+        {
+            let _init = TelemetryDb::open_sibling(&main_db).unwrap();
+        }
+
+        let holder_path = tel_path.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let conn = Connection::open(&holder_path).unwrap();
+            conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+                .unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let tdb = TelemetryDb::open_sibling(&main_db)
+            .expect("telemetry busy_timeout must wait past transient exclusive lock");
+        holder.join().unwrap();
+
+        let busy_ms: i64 = tdb
+            .with_conn(|c| {
+                c.query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(busy_ms, 5000);
+        assert!(!dir.path().join("telemetry.db-shm").exists());
+
+        // Verify apply_batch_logged clears failed batches rather than retaining them indefinitely.
+        let mut bare_conn = Connection::open_in_memory().unwrap();
+        let mut ops = vec![TelemetryWriteOp::IndexerSample {
+            indexer_id: "idx-1".into(),
+            ok: true,
+            latency_ms: 10,
+            result_count: 1,
+            observed_at: Utc::now(),
+        }];
+        apply_batch_logged(&mut bare_conn, &mut ops, "test");
+        assert!(ops.is_empty());
     }
 }

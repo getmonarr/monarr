@@ -1,0 +1,101 @@
+# Hardened systemd template unit for Monarr Mode A (bare-metal / NAS) companion
+# unmodified `qbittorrent-nox` v5.3.1 (WebAPI 2.16.2).
+#
+# Install:
+#   sudo install -m 0644 deploy/monarr-qbit@.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now monarr-qbit@primary.service
+#
+# Per-instance overrides (optional):
+#   /etc/monarr/qbit-<instance>.env
+#   sudo systemctl edit monarr-qbit@primary.service
+#
+# Seeding survival:
+#   Intentionally NOT PartOf=/BindsTo=monarr.service so torrent seeding continues
+#   100% uninterrupted across `monarr` binary restarts and upgrades.
+#
+# CRITICAL — NEVER SEND A SECOND SIGTERM (OR SIGINT):
+#   Upstream qBittorrent (`src/app/signalhandler.cpp:95-129`) traps SIGTERM/SIGINT
+#   once and immediately resets the handler to SIG_DFL. Sending a 2nd SIGTERM
+#   during shutdown terminates `qbittorrent-nox` abruptly — skipping tracker
+#   `event=stopped` announces and risking unflushed SQLite `torrents.db` state.
+#   Always let systemd manage the single SIGTERM and full TimeoutStopSec drain.
+#
+# CLI flag note (`src/app/cmdoptions.cpp:246`):
+#   Value flags REQUIRE `=` (`--profile=/path`, `--webui-port=8080`).
+#   There is NO `--webui-address` flag; bind strictly to loopback inside the
+#   v5.3.1 `[WebUI]` section (`MigrationVersion=12`): `Address=127.0.0.1`.
+#   Unix domain sockets are NOT supported (`Http::Server` inherits `QTcpServer`).
+
+[Unit]
+Description=Monarr Companion qBittorrent-nox v5.3.1 (%i)
+Documentation=https://github.com/getmonarr/monarr/blob/main/docs/QBITTORRENT_INTEGRATION.md
+After=network-online.target local-fs.target
+Wants=network-online.target
+# Optional VPN interface binding (add via `systemctl edit monarr-qbit@%i`):
+# After=wg-quick@wg0.service
+# BindsTo=wg-quick@wg0.service
+
+[Service]
+Type=simple
+User=monarr
+Group=monarr
+UMask=0022
+
+# Optional per-instance overrides (QBT_WEBUI_PORT, QBT_TORRENTING_PORT, etc.):
+Environment="QBT_WEBUI_PORT=8080"
+Environment="QBT_TORRENTING_PORT=6881"
+EnvironmentFile=-/etc/monarr/qbit-%i.env
+
+# Ensure profile dir is 0700 (qBittorrent.conf & torrents.db contain tracker passkeys & API keys).
+StateDirectory=monarr/qbit/%i
+StateDirectoryMode=0700
+
+# Foreground execution (DO NOT pass --daemon / -d double-fork!).
+# Download & verify the SHA-256-pinned static binary first (see deploy/qbit-release-manifest.json
+# or `monarr qbit install`). Override path via drop-in if installed elsewhere.
+ExecStart=/var/lib/monarr/qbit/bin/qbittorrent-nox \
+    --confirm-legal-notice \
+    --profile=/var/lib/monarr/qbit/%i \
+    --webui-port=${QBT_WEBUI_PORT} \
+    --torrenting-port=${QBT_TORRENTING_PORT}
+
+# Graceful shutdown — sends EXACTLY ONE SIGTERM to the main qbittorrent-nox PID only.
+# KillMode=process avoids interrupting short-lived detached `monarr qbit-hook` webhooks.
+# Raise TimeoutStopSec=1800 (30m) via drop-in for heavy seeders (>5,000 torrents / HDD arrays).
+# Match with Session\StopTrackerTimeout=5..10 and Session\ShutdownTimeout=45..300 in qBittorrent.conf.
+KillSignal=SIGTERM
+KillMode=process
+SendSIGKILL=yes
+TimeoutStopSec=300
+
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+
+# Filesystem & privilege hardening (C++/Qt6/OpenSSL blast-radius containment)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+# AF_UNIX is required for Qt QLocalServer single-instance lock; AF_NETLINK for interface binding.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# Override/extend ReadWritePaths via drop-in if downloads live outside /data.
+ReadWritePaths=/var/lib/monarr/qbit/%i /data
+
+[Install]
+WantedBy=multi-user.target

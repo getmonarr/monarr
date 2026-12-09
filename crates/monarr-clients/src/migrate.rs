@@ -1,8 +1,8 @@
 use crate::TransferRouter;
 use monarr_core::{
     AddTransferRequest, DeletePolicy, MigratedSeedStats, MonarrError, Result, TransferAction,
-    TransferBackend, TransferBackendKind, TransferInfo, TransferMigrationItem,
-    TransferMigrationReport, TransferMigrationRequest, TransferMigrationStatus, TransferSource,
+    TransferBackend, TransferInfo, TransferMigrationItem, TransferMigrationReport,
+    TransferMigrationRequest, TransferMigrationStatus, TransferSource,
 };
 use monarr_metainfo::metainfo::TorrentMetainfo;
 use std::collections::{BTreeSet, HashSet};
@@ -172,24 +172,6 @@ pub async fn migrate_transfers(
             .clone()
             .or_else(|| meta.tracker_domain());
 
-        if req.target_backend == TransferBackendKind::NativeBt
-            && resolved_domain.as_deref().is_some_and(|d| {
-                crate::is_strict_whitelist_tracker_domain(d)
-                    && !router.is_native_bt_tracker_approved(d)
-            })
-        {
-            report.skipped += 1;
-            report.items.push(TransferMigrationItem {
-                info_hash: hash,
-                name: candidate.name,
-                tracker_domain: resolved_domain,
-                save_path: candidate.save_path,
-                status: TransferMigrationStatus::Skipped,
-                detail: "strict-whitelist interlock: refusing migration of BTN/PTP torrent onto unapproved native_bt".into(),
-            });
-            continue;
-        }
-
         if req.dry_run {
             report.planned += 1;
             report.items.push(TransferMigrationItem {
@@ -233,7 +215,6 @@ pub async fn migrate_transfers(
         }
 
         let add_req = AddTransferRequest {
-            source: TransferSource::TorrentBytes(raw_bytes),
             save_path: Some(candidate.save_path.clone()),
             category: candidate.category.clone(),
             tags: candidate.tags.clone(),
@@ -241,12 +222,7 @@ pub async fn migrate_transfers(
             skip_hash_check: req.skip_hash_check,
             preferred_backend: Some(req.target_backend),
             tracker_hint: resolved_domain.clone(),
-            auto_tmm: None,
-            content_layout: None,
-            preferred_backend_name: None,
-            initial_file_priorities: None,
-            ratio_limit: None,
-            seeding_time_limit_mins: None,
+            ..AddTransferRequest::from_source(TransferSource::TorrentBytes(raw_bytes))
         };
         let stats = MigratedSeedStats {
             downloaded_bytes: candidate.downloaded_bytes,

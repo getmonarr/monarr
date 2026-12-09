@@ -914,13 +914,27 @@ fn format_int_padded(val: i32, spec: Option<&str>) -> String {
     format!("{:0width$}", val.max(0), width = width)
 }
 
+fn re_se_template() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)S\{season(?::[^}]*)?\}E\{episode(?::[^}]*)?\}").expect("valid se regex")
+    })
+}
+
+fn re_absolute_template() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\{absolute(?::[^}]*)?\}").expect("valid absolute regex"))
+}
+
 fn render_template(template: &str, tokens: &HashMap<&str, String>) -> String {
     // Pass 1: normalize Radarr double-brace edition syntax `{{edition-{Edition Tags}}}` cleanly
     let normalized = template.replace("{{edition-{Edition Tags}}}", "{_edition_braced_}");
     let mut out = String::with_capacity(normalized.len() + 32);
     let mut last = 0usize;
     for cap in re_token().captures_iter(&normalized) {
-        let m = cap.get(0).unwrap();
+        let Some(m) = cap.get(0) else {
+            continue;
+        };
         out.push_str(&normalized[last..m.start()]);
         last = m.end();
 
@@ -1178,8 +1192,7 @@ pub fn build_sonarr_episode_path_with_mediainfo(
             cfg.multi_episode_style,
         );
         let mut pre_rendered = if ctx.episode_numbers.len() > 1 {
-            Regex::new(r"(?i)S\{season(?::[^}]*)?\}E\{episode(?::[^}]*)?\}")
-                .unwrap()
+            re_se_template()
                 .replace(raw_template, multi_token.as_str())
                 .to_string()
         } else {
@@ -1189,8 +1202,7 @@ pub fn build_sonarr_episode_path_with_mediainfo(
             let a_first = ctx.absolute_numbers[0];
             let a_last = *ctx.absolute_numbers.last().unwrap_or(&a_first);
             let abs_block = format!("{a_first:03}-{a_last:03}");
-            pre_rendered = Regex::new(r"(?i)\{absolute(?::[^}]*)?\}")
-                .unwrap()
+            pre_rendered = re_absolute_template()
                 .replace(&pre_rendered, abs_block.as_str())
                 .to_string();
         }

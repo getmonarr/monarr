@@ -6,7 +6,7 @@
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_core::config::{IndexerConfig, IndexerKind, IndexersProxyConfig};
 use monarr_core::{redact_url_secrets, MonarrError, Result, SecretString};
-use monarr_kernel::http::validate_http_url;
+use monarr_kernel::http::{validate_http_url_with_policy, IpScopePolicy};
 use monarr_kernel::LruCache;
 use reqwest::header::HeaderMap;
 use reqwest::Client;
@@ -275,8 +275,9 @@ impl FlareSolverrClient {
         let endpoint = self.endpoint_url().ok_or_else(|| {
             MonarrError::Config("indexers_proxy.flaresolverr_url is not configured".to_string())
         })?;
-        // Allow private LAN/Docker host for configured FlareSolverr sidecar, reject non-HTTP schemes.
-        let _ = validate_http_url(endpoint, true)?;
+        // Allow private LAN/Docker host for configured FlareSolverr sidecar, reject non-HTTP schemes and metadata.
+        let _ =
+            validate_http_url_with_policy(endpoint, IpScopePolicy::AllowPrivateButBlockMetadata)?;
         let parsed_target = Url::parse(target_url).map_err(|e| MonarrError::Indexer {
             indexer: cfg.id.clone(),
             message: format!(
@@ -340,10 +341,12 @@ impl FlareSolverrClient {
         }
 
         let wire: FlareSolverrWireResponse =
-            resp.json().await.map_err(|e| MonarrError::Indexer {
-                indexer: cfg.id.clone(),
-                message: format!("FlareSolverr invalid JSON response: {e}"),
-            })?;
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: cfg.id.clone(),
+                    message: format!("FlareSolverr invalid JSON response: {e}"),
+                })?;
         if !wire
             .status
             .as_deref()

@@ -481,6 +481,8 @@ async fn handle_auto_stream(
             .map(|t| u32::try_from(t.max_concurrent_streams.max(1)).unwrap_or(2))
             .unwrap_or(4),
         is_admin: false,
+        requested_session_id: None,
+        owner_key: ctx.token_row().map(|t| format!("tok:{}", t.id)),
     };
 
     match engine

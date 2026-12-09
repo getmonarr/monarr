@@ -50,7 +50,14 @@ fn globe_where_clause(
         bind_vals.push(Value::Text(h.clone()));
     }
     if let Some(ref b) = backend_filter {
-        where_parts.push(format!("backend = ?{}", bind_vals.len() + 1));
+        if b == "qbittorrent" {
+            where_parts.push(format!(
+                "(backend = ?{} OR backend = 'native_bt')",
+                bind_vals.len() + 1
+            ));
+        } else {
+            where_parts.push(format!("backend = ?{}", bind_vals.len() + 1));
+        }
         bind_vals.push(Value::Text(b.clone()));
     }
     let where_sql = if where_parts.is_empty() {
@@ -73,7 +80,7 @@ impl Database {
                     bucket_hour_str(row.observed_at),
                     bucket_day_str(row.observed_at),
                     row.info_hash.trim().to_ascii_lowercase(),
-                    row.backend.trim().to_ascii_lowercase(),
+                    normalize_backend(Some(row.backend)).unwrap_or_default(),
                     row.geo_key,
                     row.area_label,
                     row.country_code,
@@ -407,8 +414,9 @@ fn normalize_backend(raw: Option<String>) -> Option<String> {
         return None;
     }
     match s.as_str() {
-        "qbit" | "qbittorrent" => Some("qbittorrent".to_string()),
-        "native_bt" | "native-bt" | "monarr_bt" | "monarr-bt" => Some("native_bt".to_string()),
+        "qbit" | "qbittorrent" | "native_bt" | "native-bt" | "monarr_bt" | "monarr-bt" => {
+            Some("qbittorrent".to_string())
+        }
         _ => Some(s),
     }
 }
@@ -495,7 +503,7 @@ mod tests {
             GlobeFlowDeltaRow {
                 observed_at: now,
                 info_hash: "EFGH5678".into(),
-                backend: "native_bt".into(),
+                backend: "transmission".into(),
                 geo_key: "JP:Tokyo".into(),
                 area_label: "Tokyo, JP".into(),
                 country_code: Some("JP".into()),
@@ -539,12 +547,33 @@ mod tests {
         assert_eq!(tl.buckets[0].flows[0].peak_dl_bps, 400_000);
         assert_eq!(tl.buckets[0].flows[0].have_pulses, 6);
 
-        let tl_native = db
+        let tl_tr = db
+            .query_globe_timelapse("24h", None, Some("transmission".into()), test_home())
+            .await
+            .unwrap();
+        assert_eq!(tl_tr.buckets.len(), 1);
+        assert_eq!(tl_tr.buckets[0].flows[0].geo_key, "JP:Tokyo");
+
+        // Deprecated native_bt / monarr-bt aliases normalize to qbittorrent (matching monarr-core).
+        for legacy in ["native_bt", "native-bt", "monarr_bt", "monarr-bt", "qbit"] {
+            assert_eq!(
+                normalize_backend(Some(legacy.into())).as_deref(),
+                Some("qbittorrent")
+            );
+        }
+        let tl_legacy = db
             .query_globe_timelapse("24h", None, Some("native_bt".into()), test_home())
             .await
             .unwrap();
-        assert_eq!(tl_native.buckets.len(), 1);
-        assert_eq!(tl_native.buckets[0].flows[0].geo_key, "JP:Tokyo");
+        assert_eq!(tl_legacy.buckets.len(), 1);
+        assert_eq!(tl_legacy.buckets[0].flows[0].geo_key, "NL:Amsterdam");
+
+        let tl_monarr_bt = db
+            .query_globe_timelapse("24h", None, Some("monarr-bt".into()), test_home())
+            .await
+            .unwrap();
+        assert_eq!(tl_monarr_bt.buckets.len(), 1);
+        assert_eq!(tl_monarr_bt.buckets[0].flows[0].geo_key, "NL:Amsterdam");
 
         let cum_all = db
             .query_globe_cumulative("all", None, None, test_home())

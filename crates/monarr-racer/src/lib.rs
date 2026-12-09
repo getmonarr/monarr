@@ -8,8 +8,8 @@ pub mod store;
 pub use actions::{
     is_strict_whitelist_tracker_key, render_allowlisted_template, ActionExecutionDeps,
     ActionExecutor, ActionJob, ActionPipeline, RacerActionSpec, RacerCrossSeedRequest,
-    RacerCrossSeedSink, RacerNotificationSink, RacerWebhookDispatch, ACTION_CONCURRENCY_MAX,
-    ACTION_QUEUE_CAP, MAX_WEBHOOK_PAYLOAD_BYTES,
+    RacerCrossSeedSink, RacerFreeSpaceProvider, RacerNotificationSink, RacerWebhookDispatch,
+    ACTION_CONCURRENCY_MAX, ACTION_QUEUE_CAP, MAX_WEBHOOK_PAYLOAD_BYTES,
 };
 pub use definitions::{
     compile_bounded_regex, enrich_announce_metadata, extract_torrent_id,
@@ -36,9 +36,9 @@ pub use irc::{
     SupervisedNetworkSpec,
 };
 pub use irc_resolve::{
-    normalize_tracker_key, AnnounceSecretCache, InMemorySecretProvider, RacerAnnounceResolver,
-    StagedDownloadSpec, TrackerSecretProvider, VaultSecretProvider, ANNOUNCE_SECRET_CACHE_CAP,
-    ANNOUNCE_SECRET_TTL,
+    normalize_tracker_key, AnnounceSecretCache, BtnTorrentIdResolverSlot, InMemorySecretProvider,
+    RacerAnnounceResolver, StagedDownloadSpec, TrackerSecretProvider, VaultSecretProvider,
+    ANNOUNCE_SECRET_CACHE_CAP, ANNOUNCE_SECRET_TTL,
 };
 pub use store::{
     generate_announce_id, validate_action_upsert, validate_network_upsert, ActionExecutionSummary,
@@ -1973,26 +1973,12 @@ mod tests {
                 state: TransferState::Downloading,
                 is_private: true,
                 tracker_domain: Some("broadcasthe.net".into()),
-                tracker_status: None,
                 category: Some("tv-race".into()),
                 tags: vec!["fast".into()],
                 save_path: "/downloads".into(),
                 total_bytes: 1024,
-                downloaded_bytes: 0,
-                uploaded_bytes: 0,
-                download_rate_bps: 0,
-                upload_rate_bps: 0,
-                progress: 0.0,
-                ratio: 0.0,
-                seed_time_secs: 0,
                 added_at: Utc::now(),
-                completed_at: None,
-                files: Vec::new(),
-                last_activity_at: None,
-                ratio_limit: None,
-                seeding_time_limit_mins: None,
-                inactive_seeding_time_limit_mins: None,
-                client_state: None,
+                ..TransferInfo::default()
             })
         }
         async fn control_transfer(
@@ -2015,8 +2001,16 @@ mod tests {
         }
     }
 
+    struct FixedFreeSpace(u64);
+    #[async_trait::async_trait]
+    impl RacerFreeSpaceProvider for FixedFreeSpace {
+        async fn free_space_bytes(&self, _instance_id: Option<&str>) -> Option<u64> {
+            Some(self.0)
+        }
+    }
+
     #[tokio::test]
-    async fn transfer_client_action_isolates_from_internal_catalog_and_blocks_btn_native_bt() {
+    async fn transfer_client_action_single_shot_qbit_and_free_space_guard() {
         let cache = Arc::new(AnnounceSecretCache::new());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2053,13 +2047,6 @@ mod tests {
         let events = EventBus::default();
         let mut rx = events.subscribe();
 
-        let exec = ActionExecutor::new(ActionExecutionDeps {
-            resolver: Some(resolver),
-            transfer_backend: Some(backend),
-            events: events.clone(),
-            ..Default::default()
-        });
-
         let ann = IrcAnnounce {
             tracker: "btn".into(),
             title: "Show.S01E01.1080p".into(),
@@ -2069,8 +2056,15 @@ mod tests {
             metadata: None,
         };
 
-        // 1) Refuses NativeBt for BTN
-        let blocked_res = exec
+        // 1) Insufficient free_space_on_disk fails closed before hitting the transfer backend
+        let low_space_exec = ActionExecutor::new(ActionExecutionDeps {
+            resolver: Some(Arc::clone(&resolver) as Arc<dyn monarr_core::AnnounceDownloadResolver>),
+            transfer_backend: Some(Arc::clone(&backend)),
+            free_space_provider: Some(Arc::new(FixedFreeSpace(512))),
+            events: events.clone(),
+            ..Default::default()
+        });
+        let low_res = low_space_exec
             .execute_job(ActionJob {
                 announce_id: "ann-tc-1".into(),
                 tracker_key: "btn".into(),
@@ -2078,9 +2072,9 @@ mod tests {
                 filter_name: "direct".into(),
                 announce: ann.clone(),
                 actions: vec![RacerActionRow {
-                    id: "a-native".into(),
+                    id: "a-low-disk".into(),
                     filter_id: "f1".into(),
-                    name: "bad-native".into(),
+                    name: "low-disk".into(),
                     action_type: "transfer_client".into(),
                     enabled: true,
                     priority: 0,
@@ -2089,15 +2083,23 @@ mod tests {
                     max_grabs_per_hour: None,
                     retry_max: 0,
                     retry_backoff_secs: 5,
-                    config_json: json!({ "preferred_backend": "native_bt" }),
+                    config_json: json!({ "category": "tv-race" }),
                     updated_at: Utc::now(),
                 }],
                 dry_run: false,
             })
             .await;
-        assert_eq!(blocked_res[0].status, "rejected");
+        assert_eq!(low_res[0].status, "rejected");
+        assert!(added.lock().unwrap().is_empty());
 
-        // 2) Valid qBit transfer push + tuning; zero ReleaseAnnounced emitted!
+        // 2) Sufficient free space pushes single-shot qBit add with limits (zero redundant tune_transfer RPC!)
+        let exec = ActionExecutor::new(ActionExecutionDeps {
+            resolver: Some(resolver),
+            transfer_backend: Some(backend),
+            free_space_provider: Some(Arc::new(FixedFreeSpace(10 * 1024 * 1024))),
+            events: events.clone(),
+            ..Default::default()
+        });
         let ok_res = exec
             .execute_job(ActionJob {
                 announce_id: "ann-tc-1".into(),
@@ -2131,12 +2133,14 @@ mod tests {
             })
             .await;
         assert_eq!(ok_res[0].status, "succeeded");
-        assert_eq!(added.lock().unwrap().len(), 1);
-        assert_eq!(tuned.lock().unwrap().len(), 1);
-        assert_eq!(tuned.lock().unwrap()[0].1.ratio_limit, Some(2.0));
-        assert_eq!(
-            tuned.lock().unwrap()[0].1.upload_limit_bps,
-            Some(5120 * 1024)
+        let pushed = added.lock().unwrap();
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0].ratio_limit, Some(2.0));
+        assert_eq!(pushed[0].seeding_time_limit_mins, Some(1440));
+        assert_eq!(pushed[0].up_limit_bps, Some(5120 * 1024));
+        assert!(
+            tuned.lock().unwrap().is_empty(),
+            "qBit single-shot add must not invoke redundant tune_transfer RPC"
         );
 
         while let Ok(ev) = rx.try_recv() {
@@ -3886,6 +3890,7 @@ mod tests {
         let exec = ActionExecutor::new(ActionExecutionDeps {
             resolver: Some(resolver),
             transfer_backend: None,
+            free_space_provider: None,
             notification_sink: Some(Arc::new(MockNotifSink(Arc::clone(&notif_log)))),
             cross_seed_sink: Some(Arc::new(MockCrossSeedSink(Arc::clone(&cs_log)))),
             secret_provider: Some(secrets),
@@ -4046,9 +4051,9 @@ mod tests {
                             rpc_addr.port()
                         );
                         let body = json!({
-                            "jsonrpc": "2.0",
                             "result": { "torrents": { "8888": { "DownloadURL": dl } } },
-                            "id": 1
+                            "error": null,
+                            "id": "1"
                         })
                         .to_string();
                         let resp = format!(

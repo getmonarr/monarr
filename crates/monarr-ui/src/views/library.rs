@@ -1,16 +1,14 @@
 use crate::api::{
     api_delete, api_get, api_post, api_put, arr_field, b_field, copy_to_clipboard, fmt_bytes,
-    fmt_duration, format_local_time_parts, i_field, item_completion_pct, item_poster_url, s_field,
-    url_encode, window,
+    fmt_duration, fmt_fixed0, fmt_fixed2, format_local_time_parts, i_field, item_completion_pct,
+    item_poster_url, s_field, url_encode, window,
 };
-use crate::components::icons::{Icon, IconKind};
-use crate::components::primitives::{KpiCard, RawJsonDetails};
+use crate::components::dom::*;
+use crate::json_lite::{json, Value};
 use crate::state::{
     AppState, DangerConfirmReq, DeleteTarget, DetailTarget, LibraryTab, OpsTab, Route,
 };
-use crate::views::schedule::kit::*;
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -32,7 +30,13 @@ fn read_text_file_bounded(
         let mib = size / (1024.0 * 1024.0);
         app.toast(
             "danger",
-            format!("File '{name}' ({mib:.2} MiB) exceeds the 2 MiB upload limit."),
+            crate::api::sbuf!(
+                "File '",
+                name,
+                "' (",
+                fmt_fixed2(mib),
+                " MiB) exceeds the 2 MiB upload limit."
+            ),
         );
         return;
     }
@@ -43,15 +47,25 @@ fn read_text_file_bounded(
             Ok(val) => {
                 let text = val.as_string().unwrap_or_default();
                 if text.trim().is_empty() {
-                    app.toast("warn", format!("Selected file '{name}' is empty."));
+                    app.toast(
+                        "warn",
+                        crate::api::fmt_wrap("Selected file '", &(name), "' is empty."),
+                    );
                 } else {
                     let _ = target_text.try_set(text);
-                    let _ = target_label
-                        .try_set(format!("{name} ({})", fmt_bytes(size.max(0.0) as u64)));
-                    app.toast("info", format!("Loaded '{name}'"));
+                    let _ = target_label.try_set(crate::api::sbuf!(
+                        name,
+                        " (",
+                        fmt_bytes(size.max(0.0) as u64),
+                        ")"
+                    ));
+                    app.toast("info", crate::api::fmt_wrap("Loaded '", &(name), "'"));
                 }
             }
-            Err(e) => app.toast("danger", format!("Failed reading '{name}': {e:?}")),
+            Err(e) => app.toast(
+                "danger",
+                crate::api::sbuf!("Failed reading '", name, "': ", crate::api::js_err_msg(&e)),
+            ),
         }
     });
 }
@@ -65,7 +79,7 @@ fn file_upload_row(
 ) -> AnyView {
     view! {
         <div class="file-drop-row subbox">
-            <div class="row" style="gap:8px;flex-wrap:wrap;">
+            <div class="row g-8">
                 <input
                     type="file"
                     accept=accept
@@ -87,7 +101,7 @@ fn file_upload_row(
                         if lbl.is_empty() {
                             hint.to_string()
                         } else {
-                            format!("Loaded: {lbl}")
+                            crate::api::fmt_pre("Loaded: ", &(lbl))
                         }
                     }}
                 </span>
@@ -106,10 +120,10 @@ async fn sleep_ms(ms: i32) {
 
 fn parse_js_json(val: &wasm_bindgen::JsValue) -> Option<Value> {
     if let Some(s) = val.as_string() {
-        return serde_json::from_str(&s).ok();
+        return crate::json_lite::from_str(&s).ok();
     }
     let s = js_sys::JSON::stringify(val).ok()?.as_string()?;
-    serde_json::from_str(&s).ok()
+    crate::json_lite::from_str(&s).ok()
 }
 
 fn is_safe_http_url(u: &str) -> bool {
@@ -155,7 +169,7 @@ fn subnav_tab_btn(
             type="button"
             on:click=move |_| app.navigate(Route::Library(target))
         >
-            <Icon kind=ico size=15 />
+            {icon(ico, 15)}
             <span>{lbl}</span>
         </button>
     }
@@ -311,13 +325,13 @@ fn poster_card_view(
         );
     }
     if !right_corner.is_empty() {
-        corner.push(el_s("flex", "gap:4px;align-items:center;", right_corner));
+        corner.push(el("flex g-4 ai-c", right_corner));
     }
-    let bar_style = format!("width:{pct:.0}%;");
+    let pct_str = fmt_fixed0(pct);
     let sub_txt = if yr > 0 {
-        format!("{yr} · {pct:.0}%")
+        crate::api::sbuf!(yr, " · ", pct_str, "%")
     } else {
-        format!("{pct:.0}%")
+        crate::api::fmt_suf(&(pct_str), "%")
     };
     view! {
         <div
@@ -343,7 +357,7 @@ fn poster_card_view(
                 {art}
                 <div class="poster-corner">{corner}</div>
                 <div class="poster-progress">
-                    <div class="poster-progress-bar" style=bar_style></div>
+                    <div class="poster-progress-bar" style:width=cat2(&pct_str, "%")></div>
                 </div>
             </div>
             <div class="poster-meta">
@@ -365,8 +379,7 @@ fn overlay_thumb(label: &'static str, url: String, alt: &'static str) -> AnyView
     .into_any()
 }
 
-#[component]
-pub fn LibraryView(tab: Signal<LibraryTab>) -> impl IntoView {
+pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
     let app = expect_context::<AppState>();
     let tabs: Vec<AnyView> = [
         (LibraryTab::Tv, "Series", IconKind::Tv),
@@ -378,6 +391,7 @@ pub fn LibraryView(tab: Signal<LibraryTab>) -> impl IntoView {
             "Collections & Overlays",
             IconKind::Sliders,
         ),
+        (LibraryTab::Schedule, "Schedule", IconKind::Schedule),
     ]
     .into_iter()
     .map(|(t, lbl, ico)| subnav_tab_btn(app, tab, t, lbl, ico))
@@ -393,6 +407,7 @@ pub fn LibraryView(tab: Signal<LibraryTab>) -> impl IntoView {
                 LibraryTab::All => catalog_workspace("all", app),
                 LibraryTab::Youtube => youtube_workspace(app),
                 LibraryTab::Collections => collections_workspace(app),
+                LibraryTab::Schedule => crate::views::schedule::schedule_view(),
             }),
         ],
     )
@@ -483,7 +498,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     };
 
     let filtered = move || -> Vec<Value> {
-        let q = search.get().trim().to_lowercase();
+        let q = search.get().trim().to_ascii_lowercase();
         let mf = mon_filter.get();
         let kf = kind_filter.get();
         let let_f = active_letter.get();
@@ -513,7 +528,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                         return false;
                     }
                 }
-                if !q.is_empty() && !title.to_lowercase().contains(&q) {
+                if !q.is_empty() && !title.to_ascii_lowercase().contains(&q) {
                     return false;
                 }
                 let mon = b_field(it, &["monitored"]);
@@ -628,8 +643,11 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
 
                                 let mut profs = vec!["default".to_string()];
                                 for k in ["tv", "movie"] {
-                                    if let Ok(v) =
-                                        api_get(&format!("/api/v1/profiles/quality?kind={k}")).await
+                                    if let Ok(v) = api_get(&crate::api::fmt_pre(
+                                        "/api/v1/profiles/quality?kind=",
+                                        &(k),
+                                    ))
+                                    .await
                                     {
                                         for p in arr_field(&v, &["profiles", "items"]) {
                                             push_unique(&mut profs, s_field(p, &["name"]));
@@ -700,16 +718,9 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             el(
                 "toolbar-group",
                 vec![
-                    input_sig(
-                        "search",
-                        "input-sm",
-                        "width:200px;",
-                        "Filter title...",
-                        search,
-                    ),
+                    input_sig("search", "input-sm w-200", "Filter title...", search),
                     select_sig(
                         "input-sm",
-                        "",
                         vec![
                             ("all".to_string(), "All Monitoring".to_string()),
                             ("monitored".to_string(), "Monitored".to_string()),
@@ -771,7 +782,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             return el(
                 "card",
                 vec![
-                    div_t("card-title", format!("Movies — {sub_name}")),
+                    div_t("card-title", crate::api::fmt_pre("Movies — ", &(sub_name))),
                     el(
                         "auto-grid",
                         vec![dyn_v(move || {
@@ -782,13 +793,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                                     let t = s_field(&x, &["title", "name"]).to_string();
                                     let sub =
                                         s_field(&x, &["overview", "reason", "status"]).to_string();
-                                    el(
-                                        "subbox",
-                                        vec![
-                                            div_ts("", "font-weight:600;", t),
-                                            div_t("field-hint", sub),
-                                        ],
-                                    )
+                                    el("subbox", vec![div_t("fw-600", t), div_t("field-hint", sub)])
                                 })
                                 .collect();
                             cards.into_any()
@@ -800,7 +805,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
 
         let catalog_body = dyn_v(move || {
             if loading.get() {
-                return el_s("skeleton", "height:220px;", vec![]);
+                return el("skeleton h-220", vec![]);
             }
             let list = filtered();
             if list.is_empty() {
@@ -840,7 +845,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                                         if mon { "Yes" } else { "No" }.to_string(),
                                     ),
                                 ),
-                                td_t("mono", format!("{pct:.0}%")),
+                                td_t("mono", crate::api::fmt_suf(&(fmt_fixed0(pct)), "%")),
                                 td_t("", qp),
                             ],
                             move || {
@@ -915,7 +920,10 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                         span_kids(
                             "",
                             vec![dyn_v(move || {
-                                strong_t(format!("{} item(s) selected", selected.get().len()))
+                                strong_t(crate::api::fmt_suf(
+                                    &(selected.get().len()),
+                                    " item(s) selected",
+                                ))
                             })],
                         ),
                         el(
@@ -938,7 +946,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                                     let cnt = ids.len();
                                     app.delete_target.set(Some(DeleteTarget {
                                         ids,
-                                        label: format!("{cnt} selected items"),
+                                        label: crate::api::fmt_suf(&(cnt), " selected items"),
                                     }));
                                 }),
                             ],
@@ -967,7 +975,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         lookup_err.set(None);
         lookup_note.set(None);
         spawn_local(async move {
-            let ep = format!("/api/v1/metadata/lookup?q={}&kind={k}", url_encode(&q));
+            let ep = crate::api::sbuf!("/api/v1/metadata/lookup?q=", url_encode(&q), "&kind=", k);
             let res = api_get(&ep).await;
             lookup_busy.set(false);
             lookup_ran.set(true);
@@ -1022,7 +1030,11 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                         let sid = new_id.clone();
                         spawn_local(async move {
                             match api_post(
-                                &format!("/api/v1/library/{}/search", url_encode(&sid)),
+                                &crate::api::fmt_wrap(
+                                    "/api/v1/library/",
+                                    &(url_encode(&sid)),
+                                    "/search",
+                                ),
                                 json!({}),
                             )
                             .await
@@ -1031,12 +1043,17 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                                     let cnt = v.as_array().map_or(0, Vec::len);
                                     app.toast(
                                         "info",
-                                        format!("Missing search found {cnt} release(s)"),
+                                        crate::api::fmt_wrap(
+                                            "Missing search found ",
+                                            &(cnt),
+                                            " release(s)",
+                                        ),
                                     );
                                 }
-                                Err(e) => {
-                                    app.toast("warn", format!("Added, but search failed: {e}"))
-                                }
+                                Err(e) => app.toast(
+                                    "warn",
+                                    crate::api::fmt_pre("Added, but search failed: ", &(e)),
+                                ),
                             }
                         });
                     }
@@ -1063,7 +1080,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         let search_input = view! {
             <input
                 type="text"
-                style="flex:1;min-width:180px;"
+                class="f-180"
                 placeholder="Search TMDB / TVMaze metadata..."
                 prop:value=move || lookup_q.get()
                 on:input=move |ev| lookup_q.set(event_target_value(&ev))
@@ -1080,7 +1097,6 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         if kind == "all" {
             search_bar_kids.push(select_sig(
                 "input-sm",
-                "",
                 vec![
                     ("tv".to_string(), "TV".to_string()),
                     ("movie".to_string(), "Movie".to_string()),
@@ -1127,9 +1143,8 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             el("stack", kids)
         });
 
-        let results_list = el_s(
-            "stack",
-            "max-height:var(--scroll-sm);overflow-y:auto;",
+        let results_list = el(
+            "stack scroll-sm ofy-auto",
             vec![dyn_v(move || {
                 let rows: Vec<AnyView> = lookup_results
                     .get()
@@ -1138,14 +1153,17 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                         let t = s_field(&r, &["title", "name"]).to_string();
                         let yr = i_field(&r, &["year"]);
                         let poster = s_field(&r, &["poster_url"]).to_string();
-                        let net = s_field(&r, &["network_or_studio", "network", "studio"]).to_string();
+                        let net =
+                            s_field(&r, &["network_or_studio", "network", "studio"]).to_string();
                         let prov = s_field(&r, &["provider"]).to_string();
                         let ov = s_field(&r, &["overview"]).to_string();
                         let mut cid = s_field(&r, &["catalog_item_id"]).to_string();
                         let in_lib = b_field(&r, &["in_library"]) || !cid.is_empty();
                         if in_lib && cid.is_empty() {
                             if let Some(found) = items.get_untracked().into_iter().find(|it| {
-                                s_field(it, &["title"]).trim().eq_ignore_ascii_case(t.trim())
+                                s_field(it, &["title"])
+                                    .trim()
+                                    .eq_ignore_ascii_case(t.trim())
                             }) {
                                 cid = s_field(&found, &["id"]).to_string();
                             }
@@ -1153,11 +1171,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                         let rc = r.clone();
 
                         let thumb = if poster.is_empty() {
-                            div_ts(
-                                "poster-fallback",
-                                "width:44px;height:66px;flex-shrink:0;border-radius:4px;font-size:10px;padding:4px;",
-                                t.chars().take(12).collect(),
-                            )
+                            div_t("poster-fallback thumb-sm-ph", t.chars().take(12).collect())
                         } else {
                             let alt = t.clone();
                             view! {
@@ -1165,19 +1179,19 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                                     src=poster
                                     alt=alt
                                     loading="lazy"
-                                    style="width:44px;height:66px;object-fit:cover;border-radius:4px;flex-shrink:0;"
+                                    class="thumb-sm"
                                 />
                             }
                             .into_any()
                         };
 
                         let heading = if yr > 0 {
-                            format!("{t} ({yr})")
+                            crate::api::sbuf!(t, " (", yr, ")")
                         } else {
                             t.clone()
                         };
                         let meta_line = match (net.is_empty(), prov.is_empty()) {
-                            (false, false) => format!("{net} · {prov}"),
+                            (false, false) => crate::api::sbuf!(net, " · ", prov),
                             (false, true) => net,
                             (true, false) => prov,
                             (true, true) => String::new(),
@@ -1188,11 +1202,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                             info_kids.push(div_t("field-hint", meta_line));
                         }
                         if !ov.is_empty() {
-                            info_kids.push(div_ts(
-                                "field-hint",
-                                "display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;",
-                                ov,
-                            ));
+                            info_kids.push(div_t("field-hint clamp-2", ov));
                         }
 
                         let action = if in_lib && !cid.is_empty() {
@@ -1236,10 +1246,9 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                         el(
                             "subbox row",
                             vec![
-                                el_s(
-                                    "flex",
-                                    "gap:10px;align-items:flex-start;min-width:0;flex:1;",
-                                    vec![thumb, el_s("", "min-width:0;flex:1;", info_kids)],
+                                el(
+                                    "flex g-10 ai-start mw-0 f-1",
+                                    vec![thumb, el("mw-0 f-1", info_kids)],
                                 ),
                                 action,
                             ],
@@ -1271,7 +1280,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                                         "__custom__".to_string(),
                                         "Custom path...".to_string(),
                                     ));
-                                    select_sig("input-sm", "", opts, selected_root)
+                                    select_sig("input-sm", opts, selected_root)
                                 }),
                             ],
                         ),
@@ -1285,7 +1294,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                                         .into_iter()
                                         .map(|p| (p.clone(), p))
                                         .collect();
-                                    select_sig("input-sm", "", opts, selected_profile)
+                                    select_sig("input-sm", opts, selected_profile)
                                 }),
                             ],
                         ),
@@ -1296,7 +1305,6 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     move || {
                         input_sig(
                             "text",
-                            "",
                             "",
                             "Custom root path (e.g. /data/media/tv)",
                             manual_root,
@@ -1334,7 +1342,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             let (_, klbl) = kind_badge_spec(&existing);
             view! {
                 <div class="banner warn row">
-                    <span>{format!("Already in library: {etitle} ({klbl})")}</span>
+                    <span>{crate::api::sbuf!("Already in library: ", etitle, " (", klbl, ")")}</span>
                     {btn("btn xs", "Open", move || {
                         add_open.set(false);
                         app.detail_target.set(Some(DetailTarget {
@@ -1347,15 +1355,11 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             .into_any()
         });
 
-        let mut manual_fields = vec![
-            input_sig("text", "", "", "Title", manual_title),
-            dup_warning,
-        ];
+        let mut manual_fields = vec![input_sig("text", "", "Title", manual_title), dup_warning];
         let mut row_inputs = Vec::new();
         if kind == "all" {
             row_inputs.push(select_sig(
                 "input-sm",
-                "",
                 vec![
                     ("movie".to_string(), "Movie".to_string()),
                     ("tv".to_string(), "TV Series".to_string()),
@@ -1366,15 +1370,13 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         }
         row_inputs.push(input_sig(
             "text",
-            "input-sm",
-            "width:100px;",
+            "input-sm w-100",
             "Year (opt)",
             manual_year,
         ));
         row_inputs.push(input_sig(
             "text",
-            "input-sm",
-            "flex:1;min-width:160px;",
+            "input-sm f-160",
             "External ID (tmdb:123 / tvdb:123 / imdb:tt...)",
             manual_ext_id,
         ));
@@ -1444,13 +1446,13 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         let manual_details = view! {
             <details class="subbox stack" prop:open=move || manual_open.get()>
                 <summary
-                    style="cursor:pointer;font-weight:600;font-size:13px;"
+                    class="ptr fw-600 fs-13"
                     on:click=move |ev| {
                         ev.prevent_default();
                         manual_open.update(|o| *o = !*o);
                     }
                 >"Or Add Manually"</summary>
-                <div class="stack" style="margin-top:8px;">{manual_fields}</div>
+                <div class="stack mt-8">{manual_fields}</div>
             </details>
         }
         .into_any();
@@ -1508,15 +1510,21 @@ fn sync_youtube_oauth_subs(
                 let fetched = i_field(sum, &["total_fetched"]);
                 let added = i_field(sum, &["added"]);
                 let updated = i_field(sum, &["updated"]);
-                let msg = format!(
-                    "Synced {fetched} YouTube subscription(s): {added} added, {updated} updated"
+                let msg = crate::api::sbuf!(
+                    "Synced ",
+                    fetched,
+                    " YouTube subscription(s): ",
+                    added,
+                    " added, ",
+                    updated,
+                    " updated"
                 );
                 app.toast("ok", msg.clone());
                 let _ = banner.try_set(Some(("ok".to_string(), msg)));
                 app.trigger_refresh();
             }
             Err(e) => {
-                let msg = format!("Subscription sync failed: {e}");
+                let msg = crate::api::fmt_pre("Subscription sync failed: ", &(e));
                 app.toast("danger", msg.clone());
                 let _ = banner.try_set(Some(("danger".to_string(), msg)));
             }
@@ -1649,14 +1657,12 @@ fn youtube_workspace(app: AppState) -> AnyView {
                 vec![
                     input_sig(
                         "text",
-                        "input-sm",
-                        "width:270px;",
+                        "input-sm w-270",
                         "Quick Grab URL (YouTube / feed)...",
                         grab_url,
                     ),
                     select_sig(
                         "input-sm",
-                        "",
                         vec![
                             (String::new(), "Default Quality".to_string()),
                             ("2160p".to_string(), "2160p (4K)".to_string()),
@@ -1734,16 +1740,25 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                             let _ =
                                                 yt_banner.try_set(Some(("warn".to_string(), msg)));
                                         } else if errs.is_empty() {
-                                            let msg = format!(
-                                                "Polled {polled} channel(s) · {queued} new video(s) queued"
+                                            let msg = crate::api::sbuf!(
+                                                "Polled ",
+                                                polled,
+                                                " channel(s) · ",
+                                                queued,
+                                                " new video(s) queued"
                                             );
                                             app.toast("ok", msg.clone());
                                             let _ =
                                                 yt_banner.try_set(Some(("ok".to_string(), msg)));
                                         } else {
-                                            let msg = format!(
-                                                "Polled {polled} channel(s) · {queued} queued · {} error(s)",
-                                                errs.len()
+                                            let msg = crate::api::sbuf!(
+                                                "Polled ",
+                                                polled,
+                                                " channel(s) · ",
+                                                queued,
+                                                " queued · ",
+                                                errs.len(),
+                                                " error(s)"
                                             );
                                             app.toast("warn", msg.clone());
                                             let _ =
@@ -1793,15 +1808,27 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                         } else if failed > 0 {
                                             (
                                                 "warn",
-                                                format!(
-                                                    "Queue run: {processed} processed ({succeeded} downloaded, {skipped} skipped, {failed} failed)"
+                                                crate::api::sbuf!(
+                                                    "Queue run: ",
+                                                    processed,
+                                                    " processed (",
+                                                    succeeded,
+                                                    " downloaded, ",
+                                                    skipped,
+                                                    " skipped, ",
+                                                    failed,
+                                                    " failed)"
                                                 ),
                                             )
                                         } else {
                                             (
                                                 "ok",
-                                                format!(
-                                                    "Queue run complete: {succeeded} downloaded, {skipped} skipped"
+                                                crate::api::sbuf!(
+                                                    "Queue run complete: ",
+                                                    succeeded,
+                                                    " downloaded, ",
+                                                    skipped,
+                                                    " skipped"
                                                 ),
                                             )
                                         };
@@ -1919,7 +1946,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                 kpi_card("Download & Remux Engine", "Built-in".to_string(), summary),
                 kpi_card(
                     "Subscribed Channels",
-                    format!("{ch_enabled} active / {ch_total} total"),
+                    crate::api::sbuf!(ch_enabled, " active / ", ch_total, " total"),
                     if ch_enabled == 0 && ch_total > 0 {
                         "Enable channels below to auto-poll".to_string()
                     } else {
@@ -1929,7 +1956,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                 kpi_card(
                     "Queued & Active Downloads",
                     queued.to_string(),
-                    format!("{vid_total} total tracked videos"),
+                    crate::api::fmt_suf(&(vid_total), " total tracked videos"),
                 ),
                 kpi_card(
                     "Failed Downloads",
@@ -1944,7 +1971,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
         let Some((tone, msg)) = yt_banner.get() else {
             return empty();
         };
-        let cls = format!("banner {tone}");
+        let cls = crate::api::fmt_pre("banner ", &(tone));
         view! {
             <div class=cls role="status">
                 <span>{msg}</span>
@@ -1961,7 +1988,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
             let redirect_uri = if origin.is_empty() {
                 "/api/v1/youtube/oauth/callback".to_string()
             } else {
-                format!("{origin}/api/v1/youtube/oauth/callback")
+                crate::api::fmt_suf(&(origin), "/api/v1/youtube/oauth/callback")
             };
             let redirect_copy = redirect_uri.clone();
 
@@ -2039,7 +2066,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                                         let updated = i_field(sum, &["updated"]);
                                                         app.toast(
                                                             "ok",
-                                                            format!("Takeout import: {fetched} parsed ({added} added, {updated} updated)"),
+                                                            crate::api::sbuf!("Takeout import: ", fetched, " parsed (", added, " added, ", updated, " updated)"),
                                                         );
                                                         app.trigger_refresh();
                                                     }
@@ -2153,7 +2180,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                                                     let added = i_field(sum, &["added"]);
                                                                     app.toast(
                                                                         "ok",
-                                                                        format!("Cookies sync: {fetched} found ({added} new)"),
+                                                                        crate::api::sbuf!("Cookies sync: ", fetched, " found (", added, " new)"),
                                                                     );
                                                                     app.trigger_refresh();
                                                                 }
@@ -2226,9 +2253,9 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                             _ => "info",
                                         };
                                         let sub_line = if handle.is_empty() {
-                                            format!("Scope: {scope}")
+                                            crate::api::fmt_pre("Scope: ", &(scope))
                                         } else {
-                                            format!("{handle} · Scope: {scope}")
+                                            crate::api::sbuf!(handle, " · Scope: ", scope)
                                         };
                                         let mut meta_kids = vec![
                                             el(
@@ -2255,7 +2282,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                         el(
                                             "subbox row",
                                             vec![
-                                                el_s("", "min-width:0;flex:1;", meta_kids),
+                                                el("mw-0 f-1", meta_kids),
                                                 el(
                                                     "flex wrap",
                                                     vec![
@@ -2394,7 +2421,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                                                 let msg = if lbl.is_empty() {
                                                                     "Google account connected — syncing subscriptions...".to_string()
                                                                 } else {
-                                                                    format!("Connected {lbl} — syncing subscriptions...")
+                                                                    crate::api::fmt_wrap("Connected ", &(lbl), " — syncing subscriptions...")
                                                                 };
                                                                 app.toast("ok", msg);
                                                                 app.trigger_refresh();
@@ -2404,7 +2431,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                                                 let msg = if err.is_empty() {
                                                                     "Google Sign-In failed or was cancelled.".to_string()
                                                                 } else {
-                                                                    format!("Google Sign-In failed: {err}")
+                                                                    crate::api::fmt_pre("Google Sign-In failed: ", &(err))
                                                                 };
                                                                 app.toast("danger", msg.clone());
                                                                 let _ = yt_banner.try_set(Some(("danger".to_string(), msg)));
@@ -2556,7 +2583,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                                                         .unwrap_or("YouTube Account");
                                                                     app.toast(
                                                                         "ok",
-                                                                        format!("Connected {lbl} — syncing subscriptions..."),
+                                                                        crate::api::fmt_wrap("Connected ", &(lbl), " — syncing subscriptions..."),
                                                                     );
                                                                     app.trigger_refresh();
                                                                     sync_youtube_oauth_subs(app, oauth_sync_busy, yt_banner);
@@ -2565,9 +2592,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                                                 "pending" => {
                                                                     if b_field(&pr, &["slow_down"]) {
                                                                         interval_s = (interval_s + 5).min(60);
-                                                                        let _ = device_poll_status.try_set(format!(
-                                                                            "Waiting for approval (polling every {interval_s}s)..."
-                                                                        ));
+                                                                        let _ = device_poll_status.try_set(crate::api::fmt_wrap("Waiting for approval (polling every ", &(interval_s), "s)..."));
                                                                     } else {
                                                                         let _ = device_poll_status.try_set(
                                                                             "Waiting for approval in Google...".to_string(),
@@ -2592,7 +2617,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                                             }
                                                         }
                                                         Err(e) => {
-                                                            let msg = format!("Device poll failed: {e}");
+                                                            let msg = crate::api::fmt_pre("Device poll failed: ", &(e));
                                                             let _ = device_poll_status.try_set(msg.clone());
                                                             app.toast("danger", msg);
                                                             break;
@@ -2647,10 +2672,10 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                         <div class="row">
                                             <div>
                                                 <div class="field-label">"Google Device Code"</div>
-                                                <div class="mono" style="font-size:20px;font-weight:700;">{code}</div>
+                                                <div class="mono fs-20 fw-700">{code}</div>
                                                 <div class="field-hint">
                                                     {if rem > 0 {
-                                                        format!("{st_msg} · Expires in {}", fmt_duration(rem))
+                                                        crate::api::sbuf!(st_msg, " · Expires in ", fmt_duration(rem))
                                                     } else {
                                                         st_msg
                                                     }}
@@ -2680,8 +2705,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                             let creds_section = view! {
                                 <details class="subbox stack" prop:open=move || oauth_creds_open.get()>
                                     <summary
-                                        class="row"
-                                        style="cursor:pointer;font-weight:600;font-size:13px;"
+                                        class="row ptr fw-600 fs-13"
                                         on:click=move |ev| {
                                             ev.prevent_default();
                                             oauth_creds_open.update(|o| *o = !*o);
@@ -2693,28 +2717,27 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                                 if cid_configured { "ok" } else { "warn" },
                                                 if cid_configured { "Client ID Ready" } else { "Setup Needed" }.to_string(),
                                             )}
-                                            {sec_configured.then(|| status_badge("info", format!("Secret: {sec_hint}")))}
+                                            {sec_configured.then(|| status_badge("info", crate::api::fmt_pre("Secret: ", &(sec_hint))))}
                                             {(!cred_src.is_empty()).then(|| status_badge("", cred_src.clone()))}
                                         </span>
                                     </summary>
-                                    <div class="stack" style="margin-top:10px;">
+                                    <div class="stack mt-10">
                                         <div class="field-hint">
                                             "1. Enable YouTube Data API v3 & create an OAuth Client ID in Google Cloud Console. 2. Add the Authorized Redirect URI below. 3. Paste Client ID & Secret and click Save Credentials."
                                         </div>
                                         <div class="subbox row">
-                                            <div style="min-width:0;flex:1;">
+                                            <div class="mw-0 f-1">
                                                 <div class="field-label">"Authorized Redirect URI"</div>
-                                                <div class="mono trunc" style="font-size:12px;">{redirect_uri.clone()}</div>
+                                                <div class="mono trunc fs-12">{redirect_uri.clone()}</div>
                                             </div>
                                             {btn("btn xs", "Copy URI", move || {
                                                 copy_to_clipboard(app, redir_for_copy.clone(), "Redirect URI copied");
                                             })}
                                         </div>
                                         <div class="two-col">
-                                            {input_sig("text", "", "", "Google OAuth Client ID", oauth_cid)}
+                                            {input_sig("text", "", "Google OAuth Client ID", oauth_cid)}
                                             {input_sig(
                                                 "password",
-                                                "",
                                                 "",
                                                 if sec_configured { "Client Secret (leave blank to keep existing)" } else { "Google OAuth Client Secret" },
                                                 oauth_sec,
@@ -2800,13 +2823,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
             el(
                 "flex",
                 vec![
-                    input_sig(
-                        "text",
-                        "input-sm",
-                        "",
-                        "Add @handle, URL, or UC...",
-                        add_ch_in,
-                    ),
+                    input_sig("text", "input-sm", "Add @handle, URL, or UC...", add_ch_in),
                     btn_dyn(
                         || "btn sm primary",
                         move || add_ch_busy.get(),
@@ -2846,9 +2863,19 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                             .and_then(Value::as_i64)
                                             .unwrap_or(0);
                                         let msg = if queued > 0 {
-                                            format!("Added {ch_title} · {queued} video(s) queued")
+                                            crate::api::sbuf!(
+                                                "Added ",
+                                                ch_title,
+                                                " · ",
+                                                queued,
+                                                " video(s) queued"
+                                            )
                                         } else {
-                                            format!("Added {ch_title} (auto-download enabled)")
+                                            crate::api::fmt_wrap(
+                                                "Added ",
+                                                &(ch_title),
+                                                " (auto-download enabled)",
+                                            )
                                         };
                                         app.toast("ok", msg);
                                         app.trigger_refresh();
@@ -2891,7 +2918,11 @@ fn youtube_workspace(app: AppState) -> AnyView {
                             btn_dis("btn xs primary", act_lbl.to_string(), busy_dis, move || {
                                 fire_post_silent(
                                     app,
-                                    format!("/api/v1/youtube/videos/{}/action", url_encode(&id)),
+                                    crate::api::fmt_wrap(
+                                        "/api/v1/youtube/videos/",
+                                        &(url_encode(&id)),
+                                        "/action",
+                                    ),
                                     json!({ "action": "download" }),
                                     "Video queued for download",
                                     true,
@@ -2962,8 +2993,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                     strong_t(title),
                                     status_badge(
                                         "info",
-                                        format!(
-                                            "{}{}{}",
+                                        crate::api::sbuf!(
                                             if q.is_empty() { "best" } else { &q },
                                             if cont.is_empty() { "" } else { " · " },
                                             cont
@@ -2973,9 +3003,10 @@ fn youtube_workspace(app: AppState) -> AnyView {
                             ),
                             div_t(
                                 "field-hint trunc",
-                                format!(
-                                    "Codec: {} · Root: {}",
+                                crate::api::sbuf!(
+                                    "Codec: ",
                                     if vc.is_empty() { "auto" } else { &vc },
+                                    " · Root: ",
                                     if out_root.is_empty() {
                                         "default"
                                     } else {
@@ -3045,11 +3076,10 @@ fn youtube_workspace(app: AppState) -> AnyView {
                         el(
                             "row",
                             vec![
-                                el_s(
-                                    "",
-                                    "min-width:0;flex:1;",
+                                el(
+                                    "mw-0 f-1",
                                     vec![
-                                        div_ts("trunc sensitive-text", "font-weight:600;", title),
+                                        div_t("trunc sensitive-text fw-600", title),
                                         div_t("field-hint trunc", handle),
                                     ],
                                 ),
@@ -3061,13 +3091,16 @@ fn youtube_workspace(app: AppState) -> AnyView {
                         ),
                         div_t(
                             "field-hint",
-                            format!(
-                                "{}{dl_cnt} downloaded · {q_cnt} queued",
+                            crate::api::sbuf!(
                                 if source.is_empty() {
                                     String::new()
                                 } else {
-                                    format!("{source} · ")
-                                }
+                                    crate::api::fmt_suf(&(source), " · ")
+                                },
+                                dl_cnt,
+                                " downloaded · ",
+                                q_cnt,
+                                " queued"
                             ),
                         ),
                     ];
@@ -3132,9 +3165,10 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                     poll_ch_busy.set(Some(cid.clone()));
                                     spawn_local(async move {
                                         let res = api_post(
-                                            &format!(
-                                                "/api/v1/youtube/channels/{}/poll",
-                                                url_encode(&cid)
+                                            &crate::api::fmt_wrap(
+                                                "/api/v1/youtube/channels/",
+                                                &(url_encode(&cid)),
+                                                "/poll",
                                             ),
                                             json!({}),
                                         )
@@ -3146,8 +3180,16 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                                 let disc = i_field(&v, &["discovered_new"]);
                                                 let queued = i_field(&v, &["queued"]);
                                                 let skipped = i_field(&v, &["skipped"]);
-                                                let msg = format!(
-                                                    "Channel polled: {seen} entries, {disc} new, {queued} queued ({skipped} skipped)"
+                                                let msg = crate::api::sbuf!(
+                                                    "Channel polled: ",
+                                                    seen,
+                                                    " entries, ",
+                                                    disc,
+                                                    " new, ",
+                                                    queued,
+                                                    " queued (",
+                                                    skipped,
+                                                    " skipped)"
                                                 );
                                                 app.toast(
                                                     if queued > 0 { "ok" } else { "info" },
@@ -3211,7 +3253,13 @@ fn youtube_workspace(app: AppState) -> AnyView {
                         let _ = ytdl_preview.try_set(v);
                         app.toast(
                             "info",
-                            format!("Dry-run: {ch_cnt} channel(s), {pr_cnt} preset(s)"),
+                            crate::api::sbuf!(
+                                "Dry-run: ",
+                                ch_cnt,
+                                " channel(s), ",
+                                pr_cnt,
+                                " preset(s)"
+                            ),
                         );
                     } else if ch_cnt == 0 && pr_cnt == 0 {
                         let msg = "Parsed 0 channels and 0 presets — check YAML format or click Load Example YAML.".to_string();
@@ -3220,9 +3268,23 @@ fn youtube_workspace(app: AppState) -> AnyView {
                     } else {
                         let _ = ytdl_yaml_open.try_set(false);
                         let msg = if warns > 0 {
-                            format!("Imported {ch_cnt} channel(s) & {pr_cnt} preset(s) ({warns} warning(s))")
+                            crate::api::sbuf!(
+                                "Imported ",
+                                ch_cnt,
+                                " channel(s) & ",
+                                pr_cnt,
+                                " preset(s) (",
+                                warns,
+                                " warning(s))"
+                            )
                         } else {
-                            format!("Imported {ch_cnt} channel(s) & {pr_cnt} preset(s)")
+                            crate::api::sbuf!(
+                                "Imported ",
+                                ch_cnt,
+                                " channel(s) & ",
+                                pr_cnt,
+                                " preset(s)"
+                            )
                         };
                         app.toast("ok", msg.clone());
                         let _ = yt_banner.try_set(Some(("ok".to_string(), msg)));
@@ -3289,10 +3351,10 @@ Plex TV Show by Date:
             ),
             view! {
                 <details class="subbox">
-                    <summary style="cursor:pointer;font-size:12.5px;font-weight:600;">
+                    <summary class="ptr fs-125 fw-600">
                         "Optional: config.yaml (custom presets)"
                     </summary>
-                    <div style="margin-top:8px;">
+                    <div class="mt-8">
                         {textarea_sig("4", "mono", "Optional ytdl-sub config.yaml (presets: ...)", ytdl_cfg_txt)}
                     </div>
                 </details>
@@ -3315,17 +3377,11 @@ Plex TV Show by Date:
                         .collect();
                     kids.push(div_t(
                         "banner info",
-                        format!(
-                            "Preview: {} channel(s) ({}), {} preset(s), {} warning(s)",
-                            chans.len(),
-                            if names.is_empty() {
+                        crate::api::sbuf!("Preview: ", chans.len(), " channel(s) (", if names.is_empty() {
                                 "none".to_string()
                             } else {
                                 names.join(", ")
-                            },
-                            prs.len(),
-                            warns.len()
-                        ),
+                            }, "), ", prs.len(), " preset(s), ", warns.len(), " warning(s)"),
                     ));
                 }
                 el("stack", kids)
@@ -3381,7 +3437,7 @@ fn format_item_label(it: &Value) -> String {
     let title = s_field(it, &["title"]);
     let yr = i_field(it, &["year"]);
     if yr > 0 {
-        format!("{title} ({yr})")
+        crate::api::sbuf!(title, " (", yr, ")")
     } else {
         title.to_string()
     }
@@ -3411,7 +3467,7 @@ fn render_kometa_rule_row(app: AppState, r: Value, rule_busy: RwSignal<Option<St
         sub_parts.push(btype.replace('_', " "));
     }
     if !sched.is_empty() {
-        sub_parts.push(format!("Schedule: {sched}"));
+        sub_parts.push(crate::api::fmt_pre("Schedule: ", &(sched)));
     }
     sub_parts.push(if enabled { "Active" } else { "Disabled" }.to_string());
 
@@ -3423,9 +3479,8 @@ fn render_kometa_rule_row(app: AppState, r: Value, rule_busy: RwSignal<Option<St
     el(
         "subbox row",
         vec![
-            el_s(
-                "stack",
-                "min-width:0;flex:1;gap:4px;",
+            el(
+                "stack mw-0 f-1 g-4",
                 vec![
                     el(
                         "flex wrap",
@@ -3453,7 +3508,10 @@ fn render_kometa_rule_row(app: AppState, r: Value, rule_busy: RwSignal<Option<St
                             rule_busy.set(Some(rid.clone()));
                             spawn_local(async move {
                                 let res = api_put(
-                                    &format!("/api/v1/collections/rules/{}", url_encode(&rid)),
+                                    &crate::api::fmt_pre(
+                                        "/api/v1/collections/rules/",
+                                        &(url_encode(&rid)),
+                                    ),
                                     json!({ "enabled": !enabled }),
                                 )
                                 .await;
@@ -3486,9 +3544,9 @@ fn render_kometa_rule_row(app: AppState, r: Value, rule_busy: RwSignal<Option<St
                             let rid = id_del.clone();
                             rule_busy.set(Some(rid.clone()));
                             spawn_local(async move {
-                                let res = api_delete(&format!(
-                                    "/api/v1/collections/rules/{}",
-                                    url_encode(&rid)
+                                let res = api_delete(&crate::api::fmt_pre(
+                                    "/api/v1/collections/rules/",
+                                    &(url_encode(&rid)),
                                 ))
                                 .await;
                                 let _ = rule_busy.try_set(None);
@@ -3526,13 +3584,13 @@ fn render_overlay_studio_body(
             } else {
                 clean_ct
             };
-            format!("data:{ct};base64,{clean_b64}")
+            crate::api::sbuf!("data:", ct, ";base64,", clean_b64)
         } else {
             let direct = s_field(&prev, &["clean_url", "original_url", "poster_url"]).to_string();
             if !direct.is_empty() {
                 direct
             } else if !item_id.is_empty() {
-                format!("/api/v1/posters/{}?original=1", url_encode(&item_id))
+                crate::api::fmt_wrap("/api/v1/posters/", &(url_encode(&item_id)), "?original=1")
             } else {
                 String::new()
             }
@@ -3546,7 +3604,7 @@ fn render_overlay_studio_body(
             } else {
                 ov_ct
             };
-            format!("data:{ct};base64,{ov_b64}")
+            crate::api::sbuf!("data:", ct, ";base64,", ov_b64)
         } else {
             s_field(&prev, &["overlaid_url", "preview_url", "rendered_url"]).to_string()
         };
@@ -3564,7 +3622,7 @@ fn render_overlay_studio_body(
                 if rk.is_empty() {
                     empty()
                 } else {
-                    span_t("badge mono", format!("Plex #{rk}"))
+                    span_t("badge mono", crate::api::fmt_pre("Plex #", &(rk)))
                 },
             ],
         )];
@@ -3601,7 +3659,7 @@ fn render_overlay_studio_body(
             }
             kids.push(el("overlay-compare", thumbs));
         }
-        kids.push(view! { <RawJsonDetails value=redact_preview_json(prev) /> }.into_any());
+        kids.push(raw_json(redact_preview_json(prev), "Inspect raw JSON"));
         return el("stack", kids);
     }
 
@@ -3640,7 +3698,7 @@ fn render_overlay_studio_body(
             ("Synced", synced.to_string(), "kv-val"),
             (
                 "To Add / Remove",
-                format!("+{added} / -{removed}"),
+                crate::api::sbuf!("+", added, " / -", removed),
                 "kv-val",
             ),
         ]));
@@ -3676,8 +3734,8 @@ fn render_overlay_studio_body(
                                 sec
                             },
                         ),
-                        td_t("mono", format!("+{n_add}")),
-                        td_t("mono", format!("-{n_rem}")),
+                        td_t("mono", crate::api::fmt_pre("+", &(n_add))),
+                        td_t("mono", crate::api::fmt_pre("-", &(n_rem))),
                         td_t("mono", n_keep.to_string()),
                         td_t("mono", n_unm.to_string()),
                         td_v("", st_badge),
@@ -3700,13 +3758,13 @@ fn render_overlay_studio_body(
         if !missing.is_empty() {
             kids.push(div_t(
                 "field-hint",
-                format!(
-                    "{} missing candidate title(s) not yet in library.",
-                    missing.len()
+                crate::api::fmt_suf(
+                    &(missing.len()),
+                    " missing candidate title(s) not yet in library.",
                 ),
             ));
         }
-        kids.push(view! { <RawJsonDetails value=diff /> }.into_any());
+        kids.push(raw_json(diff, "Inspect raw JSON"));
         return el("stack", kids);
     }
 
@@ -3747,7 +3805,7 @@ fn render_overlay_studio_body(
                 let rk = s_field(st, &["plex_item_rating_key"]).to_string();
                 let cid = s_field(st, &["catalog_item_id"]).to_string();
                 let title = if cid.is_empty() {
-                    format!("Plex #{rk}")
+                    crate::api::fmt_pre("Plex #", &(rk))
                 } else {
                     lib_items
                         .iter()
@@ -3789,7 +3847,7 @@ fn render_overlay_studio_body(
             rows,
         ));
     }
-    kids.push(view! { <RawJsonDetails value=ov /> }.into_any());
+    kids.push(raw_json(ov, "Inspect raw JSON"));
     el("stack", kids)
 }
 
@@ -3870,7 +3928,7 @@ fn collections_workspace(app: AppState) -> AnyView {
 
     let explainer = view! {
         <div class="explainer-banner">
-            <div class="stack" style="gap:4px;">
+            <div class="stack g-4">
                 <div>
                     <strong>"Collections"</strong>
                     " — Auto-synced Plex collections built from Monarr rules or imported Kometa YAML."
@@ -3917,41 +3975,41 @@ fn collections_workspace(app: AppState) -> AnyView {
             ),
         };
 
-        view! {
-            <div class="kpi-grid">
-                <KpiCard
-                    label="Rules".to_string()
-                    value=total_rules.to_string()
-                    detail=format!("{enabled_rules} enabled · {col_rules} collection / {ov_rules} overlay")
-                />
-                <KpiCard
-                    label="Applied Overlays".to_string()
-                    value=applied_cnt.to_string()
-                    detail=if applied_cnt == 0 {
-                        "No active badges applied".to_string()
-                    } else {
-                        "Active in Plex (originals preserved)".to_string()
-                    }
-                    tone={if applied_cnt > 0 { "ok" } else { "" }}
-                />
-                <KpiCard
-                    label="Backed-Up Originals".to_string()
-                    value=fmt_bytes(originals_bytes)
-                    detail=if total_states == 0 {
-                        "Backups created on first overlay".to_string()
-                    } else {
-                        format!("{total_states} poster backup(s) tracked")
-                    }
-                />
-                <KpiCard
-                    label="Plex Status".to_string()
-                    value=plex_val
-                    detail=plex_detail
-                    tone=plex_tone
-                />
-            </div>
-        }
-        .into_any()
+        let kpi_children = vec![
+            kpi_card(
+                "Rules",
+                total_rules.to_string(),
+                crate::api::sbuf!(
+                    enabled_rules,
+                    " enabled · ",
+                    col_rules,
+                    " collection / ",
+                    ov_rules,
+                    " overlay"
+                ),
+            ),
+            crate::components::dom::kpi_tone(
+                "Applied Overlays",
+                applied_cnt.to_string(),
+                if applied_cnt == 0 {
+                    "No active badges applied".to_string()
+                } else {
+                    "Active in Plex (originals preserved)".to_string()
+                },
+                if applied_cnt > 0 { "ok" } else { "" },
+            ),
+            kpi_card(
+                "Backed-Up Originals",
+                fmt_bytes(originals_bytes),
+                if total_states == 0 {
+                    "Backups created on first overlay".to_string()
+                } else {
+                    crate::api::fmt_suf(&(total_states), " poster backup(s) tracked")
+                },
+            ),
+            crate::components::dom::kpi_tone("Plex Status", plex_val, plex_detail, plex_tone),
+        ];
+        el("kpi-grid", kpi_children)
     });
 
     let run_overlay_apply = move |dry_run: bool| {
@@ -3981,18 +4039,28 @@ fn collections_workspace(app: AppState) -> AnyView {
 
                     if dry_run {
                         let msg = if !reason.is_empty() {
-                            format!("Overlay dry-run: {eligible} eligible · {reason}")
+                            crate::api::sbuf!("Overlay dry-run: ", eligible, " eligible · ", reason)
                         } else {
-                            format!(
-                                "Overlay dry-run: {count} evaluated, {skipped} unchanged ({eligible} eligible Plex items)"
+                            crate::api::sbuf!(
+                                "Overlay dry-run: ",
+                                count,
+                                " evaluated, ",
+                                skipped,
+                                " unchanged (",
+                                eligible,
+                                " eligible Plex items)"
                             )
                         };
                         app.toast("info", msg);
                     } else if applied > 0 {
                         app.toast(
                             "ok",
-                            format!(
-                                "Applied overlays to {applied} poster(s) ({skipped} unchanged)"
+                            crate::api::sbuf!(
+                                "Applied overlays to ",
+                                applied,
+                                " poster(s) (",
+                                skipped,
+                                " unchanged)"
                             ),
                         );
                         app.trigger_refresh();
@@ -4003,14 +4071,18 @@ fn collections_workspace(app: AppState) -> AnyView {
                             "info"
                         };
                         let msg = if !reason.is_empty() {
-                            format!("0 overlays applied — {reason}")
+                            crate::api::fmt_pre("0 overlays applied — ", &(reason))
                         } else if !plex_ok {
                             "0 overlays applied — configure Plex server URL & token first."
                                 .to_string()
                         } else if eligible == 0 {
                             "0 overlays applied — no Plex items linked to your catalog (sync Plex first).".to_string()
                         } else {
-                            format!("0 overlays applied — all {skipped} eligible item(s) are already up-to-date.")
+                            crate::api::fmt_wrap(
+                                "0 overlays applied — all ",
+                                &(skipped),
+                                " eligible item(s) are already up-to-date.",
+                            )
                         };
                         app.toast(tone, msg);
                         app.trigger_refresh();
@@ -4113,9 +4185,9 @@ fn collections_workspace(app: AppState) -> AnyView {
                                     let _ = preview_out.try_set(Value::Null);
                                     let _ = diff_out.try_set(v);
                                     let msg = if dry {
-                                        format!("Sync preview (dry-run): {synced} collection(s), +{added} / -{removed}")
+                                        crate::api::sbuf!("Sync preview (dry-run): ", synced, " collection(s), +", added, " / -", removed)
                                     } else {
-                                        format!("Synced {synced} collection(s) to Plex (+{added} / -{removed})")
+                                        crate::api::sbuf!("Synced ", synced, " collection(s) to Plex (+", added, " / -", removed, ")")
                                     };
                                     app.toast("ok", msg);
                                     app.trigger_refresh();
@@ -4167,7 +4239,7 @@ fn collections_workspace(app: AppState) -> AnyView {
                             if cnt == 0 {
                                 "No active poster overlays to revert".to_string()
                             } else {
-                                format!("Revert {cnt} overlaid Plex poster(s) back to clean originals")
+                                crate::api::fmt_wrap("Revert ", &(cnt), " overlaid Plex poster(s) back to clean originals")
                             }
                         }
                         on:click=move |_| {
@@ -4177,11 +4249,9 @@ fn collections_workspace(app: AppState) -> AnyView {
                             }
                             app.danger_confirm.set(Some(DangerConfirmReq {
                                 title: "Revert All Poster Overlays".to_string(),
-                                subtitle: format!("Restores {cnt} clean original poster(s) in Plex"),
-                                blast_summary: format!(
-                                    "Reverts {cnt} overlaid Plex poster(s) back to backed-up clean original artwork."
-                                ),
-                                confirm_label: format!("Revert {cnt} Overlay(s)"),
+                                subtitle: crate::api::fmt_wrap("Restores ", &(cnt), " clean original poster(s) in Plex"),
+                                blast_summary: crate::api::fmt_wrap("Reverts ", &(cnt), " overlaid Plex poster(s) back to backed-up clean original artwork."),
+                                confirm_label: crate::api::fmt_wrap("Revert ", &(cnt), " Overlay(s)"),
                                 ack_label: Some(
                                     "I want to remove rendered overlay badges and restore backed-up clean original posters in Plex."
                                         .to_string(),
@@ -4189,7 +4259,7 @@ fn collections_workspace(app: AppState) -> AnyView {
                                 endpoint: "/api/v1/collections/overlays/reset".to_string(),
                                 method: "POST".to_string(),
                                 payload: json!({}),
-                                on_done_msg: format!("Reverted {cnt} overlay(s) to clean originals"),
+                                on_done_msg: crate::api::fmt_wrap("Reverted ", &(cnt), " overlay(s) to clean originals"),
                             }));
                         }
                     >
@@ -4221,18 +4291,33 @@ fn collections_workspace(app: AppState) -> AnyView {
             let extra = if reason.is_empty() {
                 String::new()
             } else {
-                format!(" — {reason}")
+                crate::api::fmt_pre(" — ", &(reason))
             };
             (
                 "banner info",
-                format!(
-                    "Overlay Dry-Run: {eligible} eligible Plex item(s), {count} evaluated, {skipped} already up-to-date{extra}"
+                crate::api::sbuf!(
+                    "Overlay Dry-Run: ",
+                    eligible,
+                    " eligible Plex item(s), ",
+                    count,
+                    " evaluated, ",
+                    skipped,
+                    " already up-to-date",
+                    extra
                 ),
             )
         } else if applied > 0 {
             (
                 "banner ok",
-                format!("Applied overlays to {applied} item(s) ({skipped} unchanged, {eligible} eligible)."),
+                crate::api::sbuf!(
+                    "Applied overlays to ",
+                    applied,
+                    " item(s) (",
+                    skipped,
+                    " unchanged, ",
+                    eligible,
+                    " eligible)."
+                ),
             )
         } else {
             let tone = if !plex_ok || eligible == 0 {
@@ -4247,11 +4332,22 @@ fn collections_workspace(app: AppState) -> AnyView {
             } else if eligible == 0 {
                 "No synced Plex items matched your library catalog yet.".to_string()
             } else {
-                format!("All {skipped} eligible item(s) already have matching overlays.")
+                crate::api::fmt_wrap(
+                    "All ",
+                    &(skipped),
+                    " eligible item(s) already have matching overlays.",
+                )
             };
             (
                 tone,
-                format!("Applied 0 overlays ({eligible} eligible, {skipped} skipped) — {why}"),
+                crate::api::sbuf!(
+                    "Applied 0 overlays (",
+                    eligible,
+                    " eligible, ",
+                    skipped,
+                    " skipped) — ",
+                    why
+                ),
             )
         };
 
@@ -4334,9 +4430,9 @@ fn collections_workspace(app: AppState) -> AnyView {
         preview_err.set(None);
         picker_open.set(false);
         spawn_local(async move {
-            let ep = format!(
-                "/api/v1/collections/overlays/preview/{}",
-                url_encode(&target_id)
+            let ep = crate::api::fmt_pre(
+                "/api/v1/collections/overlays/preview/",
+                &(url_encode(&target_id)),
             );
             let res = api_post(&ep, json!({})).await;
             let orig_res = if res.is_ok() {
@@ -4379,10 +4475,10 @@ fn collections_workspace(app: AppState) -> AnyView {
     };
 
     let media_picker = view! {
-        <div style="position:relative;flex:1;min-width:220px;">
+        <div class="pos-rel f-220">
             <input
                 type="text"
-                style="width:100%;"
+                class="w-full"
                 placeholder="Search library title (or paste Catalog ID)..."
                 prop:value=move || picker_query.get()
                 on:focus=move |_| {
@@ -4459,8 +4555,7 @@ fn collections_workspace(app: AppState) -> AnyView {
                             view! {
                                 <button
                                     type="button"
-                                    class="btn ghost sm row"
-                                    style="width:100%;justify-content:space-between;text-align:left;"
+                                    class="btn ghost sm row w-full jc-sb ta-l"
                                     on:mousedown=move |ev| {
                                         ev.prevent_default();
                                         preview_id.set(id.clone());
@@ -4479,11 +4574,11 @@ fn collections_workspace(app: AppState) -> AnyView {
                 };
                 view! {
                     <div class="picker-dropdown">
-                        <div class="row" style="padding:2px 4px;">
+                        <div class="row p-2-4">
                             <span class="field-hint">"Select Library Title"</span>
                             {btn("btn xs ghost", "Close", move || picker_open.set(false))}
                         </div>
-                        <div class="stack" style="gap:2px;">{rows}</div>
+                        <div class="stack g-2">{rows}</div>
                     </div>
                 }
                 .into_any()
@@ -4575,7 +4670,11 @@ fn collections_workspace(app: AppState) -> AnyView {
                         let _ = yaml_preview.try_set(v);
                         app.toast(
                             "info",
-                            format!("Validated YAML: {} rule(s) parsed", parsed_rules.len()),
+                            crate::api::fmt_wrap(
+                                "Validated YAML: ",
+                                &(parsed_rules.len()),
+                                " rule(s) parsed",
+                            ),
                         );
                     } else if imported == 0 && parsed_rules.is_empty() {
                         let msg = "0 rules imported — check YAML sections (collections, dynamic_collections, overlays) or Load Example YAML.".to_string();
@@ -4584,9 +4683,15 @@ fn collections_workspace(app: AppState) -> AnyView {
                     } else {
                         let _ = yaml_open.try_set(false);
                         let msg = if warns > 0 {
-                            format!("Imported {imported} rule(s) ({warns} warning(s))")
+                            crate::api::sbuf!(
+                                "Imported ",
+                                imported,
+                                " rule(s) (",
+                                warns,
+                                " warning(s))"
+                            )
                         } else {
-                            format!("Imported {imported} rule(s)")
+                            crate::api::fmt_wrap("Imported ", &(imported), " rule(s)")
                         };
                         app.toast("ok", msg);
                         app.trigger_refresh();
@@ -4677,17 +4782,13 @@ overlays:
                             let n = s_field(r, &["name"]).to_string();
                             let rk = s_field(r, &["rule_kind"]).to_string();
                             let tone = if rk == "overlay" { "badge violet" } else { "badge info" };
-                            span_t(tone, format!("{n} ({rk})"))
+                            span_t(tone, crate::api::sbuf!(n, " (", rk, ")"))
                         })
                         .collect();
                     kids.push(el(
                         "subbox stack",
                         vec![
-                            strong_t(format!(
-                                "Dry-Run Validation: {} rule(s) parsed · {} warning(s)",
-                                pr.len(),
-                                warns.len()
-                            )),
+                            strong_t(crate::api::sbuf!("Dry-Run Validation: ", pr.len(), " rule(s) parsed · ", warns.len(), " warning(s)")),
                             if chips.is_empty() {
                                 div_t("field-hint", "No rules found in YAML.".to_string())
                             } else {

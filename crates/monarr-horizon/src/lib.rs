@@ -1095,7 +1095,7 @@ impl HorizonEngine {
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
-                breaker.record_failure(e.to_string());
+                breaker.record_failure(monarr_kernel::http::redact_error(&e));
                 return Err(TmdbEnrichErr::Transient);
             }
         };
@@ -1120,7 +1120,7 @@ impl HorizonEngine {
         }
 
         breaker.record_success();
-        resp.json::<Value>()
+        monarr_kernel::http::read_bounded_json::<Value>(resp, 2 * 1024 * 1024)
             .await
             .map_err(|_| TmdbEnrichErr::Transient)
     }
@@ -1953,7 +1953,15 @@ mod tests {
             args: vec![],
             timeout: std::time::Duration::from_secs(5),
         };
-        let out = backend.adjudicate("hello-curator").await.unwrap();
+        // Public adjudicate() rejects unallowlisted binaries fail-closed.
+        assert!(matches!(
+            backend.adjudicate("hello-curator").await.unwrap_err(),
+            monarr_core::MonarrError::Policy(_)
+        ));
+        let out = backend
+            .adjudicate_raw_for_test("hello-curator")
+            .await
+            .unwrap();
         assert_eq!(out, "hello-curator");
 
         // Verify malformed output rejection
@@ -1972,15 +1980,63 @@ mod tests {
         };
         assert!(parse_and_validate_decision(&out, &dummy_conflict).is_err());
 
-        // Test timeout enforcement using `sleep`
+        // Test timeout enforcement including large stdin write (> pipe buffer) using `sleep`
         let slow = CliCuratorBackend {
             label: "llm:slow".into(),
             program: "sleep".into(),
             args: vec!["5".into()],
-            timeout: std::time::Duration::from_millis(100),
+            timeout: std::time::Duration::from_millis(150),
         };
-        let err = slow.adjudicate("hi").await.unwrap_err();
-        assert!(err.to_string().contains("timed out"));
+        let huge_prompt = "P".repeat(512 * 1024);
+        let started = std::time::Instant::now();
+        let err = slow
+            .adjudicate_raw_for_test(&huge_prompt)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "got {err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "stdin write must be bounded by timeout"
+        );
+
+        // Allowlist rejects arbitrary shells, traversal, metacharacters, and injected codex models.
+        for bad_prog in [
+            "sh",
+            "/bin/bash",
+            "python3",
+            "curl",
+            "../claude",
+            "/usr/local/bin/claude;id",
+        ] {
+            let cfg = HorizonCuratorConfig {
+                cli_program: Some(bad_prog.into()),
+                ..Default::default()
+            };
+            assert!(
+                CliCuratorBackend::for_preset("cli", &cfg).is_err(),
+                "expected cli_program={bad_prog:?} to be rejected"
+            );
+        }
+        let ok_cli = CliCuratorBackend::for_preset(
+            "cli",
+            &HorizonCuratorConfig {
+                cli_program: Some("/usr/local/bin/claude".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_cli.program, "/usr/local/bin/claude");
+
+        for bad_model in ["sonnet\"; evil=true", "gpt-4\ninjected", "--flag", "a b"] {
+            let cfg = HorizonCuratorConfig {
+                model: Some(bad_model.into()),
+                ..Default::default()
+            };
+            assert!(
+                CliCuratorBackend::for_preset("codex", &cfg).is_err(),
+                "expected model={bad_model:?} to be rejected"
+            );
+        }
     }
 
     #[tokio::test]

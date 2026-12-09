@@ -1,14 +1,13 @@
 use crate::api::{
-    api_get, api_post, arr_field, b_field, copy_to_clipboard, download_text_file, get_stored,
-    i_field, s_field, set_stored, short_iso_time, url_encode,
+    arr_field, b_field, copy_to_clipboard, download_text_file, get_stored, i_field, s_field,
+    set_stored, short_iso_time, spawn_req_cb, spawn_req_res, url_encode,
 };
+use crate::components::dom::*;
+use crate::json_lite::{json, Value};
 use crate::shell::hydrate_shell;
 use crate::state::{AppState, Route, SettingsTab};
-use crate::views::schedule::kit::*;
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use wasm_bindgen_futures::spawn_local;
 
 const STORE_SESSION_KEY: &str = "monarr_transition_session_id";
 
@@ -51,7 +50,7 @@ const CUTOVER_DOMAINS: [(&str, &str); 13] = [
     ("requests", "Requests (Seerr)"),
     ("retention", "Retention (Maintainerr)"),
     ("transfers", "Download Clients & Guardian"),
-    ("compat_shims", "*arr & qBit Compat Shims"),
+    ("compat_shims", "*arr Compat Shims"),
     ("plex", "Plex Integration"),
 ];
 
@@ -189,13 +188,27 @@ fn apply_status_snapshot(ctx: TxCtx, v: Value) {
     ctx.status_val.set(v);
 }
 
-async fn refresh_tx_state(ctx: TxCtx, app: Option<AppState>) {
-    if let Ok(v) = api_get("/api/v1/transition/status").await {
-        apply_status_snapshot(ctx, v);
-    }
-    if let Ok(cfg) = api_get("/api/v1/config").await {
-        ctx.live_cfg.set(cfg);
-    }
+fn refresh_tx_state(ctx: TxCtx, app: Option<AppState>) {
+    spawn_req_res(
+        "GET",
+        "/api/v1/transition/status".to_string(),
+        None,
+        Box::new(move |res| {
+            if let Ok(v) = res {
+                apply_status_snapshot(ctx, v);
+            }
+        }),
+    );
+    spawn_req_res(
+        "GET",
+        "/api/v1/config".to_string(),
+        None,
+        Box::new(move |res| {
+            if let Ok(cfg) = res {
+                let _ = ctx.live_cfg.try_set(cfg);
+            }
+        }),
+    );
     if let Some(a) = app {
         hydrate_shell(a);
         a.trigger_refresh();
@@ -217,35 +230,15 @@ fn is_session_active(st: &Value) -> bool {
     has_phase || st.get("discovery").is_some_and(Value::is_object)
 }
 
-fn details_el(
-    cls: &'static str,
-    summary_style: &'static str,
-    summary: AnyView,
-    body: AnyView,
-) -> AnyView {
-    view! {
-        <details class=cls>
-            <summary style=summary_style>{summary}</summary>
-            {body}
-        </details>
-    }
-    .into_any()
-}
-
 fn tablist_div(cls: &'static str, aria: &'static str, child: AnyView) -> AnyView {
-    view! { <div class=cls role="tablist" aria-label=aria>{child}</div> }.into_any()
-}
-
-fn div_title_s(cls: &'static str, style: &'static str, title: String, text: String) -> AnyView {
-    view! { <div class=cls style=style title=title>{text}</div> }.into_any()
+    el_role(cls, "tablist", aria.to_string(), false, vec![child])
 }
 
 fn guarantee_card(title: &'static str, detail: &'static str) -> AnyView {
-    el_s(
-        "subbox stack",
-        "gap:4px;",
+    el(
+        "subbox stack g-4",
         vec![
-            div_ts("field-label", "color:var(--ink-1);", title.to_string()),
+            div_t("field-label fg-1", title.to_string()),
             div_t("field-hint", detail.to_string()),
         ],
     )
@@ -254,29 +247,22 @@ fn guarantee_card(title: &'static str, detail: &'static str) -> AnyView {
 fn orientation_body(app: AppState) -> AnyView {
     el(
         "explainer-banner",
-        vec![el_s(
-            "explainer-banner-body",
-            "gap:10px;",
+        vec![el(
+            "explainer-banner-body g-10",
             vec![
-                el_s(
-                    "row",
-                    "gap:8px;",
+                el(
+                    "row g-8",
                     vec![
-                        strong_s(
-                            "font-size:var(--text-md);",
-                            "What is Transition Studio?".to_string(),
-                        ),
+                        strong_cls("fs-md", "What is Transition Studio?".to_string()),
                         span_t("badge info", "Optional Guided Wizard".to_string()),
                     ],
                 ),
-                div_ts(
-                    "",
-                    "font-size:var(--text-sm);color:var(--ink-2);line-height:1.45;",
+                div_t(
+                    "fs-sm fg-2 lh-145",
                     "Transition Studio is a safe, guided migration wizard for moving from an existing *arr stack (Sonarr, Radarr, Prowlarr, Bazarr, autobrr, cross-seed, qBittorrent, Overseerr, Plex) into Monarr.".to_string(),
                 ),
-                el_s(
-                    "",
-                    "display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:8px;width:100%;",
+                el(
+                    "tx-grid-220",
                     vec![
                         guarantee_card(
                             "1. Read-Only Discovery",
@@ -292,9 +278,8 @@ fn orientation_body(app: AppState) -> AnyView {
                         ),
                     ],
                 ),
-                el_s(
-                    "row",
-                    "gap:8px;padding-top:2px;",
+                el(
+                    "row g-8 pt-2",
                     vec![
                         span_kids(
                             "field-hint",
@@ -319,9 +304,9 @@ fn orientation_banner(ctx: TxCtx, app: AppState) -> AnyView {
         if !is_session_active(&st) {
             orientation_body(app)
         } else {
-            details_el(
+            details_box(
                 "subbox stack",
-                "cursor:pointer;font-weight:600;font-size:var(--text-sm);color:var(--ink-2);",
+                "ptr fw-600 fs-sm fg-2",
                 span_kids(
                     "flex wrap",
                     vec![
@@ -329,7 +314,7 @@ fn orientation_banner(ctx: TxCtx, app: AppState) -> AnyView {
                         span_t("badge info", "3 Safety Guarantees".to_string()),
                     ],
                 ),
-                el_s("", "margin-top:4px;", vec![orientation_body(app)]),
+                vec![el("mt-4", vec![orientation_body(app)])],
             )
         }
     })
@@ -358,14 +343,14 @@ fn step_tab_btn(
     } else {
         "Pending"
     };
-    let state_style = if done {
-        "color:var(--ok-fg);"
+    let state_cls = if done {
+        "step-num fg-ok"
     } else if active {
-        "color:var(--accent-fg);"
+        "step-num fg-accent"
     } else {
-        ""
+        "step-num"
     };
-    let heading = format!("{num} · {title}");
+    let heading = crate::api::sbuf!(num, " · ", title);
     view! {
         <button
             class=cls
@@ -378,33 +363,20 @@ fn step_tab_btn(
                 ctx.active_step.set(idx);
             }
         >
-            <span class="step-num" style=state_style>{state_lbl}</span>
-            <span style="font-weight:600;font-size:13px;color:var(--ink-1);min-width:0;">{heading}</span>
-            <span class="field-hint" style="min-width:0;line-height:1.3;">{subtitle}</span>
+            <span class=state_cls>{state_lbl}</span>
+            <span class="fw-600 fs-13 fg-1 mw-0">{heading}</span>
+            <span class="field-hint mw-0 lh-13">{subtitle}</span>
         </button>
     }
     .into_any()
 }
 
-fn progress_bar(fill_cls: &'static str, pct: i64) -> AnyView {
-    view! {
-        <div class="progress-track">
-            <div class=fill_cls style=format!("width:{pct}%;")></div>
-        </div>
-    }
-    .into_any()
-}
-
 fn fallback_structured(value: Value, empty_hint: &'static str) -> AnyView {
-    details_el(
+    details_box(
         "debug-raw",
         "",
         text("Inspect structured payload & raw JSON"),
-        el_s(
-            "",
-            "margin-top:8px;",
-            vec![structured(value, empty_hint, true)],
-        ),
+        vec![el("mt-8", vec![structured(value, empty_hint, true)])],
     )
 }
 
@@ -412,18 +384,13 @@ fn checklist_row(tone: &'static str, status_lbl: String, title: String, detail: 
     el(
         "subbox row",
         vec![
-            el_s(
-                "stack",
-                "min-width:0;gap:3px;flex:1 1 220px;",
+            el(
+                "stack mw-0 g-3 f-220",
                 if detail.is_empty() {
-                    vec![div_ts(
-                        "sensitive-text",
-                        "font-size:12.5px;font-weight:600;",
-                        title,
-                    )]
+                    vec![div_t("sensitive-text fs-125 fw-600", title)]
                 } else {
                     vec![
-                        div_ts("sensitive-text", "font-size:12.5px;font-weight:600;", title),
+                        div_t("sensitive-text fs-125 fw-600", title),
                         div_t("field-hint sensitive-text", detail),
                     ]
                 },
@@ -439,13 +406,12 @@ fn bullet_banner(tone_cls: &'static str, heading: &'static str, items: Vec<Strin
     }
     let rows: Vec<AnyView> = items
         .into_iter()
-        .map(|msg| div_t("sensitive-text", format!("• {msg}")))
+        .map(|msg| div_t("sensitive-text", crate::api::fmt_pre("• ", &(msg))))
         .collect();
     el(
         tone_cls,
-        vec![el_s(
-            "stack",
-            "width:100%;gap:4px;",
+        vec![el(
+            "stack w-full g-4",
             vec![strong_t(heading.to_string()), el("stack", rows)],
         )],
     )
@@ -504,14 +470,13 @@ fn cmd_runbook_checklist(
             let header_lbl = if kind.is_empty() {
                 name
             } else {
-                format!("{name} ({kind})")
+                crate::api::sbuf!(name, " (", kind, ")")
             };
             el(
                 "subbox stack",
                 vec![
-                    el_s(
-                        "row",
-                        "flex-wrap:nowrap;align-items:center;gap:8px;",
+                    el(
+                        "row nowrap ai-c g-8",
                         vec![
                             el(
                                 "flex wrap",
@@ -529,11 +494,7 @@ fn cmd_runbook_checklist(
                             }),
                         ],
                     ),
-                    div_ts(
-                        "mono sensitive-text",
-                        "font-size:12px;word-break:break-all;color:var(--ink-2);",
-                        cmd,
-                    ),
+                    div_t("mono sensitive-text fs-12 brk-all fg-2", cmd),
                 ],
             )
         })
@@ -547,7 +508,7 @@ fn cmd_runbook_checklist(
                 vec![
                     span_t(
                         "field-label",
-                        format!("Legacy Service Commands ({})", rows.len()),
+                        crate::api::fmt_wrap("Legacy Service Commands (", &(rows.len()), ")"),
                     ),
                     btn("btn sm", copy_all_label, move || {
                         copy_to_clipboard(app, &joined, toast_msg);
@@ -567,9 +528,9 @@ fn secret_slot_row(
     secret_inputs: RwSignal<BTreeMap<String, String>>,
     revealed_keys: RwSignal<BTreeSet<String>>,
 ) -> AnyView {
-    let id_for = format!("tx-s-{vk}");
+    let id_for = crate::api::fmt_pre("tx-s-", &(vk));
     let id_in = id_for.clone();
-    let placeholder = format!("Enter {field}...");
+    let placeholder = crate::api::fmt_wrap("Enter ", &(field), "...");
     let (v1, v2, v3, v4) = (vk.clone(), vk.clone(), vk.clone(), vk.clone());
     view! {
         <div class="subbox stack">
@@ -582,7 +543,7 @@ fn secret_slot_row(
                     id=id_in
                     type=move || if revealed_keys.get().contains(&v1) { "text" } else { "password" }
                     autocomplete="off"
-                    style="flex:1;min-width:0;"
+                    class="f-1 mw-0"
                     placeholder=placeholder
                     prop:value=move || secret_inputs.get().get(&v2).cloned().unwrap_or_default()
                     on:input=move |ev| {
@@ -629,8 +590,7 @@ fn domain_checkbox(
     .into_any()
 }
 
-#[component]
-pub fn TransitionWorkspace() -> impl IntoView {
+pub fn transition_workspace() -> AnyView {
     let app = expect_context::<AppState>();
     let ctx = TxCtx {
         status_val: RwSignal::new(Value::Null),
@@ -658,9 +618,7 @@ pub fn TransitionWorkspace() -> impl IntoView {
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
-        spawn_local(async move {
-            refresh_tx_state(ctx, None).await;
-        });
+        refresh_tx_state(ctx, None);
     });
 
     let header_card = el(
@@ -687,9 +645,9 @@ pub fn TransitionWorkspace() -> impl IntoView {
                                         };
                                         let vc = i_field(&st, &["vault_secrets_count"]);
                                         let meta = if shown.is_empty() {
-                                            format!("{vc} Vault")
+                                            crate::api::fmt_suf(&(vc), " Vault")
                                         } else {
-                                            format!("Session {} · {vc} Vault", short_id(&shown))
+                                            crate::api::sbuf!("Session ", short_id(&shown), " · ", vc, " Vault")
                                         };
                                         let updated = short_iso_time(s_field(&st, &["updated_at"]));
                                         vec![
@@ -700,7 +658,7 @@ pub fn TransitionWorkspace() -> impl IntoView {
                                             } else {
                                                 span_t(
                                                     "field-hint mono",
-                                                    format!("Updated {updated}"),
+                                                    crate::api::fmt_pre("Updated ", &(updated)),
                                                 )
                                             },
                                         ]
@@ -716,9 +674,7 @@ pub fn TransitionWorkspace() -> impl IntoView {
                     ),
                     btn_busy("btn sm", "Refresh", ctx.busy, move || {
                         ctx.action_err.set(None);
-                        spawn_local(async move {
-                            refresh_tx_state(ctx, None).await;
-                        });
+                        refresh_tx_state(ctx, None);
                     }),
                 ],
             ),
@@ -856,40 +812,48 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                 req[k] = json!(t);
             }
         }
-        spawn_local(async move {
-            let res = api_post("/api/v1/transition/discover", req).await;
-            ctx.busy.set(false);
-            match res {
-                Ok(v) => {
-                    let apps_cnt = v
-                        .get("discovery")
-                        .map(|d| arr_field(d, &["apps"]).len())
-                        .unwrap_or(0);
-                    app.toast(
-                        "ok",
-                        format!(
-                            "Discovered {apps_cnt} app(s); sealed {} secret(s)",
-                            v.get("discovery")
-                                .map(|d| i_field(d, &["secrets_sealed_count"]))
-                                .unwrap_or(0)
-                        ),
-                    );
-                    ctx.step_picked.set(true);
-                    if let Ok(full) = api_get("/api/v1/transition/status").await {
-                        apply_status_snapshot(ctx, full);
-                    } else {
-                        apply_status_snapshot(ctx, v);
+        spawn_req_res(
+            "POST",
+            "/api/v1/transition/discover".to_string(),
+            Some(req),
+            Box::new(move |res| {
+                let _ = ctx.busy.try_set(false);
+                match res {
+                    Ok(v) => {
+                        let apps_cnt = v
+                            .get("discovery")
+                            .map(|d| arr_field(d, &["apps"]).len())
+                            .unwrap_or(0);
+                        app.toast(
+                            "ok",
+                            crate::api::sbuf!(
+                                "Discovered ",
+                                apps_cnt,
+                                " app(s); sealed ",
+                                v.get("discovery")
+                                    .map(|d| i_field(d, &["secrets_sealed_count"]))
+                                    .unwrap_or(0),
+                                " secret(s)"
+                            ),
+                        );
+                        let _ = ctx.step_picked.try_set(true);
+                        spawn_req_res(
+                            "GET",
+                            "/api/v1/transition/status".to_string(),
+                            None,
+                            Box::new(move |full_res| {
+                                apply_status_snapshot(ctx, full_res.unwrap_or(v));
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        let msg = crate::api::fmt_wrap("Discovery failed: ", &(e), ". Check Docker socket/host permissions or custom remote URLs and retry.");
+                        let _ = ctx.action_err.try_set(Some(msg));
+                        app.toast("danger", crate::api::fmt_pre("Discovery failed: ", &(e)));
                     }
                 }
-                Err(e) => {
-                    let msg = format!(
-                        "Discovery failed: {e}. Check Docker socket/host permissions or custom remote URLs and retry."
-                    );
-                    ctx.action_err.set(Some(msg));
-                    app.toast("danger", format!("Discovery failed: {e}"));
-                }
-            }
-        });
+            }),
+        );
     };
 
     let app_opts: Vec<(String, String)> = APP_KINDS
@@ -900,25 +864,21 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
     let scan_card = el(
         "card",
         vec![
-            el_s(
-                "subbox",
-                "border-color:var(--accent-border);display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;",
+            el(
+                "subbox tx-banner-card",
                 vec![
-                    el_s(
-                        "stack",
-                        "flex:1 1 280px;min-width:0;gap:5px;",
+                    el(
+                        "stack f-280 mw-0 g-5",
                         vec![
-                            el_s(
-                                "flex wrap",
-                                "gap:8px;",
+                            el(
+                                "flex wrap g-8",
                                 vec![
                                     div_t("card-title", "Auto-Discover My Stack (Read-Only)".to_string()),
                                     status_badge("ok", "Read-Only · Zero Config".to_string()),
                                 ],
                             ),
-                            div_ts(
-                                "",
-                                "font-size:var(--text-sm);color:var(--ink-2);line-height:1.45;",
+                            div_t(
+                                "fs-sm fg-2 lh-145",
                                 "Probes localhost *arr/downloader ports and scans default Docker & appdata paths without mutating anything".to_string(),
                             ),
                             dyn_v(move || {
@@ -931,15 +891,14 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                                 } else {
                                     span_t(
                                         "field-hint",
-                                        format!("{overrides} custom override(s) active in Advanced Scan Targets below."),
+                                        crate::api::fmt_suf(&(overrides), " custom override(s) active in Advanced Scan Targets below."),
                                     )
                                 }
                             }),
                         ],
                     ),
-                    el_s(
-                        "flex wrap",
-                        "flex-shrink:0;",
+                    el(
+                        "flex wrap shrink-0",
                         vec![btn_dyn(
                             || "btn primary",
                             move || ctx.busy.get(),
@@ -955,9 +914,9 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                     ),
                 ],
             ),
-            details_el(
+            details_box(
                 "subbox stack",
-                "cursor:pointer;font-weight:600;font-size:var(--text-sm);color:var(--ink-2);",
+                "ptr fw-600 fs-sm fg-2",
                 span_kids(
                     "flex wrap",
                     vec![
@@ -967,14 +926,13 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                             if overrides == 0 {
                                 span_t("badge", "0 overrides".to_string())
                             } else {
-                                span_t("badge accent", format!("{overrides} override(s)"))
+                                span_t("badge accent", crate::api::fmt_suf(&(overrides), " override(s)"))
                             }
                         }),
                     ],
                 ),
-                el_s(
-                    "stack",
-                    "margin-top:8px;",
+                vec![el(
+                    "stack mt-8",
                     vec![
                         el(
                             "flex wrap",
@@ -1018,11 +976,10 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                                 el(
                                     "flex wrap",
                                     vec![
-                                        select_sig("", "", app_opts, ctx.remote_kind),
+                                        select_sig("", app_opts, ctx.remote_kind),
                                         input_sig(
                                             "url",
-                                            "",
-                                            "flex:1;min-width:190px;",
+                                            "f-190",
                                             "Remote app URL (http://192.168.1.50:8989)",
                                             ctx.remote_url,
                                         ),
@@ -1059,7 +1016,7 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                                             .map(|(idx, (k, u))| {
                                                 btn_s(
                                                     "chip sensitive-text",
-                                                    format!("{k} · {u} ×"),
+                                                    crate::api::sbuf!(k, " · ", u, " ×"),
                                                     move || {
                                                         ctx.remote_apps.update(|l| {
                                                             if idx < l.len() {
@@ -1076,7 +1033,7 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                             ],
                         ),
                     ],
-                ),
+                )],
             ),
         ],
     );
@@ -1099,17 +1056,18 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
         let docker_err = s_field(disc, &["docker_error"]).trim().to_string();
         let mut warns = str_list(disc, "warnings");
         if !docker_ok && !docker_err.is_empty() {
-            warns.push(format!("Docker detail: {docker_err}"));
+            warns.push(crate::api::fmt_pre("Docker detail: ", &(docker_err)));
         }
         let disc_time = short_iso_time(s_field(disc, &["discovered_at"]));
 
         let notifs = arr_field(&eco, &["notifications"])
             .iter()
             .map(|n| {
-                format!(
-                    "{} ({})",
+                crate::api::sbuf!(
                     s_field(n, &["name"]),
-                    s_field(n, &["implementation"])
+                    " (",
+                    s_field(n, &["implementation"]),
+                    ")"
                 )
             })
             .collect::<Vec<_>>();
@@ -1118,7 +1076,7 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
             .map(|ix| {
                 let nm = s_field(ix, &["name"]);
                 if b_field(ix, &["strict_whitelist"]) {
-                    format!("{nm} (Pinned qBit)")
+                    crate::api::fmt_suf(&(nm), " (Pinned qBit)")
                 } else {
                     nm.to_string()
                 }
@@ -1126,7 +1084,7 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
             .collect::<Vec<_>>();
         let client_names = arr_field(&eco, &["download_clients"])
             .iter()
-            .map(|c| format!("{} ({})", s_field(c, &["name"]), s_field(c, &["kind"])))
+            .map(|c| crate::api::sbuf!(s_field(c, &["name"]), " (", s_field(c, &["kind"]), ")"))
             .collect::<Vec<_>>();
 
         let stats = vec![
@@ -1143,7 +1101,7 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
             ),
             (
                 "Sealed / Missing",
-                format!("{sealed_cnt} / {unres}"),
+                crate::api::sbuf!(sealed_cnt, " / ", unres),
                 "kv-val mono",
             ),
             (
@@ -1153,9 +1111,9 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
             ),
             (
                 "Profiles / CFs",
-                format!(
-                    "{} / {}",
+                crate::api::sbuf!(
                     i_field(&eco, &["quality_profile_count"]),
+                    " / ",
                     i_field(&eco, &["custom_format_count"])
                 ),
                 "kv-val mono",
@@ -1167,19 +1125,20 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
             ),
             (
                 "Clients / Usenet / IRC",
-                format!(
-                    "{} / {} / {}",
+                crate::api::sbuf!(
                     arr_field(&eco, &["download_clients"]).len(),
+                    " / ",
                     arr_field(&eco, &["usenet_servers"]).len(),
+                    " / ",
                     arr_field(&eco, &["irc_networks"]).len()
                 ),
                 "kv-val mono",
             ),
             (
                 "Retention / Notifs",
-                format!(
-                    "{} / {}",
+                crate::api::sbuf!(
                     arr_field(&eco, &["retention_rules"]).len(),
+                    " / ",
                     arr_field(&eco, &["notifications"]).len()
                 ),
                 "kv-val mono",
@@ -1197,14 +1156,14 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                     } else {
                         "info"
                     },
-                    format!("{reachable_apps} / {total_apps} Apps Reachable"),
+                    crate::api::sbuf!(reachable_apps, " / ", total_apps, " Apps Reachable"),
                 ),
                 status_badge(
                     if unres == 0 { "ok" } else { "warn" },
                     if unres == 0 {
-                        format!("{sealed_cnt} Secrets Sealed · 0 Missing")
+                        crate::api::fmt_suf(&(sealed_cnt), " Secrets Sealed · 0 Missing")
                     } else {
-                        format!("{sealed_cnt} Sealed · {unres} Need Secret")
+                        crate::api::sbuf!(sealed_cnt, " Sealed · ", unres, " Need Secret")
                     },
                 ),
                 status_badge(
@@ -1218,7 +1177,10 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                 if disc_time.is_empty() {
                     empty()
                 } else {
-                    span_t("field-hint mono", format!("Scanned {disc_time}"))
+                    span_t(
+                        "field-hint mono",
+                        crate::api::fmt_pre("Scanned ", &(disc_time)),
+                    )
                 },
             ],
         );
@@ -1244,7 +1206,7 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                     if !u.is_empty() {
                         u.to_string()
                     } else if p > 0 {
-                        format!("Port {p}")
+                        crate::api::fmt_pre("Port ", &(p))
                     } else {
                         s_field(&a, &["config_dir"]).to_string()
                     }
@@ -1257,25 +1219,23 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                 } else {
                     "info"
                 };
-                let full_name = format!("{} ({})", s_field(&a, &["name"]), s_field(&a, &["kind"]));
+                let full_name =
+                    crate::api::sbuf!(s_field(&a, &["name"]), " (", s_field(&a, &["kind"]), ")");
                 let full_title = full_name.clone();
                 let roots_cnt = arr_field(&a, &["root_folders"]).len();
                 el(
                     "subbox stack",
                     vec![
-                        el_s(
-                            "row",
-                            "flex-wrap:nowrap;align-items:flex-start;gap:8px;",
+                        el(
+                            "row nowrap ai-start g-8",
                             vec![
-                                div_title_s(
-                                    "trunc sensitive-text",
-                                    "font-weight:600;flex:1;min-width:0;",
+                                div_t_title(
+                                    "trunc sensitive-text fw-600 f-1 mw-0",
                                     full_title,
                                     full_name,
                                 ),
-                                el_s(
-                                    "",
-                                    "flex-shrink:0;",
+                                el(
+                                    "shrink-0",
                                     vec![status_badge(
                                         if reach { "ok" } else { "warn" },
                                         if reach { "Reachable" } else { "Offline" }.to_string(),
@@ -1285,7 +1245,7 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                         ),
                         div_t(
                             "field-hint mono trunc sensitive-text",
-                            format!("{fam} · {sub}"),
+                            crate::api::sbuf!(fam, " · ", sub),
                         ),
                         el(
                             "flex wrap",
@@ -1293,10 +1253,16 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                                 status_badge(auth_tone, albl.to_string()),
                                 span_t(
                                     "badge mono",
-                                    format!("{} slot(s)", arr_field(&a, &["vault_slots"]).len()),
+                                    crate::api::fmt_suf(
+                                        &(arr_field(&a, &["vault_slots"]).len()),
+                                        " slot(s)",
+                                    ),
                                 ),
                                 if roots_cnt > 0 {
-                                    span_t("badge mono", format!("{roots_cnt} root(s)"))
+                                    span_t(
+                                        "badge mono",
+                                        crate::api::fmt_suf(&(roots_cnt), " root(s)"),
+                                    )
                                 } else {
                                     empty()
                                 },
@@ -1307,7 +1273,10 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                         } else {
                             div_t(
                                 "field-hint sensitive-text",
-                                format!("Needs entry in Step 3: {}", missing_fields.join(", ")),
+                                crate::api::fmt_pre(
+                                    "Needs entry in Step 3: ",
+                                    &(missing_fields.join(", ")),
+                                ),
                             )
                         },
                     ],
@@ -1372,31 +1341,37 @@ fn sync_status_row(label: &'static str, v: &Value) -> AnyView {
         .and_then(Value::as_object)
         .map(|m| {
             m.iter()
-                .map(|(k, e)| format!("{k}: {}", e.as_str().unwrap_or("failed")))
+                .map(|(k, e)| crate::api::sbuf!(k, ": ", e.as_str().unwrap_or("failed")))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
 
     let detail = if v.get("total_indexers").is_some() {
-        format!(
-            "{} synced / {} total indexer(s)",
+        crate::api::sbuf!(
             i_field(v, &["synced_count"]),
-            i_field(v, &["total_indexers"])
+            " synced / ",
+            i_field(v, &["total_indexers"]),
+            " total indexer(s)"
         )
     } else if v.get("total_catalog_items").is_some() {
-        format!(
-            "{} catalog item(s) · {} profile(s) · {} CF(s) · {} client(s)",
+        crate::api::sbuf!(
             i_field(v, &["total_catalog_items"]),
+            " catalog item(s) · ",
             i_field(v, &["ported_profiles"]),
+            " profile(s) · ",
             i_field(v, &["ported_custom_formats"]),
-            i_field(v, &["ported_download_clients"])
+            " CF(s) · ",
+            i_field(v, &["ported_download_clients"]),
+            " client(s)"
         )
     } else if v.get("items_synced").is_some() {
-        format!(
-            "{} item(s) across {} section(s) ({} unmatched)",
+        crate::api::sbuf!(
             i_field(v, &["items_synced"]),
+            " item(s) across ",
             i_field(v, &["sections_synced"]),
-            i_field(v, &["unmatched_in_plex"])
+            " section(s) (",
+            i_field(v, &["unmatched_in_plex"]),
+            " unmatched)"
         )
     } else if let Some(msg) = v.get("message").and_then(Value::as_str) {
         msg.to_string()
@@ -1409,7 +1384,7 @@ fn sync_status_row(label: &'static str, v: &Value) -> AnyView {
             "warn",
             "Partial".to_string(),
             label.to_string(),
-            format!("{detail} · Warnings: {}", sub_errs.join("; ")),
+            crate::api::sbuf!(detail, " · Warnings: ", sub_errs.join("; ")),
         );
     }
     checklist_row("ok", "Synced".to_string(), label.to_string(), detail)
@@ -1452,7 +1427,7 @@ fn render_shadow_summary(out: Value) -> AnyView {
             } else {
                 span_t(
                     "badge mono sensitive-text",
-                    format!("Snapshot {}", short_id(snap_id)),
+                    crate::api::fmt_pre("Snapshot ", &(short_id(snap_id))),
                 )
             },
         ],
@@ -1515,18 +1490,18 @@ fn render_shadow_summary(out: Value) -> AnyView {
         ("Phase", "Shadow Synced".to_string(), "kv-val"),
         (
             "Native Indexers",
-            format!("{upserted} upserted / {loaded} loaded"),
+            crate::api::sbuf!(upserted, " upserted / ", loaded, " loaded"),
             "kv-val mono",
         ),
         (
             "Retention Rules",
-            format!("{ret} imported (dry-run)"),
+            crate::api::fmt_suf(&(ret), " imported (dry-run)"),
             "kv-val mono",
         ),
         (
             "Parity Score",
             parity_score
-                .map(|s| format!("{s}%"))
+                .map(|s| crate::api::fmt_suf(&(s), "%"))
                 .unwrap_or_else(|| "Pending".to_string()),
             "kv-val mono",
         ),
@@ -1576,35 +1551,39 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
         ctx.action_err.set(None);
         ctx.busy.set(true);
         // Never send arbitrary write_config_path from browser UI.
-        spawn_local(async move {
-            let res = api_post("/api/v1/transition/shadow", json!({ "dry_run": dry_run })).await;
-            ctx.busy.set(false);
-            match res {
-                Ok(v) => {
-                    ctx.shadow_out.set(v.clone());
-                    if dry_run {
-                        app.toast("info", "Shadow Sync dry-run preview generated");
-                    } else {
-                        app.toast(
-                            "ok",
-                            format!(
-                                "Shadow Sync complete ({} indexers, {} retention rules)",
-                                i_field(&v, &["native_indexers_upserted"]),
-                                i_field(&v, &["retention_rules_imported"])
-                            ),
-                        );
-                        refresh_tx_state(ctx, Some(app)).await;
+        spawn_req_res(
+            "POST",
+            "/api/v1/transition/shadow".to_string(),
+            Some(json!({ "dry_run": dry_run })),
+            Box::new(move |res| {
+                let _ = ctx.busy.try_set(false);
+                match res {
+                    Ok(v) => {
+                        let _ = ctx.shadow_out.try_set(v.clone());
+                        if dry_run {
+                            app.toast("info", "Shadow Sync dry-run preview generated");
+                        } else {
+                            app.toast(
+                                "ok",
+                                crate::api::sbuf!(
+                                    "Shadow Sync complete (",
+                                    i_field(&v, &["native_indexers_upserted"]),
+                                    " indexers, ",
+                                    i_field(&v, &["retention_rules_imported"]),
+                                    " retention rules)"
+                                ),
+                            );
+                            refresh_tx_state(ctx, Some(app));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = crate::api::fmt_wrap("Shadow Sync failed: ", &(e), ". Ensure Step 1 discovery completed and runtime mutations are unlocked.");
+                        let _ = ctx.action_err.try_set(Some(msg));
+                        app.toast("danger", crate::api::fmt_pre("Shadow Sync failed: ", &(e)));
                     }
                 }
-                Err(e) => {
-                    let msg = format!(
-                        "Shadow Sync failed: {e}. Ensure Step 1 discovery completed and runtime mutations are unlocked."
-                    );
-                    ctx.action_err.set(Some(msg));
-                    app.toast("danger", format!("Shadow Sync failed: {e}"));
-                }
-            }
-        });
+            }),
+        );
     };
 
     let topo_card = dyn_v(move || {
@@ -1647,20 +1626,31 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
         } else if hl_bad > 0 {
             (
                 "danger",
-                format!("{hl_ok} / {hl_total} Hardlinks Verified · {hl_bad} Unreachable"),
+                crate::api::sbuf!(
+                    hl_ok,
+                    " / ",
+                    hl_total,
+                    " Hardlinks Verified · ",
+                    hl_bad,
+                    " Unreachable"
+                ),
             )
         } else if hl_ok < hl_total {
             (
                 "warn",
-                format!(
-                    "{hl_ok} / {hl_total} Same-FS Hardlinks ({} Cross-FS)",
-                    hl_total - hl_ok
+                crate::api::sbuf!(
+                    hl_ok,
+                    " / ",
+                    hl_total,
+                    " Same-FS Hardlinks (",
+                    hl_total - hl_ok,
+                    " Cross-FS)"
                 ),
             )
         } else {
             (
                 "ok",
-                format!("{hl_ok} / {hl_total} Same-FS Hardlinks Verified"),
+                crate::api::sbuf!(hl_ok, " / ", hl_total, " Same-FS Hardlinks Verified"),
             )
         };
 
@@ -1670,18 +1660,18 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                 status_badge(hl_tone, hl_summary),
                 status_badge(
                     if path_issues.is_empty() { "ok" } else { "warn" },
-                    format!("{} Path Issue(s)", path_issues.len()),
+                    crate::api::fmt_suf(&(path_issues.len()), " Path Issue(s)"),
                 ),
                 span_t(
                     "badge mono",
-                    format!("{} Remote Path Mapping(s)", rm_maps.len()),
+                    crate::api::fmt_suf(&(rm_maps.len()), " Remote Path Mapping(s)"),
                 ),
                 if whitelists.is_empty() {
                     empty()
                 } else {
                     status_badge(
                         "info",
-                        format!("{} Strict Tracker Pin(s)", whitelists.len()),
+                        crate::api::fmt_suf(&(whitelists.len()), " Strict Tracker Pin(s)"),
                     )
                 },
             ],
@@ -1725,11 +1715,13 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                 checklist_row(
                     "info",
                     "Remote Mapping".to_string(),
-                    format!(
-                        "{} ({}) : {} → {}",
+                    crate::api::sbuf!(
                         s_field(&rm, &["source_app_id"]),
+                        " (",
                         s_field(&rm, &["host"]),
+                        ") : ",
                         s_field(&rm, &["remote_path"]),
+                        " → ",
                         s_field(&rm, &["local_path"])
                     ),
                     String::new(),
@@ -1751,7 +1743,7 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                     } else {
                         "Missing on Host".to_string()
                     },
-                    format!("[{app_id}] {issue}"),
+                    crate::api::sbuf!("[", app_id, "] ", issue),
                     fix.to_string(),
                 )
             })
@@ -1768,10 +1760,12 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                 checklist_row(
                     tone,
                     blbl.to_string(),
-                    format!(
-                        "[{}] {} → {}",
+                    crate::api::sbuf!(
+                        "[",
                         s_field(&hl, &["domain"]),
+                        "] ",
                         s_field(&hl, &["download_path"]),
+                        " → ",
                         s_field(&hl, &["library_path"])
                     ),
                     s_field(&hl, &["fix_hint"]).to_string(),
@@ -1784,11 +1778,12 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
             .map(|w| {
                 checklist_row(
                     "info",
-                    format!("Pinned: {}", s_field(&w, &["forced_backend"])),
-                    format!(
-                        "{} ({})",
+                    crate::api::fmt_pre("Pinned: ", &(s_field(&w, &["forced_backend"]))),
+                    crate::api::sbuf!(
                         s_field(&w, &["indexer_name"]),
-                        s_field(&w, &["domain"])
+                        " (",
+                        s_field(&w, &["domain"]),
+                        ")"
                     ),
                     s_field(&w, &["reason"]).to_string(),
                 )
@@ -1893,27 +1888,25 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                                 .find(|m| s_field(m, &["id", "name"]) == id)
                                 .is_some_and(|m| b_field(m, &["running", "enabled"]));
                             let lbl = if rec.contains(&id) {
-                                format!("{id} ★")
+                                crate::api::fmt_suf(&(id), " ★")
                             } else {
                                 id.clone()
                             };
                             btn_s(if on { "chip active" } else { "chip" }, lbl, move || {
                                 let m = id.clone();
                                 let next = !on;
-                                spawn_local(async move {
-                                    match api_post(
-                                        &format!("/api/v1/modules/{}/toggle", url_encode(&m)),
-                                        json!({ "enabled": next }),
-                                    )
-                                    .await
-                                    {
-                                        Ok(_) => {
-                                            hydrate_shell(app);
-                                            app.toast("ok", format!("Module {m} updated"));
-                                        }
-                                        Err(e) => app.toast("danger", e.to_string()),
-                                    }
-                                });
+                                spawn_req_cb(
+                                    app,
+                                    "POST",
+                                    crate::api::fmt_wrap("/api/v1/modules/", &(url_encode(&m)), "/toggle"),
+                                    Some(json!({ "enabled": next })),
+                                    None,
+                                    "Toggle module failed",
+                                    Box::new(move |_| {
+                                        hydrate_shell(app);
+                                        app.toast("ok", crate::api::fmt_wrap("Module ", &(m), " updated"));
+                                    }),
+                                );
                             })
                         })
                         .collect();
@@ -2006,21 +1999,28 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                             }
                             ctx.action_err.set(None);
                             ctx.busy.set(true);
-                            spawn_local(async move {
-                                let res = api_get("/api/v1/transition/artifacts").await;
-                                ctx.busy.set(false);
-                                match res {
-                                    Ok(v) => {
-                                        ctx.artifacts_val.set(v);
-                                        app.toast("ok", "Artifacts refreshed");
+                            spawn_req_res(
+                                "GET",
+                                "/api/v1/transition/artifacts".to_string(),
+                                None,
+                                Box::new(move |res| {
+                                    let _ = ctx.busy.try_set(false);
+                                    match res {
+                                        Ok(v) => {
+                                            let _ = ctx.artifacts_val.try_set(v);
+                                            app.toast("ok", "Artifacts refreshed");
+                                        }
+                                        Err(e) => {
+                                            let _ =
+                                                ctx.action_err.try_set(Some(crate::api::fmt_pre(
+                                                    "Failed refreshing artifacts: ",
+                                                    &(e),
+                                                )));
+                                            app.toast("danger", e.to_string());
+                                        }
                                     }
-                                    Err(e) => {
-                                        ctx.action_err
-                                            .set(Some(format!("Failed refreshing artifacts: {e}")));
-                                        app.toast("danger", e.to_string());
-                                    }
-                                }
-                            });
+                                }),
+                            );
                         },
                     ),
                     btn(
@@ -2092,15 +2092,22 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                             "flex wrap",
                             vec![
                                 btn_dis("btn sm", "Copy".to_string(), is_empty, move || {
-                                    copy_to_clipboard(app, &c1, format!("Copied {fname}"));
+                                    copy_to_clipboard(
+                                        app,
+                                        &c1,
+                                        crate::api::fmt_pre("Copied ", &(fname)),
+                                    );
                                 }),
                                 btn_dis(
                                     "btn sm",
-                                    format!("Download {fname}"),
+                                    crate::api::fmt_pre("Download ", &(fname)),
                                     is_empty,
                                     move || {
                                         download_text_file(fname, mime, &c2);
-                                        app.toast("ok", format!("Downloaded {fname}"));
+                                        app.toast(
+                                            "ok",
+                                            crate::api::fmt_pre("Downloaded ", &(fname)),
+                                        );
                                     },
                                 ),
                             ],
@@ -2151,7 +2158,7 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                     items.push(json!({
                         "key": key,
                         "value": t,
-                        "label": format!("{} {}", s_field(p, &["app_name"]), s_field(p, &["field"]))
+                        "label": crate::api::sbuf!(s_field(p, &["app_name"]), " ", s_field(p, &["field"]))
                     }));
                 }
             }
@@ -2170,36 +2177,52 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
         }
         custom_key.set(String::new());
         ctx.busy.set(true);
-        spawn_local(async move {
-            match api_post("/api/v1/transition/secrets", json!({ "secrets": items })).await {
+        spawn_req_res(
+            "POST",
+            "/api/v1/transition/secrets".to_string(),
+            Some(json!({ "secrets": items })),
+            Box::new(move |res| match res {
                 Ok(v) => {
-                    seal_summary.set(v.clone());
+                    let _ = seal_summary.try_set(v.clone());
                     app.toast(
                         "ok",
-                        format!(
-                            "Sealed {} secret(s) in Vault",
-                            i_field(&v, &["sealed_count"])
+                        crate::api::fmt_wrap(
+                            "Sealed ",
+                            &(i_field(&v, &["sealed_count"])),
+                            " secret(s) in Vault",
                         ),
                     );
-                    let _ = api_post("/api/v1/transition/parity", json!({})).await;
-                    refresh_tx_state(ctx, None).await;
+                    spawn_req_res(
+                        "POST",
+                        "/api/v1/transition/parity".to_string(),
+                        Some(json!({})),
+                        Box::new(move |_| {
+                            let _ = ctx.busy.try_set(false);
+                            refresh_tx_state(ctx, None);
+                        }),
+                    );
                 }
                 Err(e) => {
-                    ctx.action_err.set(Some(format!(
-                        "Secret intake failed: {e}. Verify allowed Vault key prefix and unlocked runtime mutations."
+                    let _ = ctx.busy.try_set(false);
+                    let _ = ctx.action_err.try_set(Some(crate::api::fmt_wrap(
+                        "Secret intake failed: ",
+                        &(e),
+                        ". Verify allowed Vault key prefix and unlocked runtime mutations.",
                     )));
-                    app.toast("danger", format!("Secret intake failed: {e}"));
+                    app.toast(
+                        "danger",
+                        crate::api::fmt_pre("Secret intake failed: ", &(e)),
+                    );
                 }
-            }
-            ctx.busy.set(false);
-        });
+            }),
+        );
     };
 
     let custom_secret_input = view! {
         <input
             type=move || if revealed_keys.get().contains("__custom") { "text" } else { "password" }
             autocomplete="off"
-            style="flex:1;min-width:170px;"
+            class="f-170"
             placeholder="Secret value..."
             prop:value=move || custom_val.get()
             on:input=move |ev| custom_val.set(event_target_value(&ev))
@@ -2241,13 +2264,13 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                 let status_strip = el(
                     "flex wrap",
                     vec![
-                        status_badge("ok", format!("{vc} Secret(s) in Vault")),
+                        status_badge("ok", crate::api::fmt_suf(&(vc), " Secret(s) in Vault")),
                         status_badge(
                             if unres_cnt == 0 { "ok" } else { "warn" },
                             if unres_cnt == 0 {
                                 "0 Missing Slots".to_string()
                             } else {
-                                format!("{unres_cnt} Slot(s) Need Entry")
+                                crate::api::fmt_suf(&(unres_cnt), " Slot(s) Need Entry")
                             },
                         ),
                         status_badge(
@@ -2256,7 +2279,7 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                                 if key_src.is_empty() {
                                     "Persistent Vault Key".to_string()
                                 } else {
-                                    format!("Persistent Key ({key_src})")
+                                    crate::api::fmt_wrap("Persistent Key (", &(key_src), ")")
                                 }
                             } else {
                                 "Ephemeral Vault Key (Set MONARR_VAULT_KEY_FILE)".to_string()
@@ -2279,7 +2302,8 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                         .map(|slot| {
                             let vk = s_field(&slot, &["vault_key"]).to_string();
                             let field = s_field(&slot, &["field"]).to_string();
-                            let label = format!("{} ({field})", s_field(&slot, &["app_name"]));
+                            let label =
+                                crate::api::sbuf!(s_field(&slot, &["app_name"]), " (", field, ")");
                             let reason = s_field(&slot, &["reason"]).to_string();
                             secret_slot_row(label, vk, field, reason, secret_inputs, revealed_keys)
                         })
@@ -2297,8 +2321,7 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                         vec![
                             input_sig(
                                 "text",
-                                "mono",
-                                "flex:1;min-width:170px;",
+                                "mono f-170",
                                 "Custom slot (e.g. clients.qbittorrent.password)",
                                 custom_key,
                             ),
@@ -2324,19 +2347,19 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                     .map(|it| {
                         status_badge(
                             "ok",
-                            format!("{} = {}", s_field(it, &["key"]), s_field(it, &["hint"])),
+                            crate::api::sbuf!(s_field(it, &["key"]), " = ", s_field(it, &["hint"])),
                         )
                     })
                     .collect();
                 el(
                     "banner ok",
-                    vec![el_s(
-                        "stack",
-                        "width:100%;gap:6px;",
+                    vec![el(
+                        "stack w-full g-6",
                         vec![
-                            strong_t(format!(
-                                "Sealed {} secret(s) into Vault",
-                                i_field(&s, &["sealed_count"])
+                            strong_t(crate::api::fmt_wrap(
+                                "Sealed ",
+                                &(i_field(&s, &["sealed_count"])),
+                                " secret(s) into Vault",
                             )),
                             el("chip-bar", pills),
                         ],
@@ -2359,30 +2382,29 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                         }
                         ctx.action_err.set(None);
                         ctx.busy.set(true);
-                        spawn_local(async move {
-                            let res = api_post("/api/v1/transition/parity", json!({})).await;
-                            ctx.busy.set(false);
-                            match res {
-                                Ok(v) => {
-                                    app.toast(
-                                        "ok",
-                                        format!(
-                                            "Parity evaluated: {}%",
-                                            v.get("parity")
-                                                .map(|p| i_field(p, &["overall_score"]))
-                                                .unwrap_or(0)
-                                        ),
-                                    );
-                                    refresh_tx_state(ctx, None).await;
+                        spawn_req_res(
+                            "POST",
+                            "/api/v1/transition/parity".to_string(),
+                            Some(json!({})),
+                            Box::new(move |res| {
+                                let _ = ctx.busy.try_set(false);
+                                match res {
+                                    Ok(v) => {
+                                        app.toast(
+                                            "ok",
+                                            crate::api::fmt_wrap("Parity evaluated: ", &(v.get("parity")
+                                                    .map(|p| i_field(p, &["overall_score"]))
+                                                    .unwrap_or(0)), "%"),
+                                        );
+                                        refresh_tx_state(ctx, None);
+                                    }
+                                    Err(e) => {
+                                        let _ = ctx.action_err.try_set(Some(crate::api::fmt_wrap("Parity check failed: ", &(e), ". Run Step 1 discovery first.")));
+                                        app.toast("danger", crate::api::fmt_pre("Parity failed: ", &(e)));
+                                    }
                                 }
-                                Err(e) => {
-                                    ctx.action_err.set(Some(format!(
-                                        "Parity check failed: {e}. Run Step 1 discovery first."
-                                    )));
-                                    app.toast("danger", format!("Parity failed: {e}"));
-                                }
-                            }
-                        });
+                            }),
+                        );
                     }),
                     btn("btn sm primary", "Continue to Cut Over →", move || {
                         ctx.step_picked.set(true);
@@ -2432,22 +2454,14 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                                 el(
                                     "row",
                                     vec![
-                                        strong_s(
-                                            "font-size:13px;",
-                                            s_field(d, &["label"]).to_string(),
-                                        ),
-                                        status_badge(bcls, format!("{blbl} · {ds}%")),
+                                        strong_cls("fs-13", s_field(d, &["label"]).to_string()),
+                                        status_badge(bcls, crate::api::sbuf!(blbl, " · ", ds, "%")),
                                     ],
                                 ),
-                                progress_bar(df, ds),
+                                progress_bar_i(df, ds),
                                 div_t(
                                     "field-hint",
-                                    format!(
-                                        "Monarr {} / Upstream {} · {}",
-                                        i_field(d, &["monarr_count"]),
-                                        i_field(d, &["upstream_count"]),
-                                        s_field(d, &["detail"])
-                                    ),
+                                    crate::api::sbuf!("Monarr ", i_field(d, &["monarr_count"]), " / Upstream ", i_field(d, &["upstream_count"]), " · ", s_field(d, &["detail"])),
                                 ),
                             ],
                         )
@@ -2466,17 +2480,11 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                                         el(
                                             "flex wrap",
                                             vec![
-                                                div_ts(
-                                                    "",
-                                                    "font-size:20px;font-weight:700;",
-                                                    format!("{score}%"),
-                                                ),
+                                                div_t("fs-20 fw-700", crate::api::fmt_suf(&(score), "%")),
                                                 status_badge(rtone, rlbl.to_string()),
                                                 span_t(
                                                     "badge mono",
-                                                    format!(
-                                                        "{pass_cnt} Pass · {warn_cnt} Warn · {fail_cnt} Fail"
-                                                    ),
+                                                    crate::api::sbuf!(pass_cnt, " Pass · ", warn_cnt, " Warn · ", fail_cnt, " Fail"),
                                                 ),
                                             ],
                                         ),
@@ -2486,7 +2494,7 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                                         ),
                                     ],
                                 ),
-                                progress_bar(fcls, score),
+                                progress_bar_i(fcls, score),
                             ],
                         ),
                         bullet_banner("banner danger", "Cutover Blockers", blockers),
@@ -2544,7 +2552,7 @@ fn render_cutover_summary(res: Value, app: AppState) -> AnyView {
             } else {
                 span_t(
                     "badge mono sensitive-text",
-                    format!("Snapshot {}", short_id(snap_id)),
+                    crate::api::fmt_pre("Snapshot ", &(short_id(snap_id))),
                 )
             },
         ],
@@ -2593,12 +2601,16 @@ fn render_cutover_summary(res: Value, app: AppState) -> AnyView {
                         "Complete".to_string()
                     },
                     "Non-whitelist transfers evaluated".to_string(),
-                    format!(
-                        "Migrated: {} · Skipped: {} · Failed: {} (of {} candidates)",
+                    crate::api::sbuf!(
+                        "Migrated: ",
                         i_field(tm, &["migrated", "migrated_count"]),
+                        " · Skipped: ",
                         i_field(tm, &["skipped", "skipped_count"]),
+                        " · Failed: ",
                         failed,
-                        i_field(tm, &["total_candidates"])
+                        " (of ",
+                        i_field(tm, &["total_candidates"]),
+                        " candidates)"
                     ),
                 )
             }
@@ -2647,7 +2659,7 @@ fn render_rollback_summary(res: Value, app: AppState) -> AnyView {
     } else if snap_id.is_empty() {
         snap_lbl.to_string()
     } else {
-        format!("{snap_lbl} ({})", short_id(snap_id))
+        crate::api::sbuf!(snap_lbl, " (", short_id(snap_id), ")")
     };
 
     let banner = el(
@@ -2737,7 +2749,6 @@ fn render_rollback_summary(res: Value, app: AppState) -> AnyView {
 
 fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
     let enable_compat_shims = RwSignal::new(true);
-    let migrate_transfers = RwSignal::new(false);
     let cutover_gate = RwSignal::new(false);
     let cutover_ack = RwSignal::new(false);
     let selected_snapshot = RwSignal::new(String::new());
@@ -2753,38 +2764,40 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
         let payload = json!({
             "domains": ctx.selected_domains.get_untracked().into_iter().collect::<Vec<_>>(),
             "enable_compat_shims": enable_compat_shims.get_untracked(),
-            "migrate_non_whitelist_transfers": migrate_transfers.get_untracked(),
             "dry_run": dry_run,
         });
-        spawn_local(async move {
-            let res = api_post("/api/v1/transition/cutover", payload).await;
-            ctx.busy.set(false);
-            match res {
-                Ok(v) => {
-                    ctx.cutover_out.set(v.clone());
-                    cutover_gate.set(false);
-                    cutover_ack.set(false);
-                    if dry_run {
-                        app.toast("info", "Cutover dry-run preview ready");
-                    } else {
-                        app.toast(
-                            "ok",
-                            format!(
-                                "Live cutover applied ({} module(s))",
-                                arr_field(&v, &["enabled_modules"]).len()
-                            ),
-                        );
-                        refresh_tx_state(ctx, Some(app)).await;
+        spawn_req_res(
+            "POST",
+            "/api/v1/transition/cutover".to_string(),
+            Some(payload),
+            Box::new(move |res| {
+                let _ = ctx.busy.try_set(false);
+                match res {
+                    Ok(v) => {
+                        let _ = ctx.cutover_out.try_set(v.clone());
+                        let _ = cutover_gate.try_set(false);
+                        let _ = cutover_ack.try_set(false);
+                        if dry_run {
+                            app.toast("info", "Cutover dry-run preview ready");
+                        } else {
+                            app.toast(
+                                "ok",
+                                crate::api::fmt_wrap(
+                                    "Live cutover applied (",
+                                    &(arr_field(&v, &["enabled_modules"]).len()),
+                                    " module(s))",
+                                ),
+                            );
+                            refresh_tx_state(ctx, Some(app));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ctx.action_err.try_set(Some(crate::api::fmt_wrap("Cutover failed: ", &(e), ". Ensure Step 2 Shadow Sync succeeded and Step 3 parity blockers are resolved.")));
+                        app.toast("danger", crate::api::fmt_pre("Cutover failed: ", &(e)));
                     }
                 }
-                Err(e) => {
-                    ctx.action_err.set(Some(format!(
-                        "Cutover failed: {e}. Ensure Step 2 Shadow Sync succeeded and Step 3 parity blockers are resolved."
-                    )));
-                    app.toast("danger", format!("Cutover failed: {e}"));
-                }
-            }
-        });
+            }),
+        );
     };
 
     let run_rollback = move |dry_run: bool| {
@@ -2798,29 +2811,35 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
         if !sid.trim().is_empty() {
             payload["snapshot_id"] = json!(sid.trim());
         }
-        spawn_local(async move {
-            let res = api_post("/api/v1/transition/rollback", payload).await;
-            ctx.busy.set(false);
-            match res {
-                Ok(v) => {
-                    ctx.rollback_out.set(v.clone());
-                    rollback_gate.set(false);
-                    rollback_ack.set(false);
-                    if dry_run {
-                        app.toast("info", "Rollback dry-run preview ready");
-                    } else {
-                        app.toast("ok", "Rolled back to safe shadow snapshot");
-                        refresh_tx_state(ctx, Some(app)).await;
+        spawn_req_res(
+            "POST",
+            "/api/v1/transition/rollback".to_string(),
+            Some(payload),
+            Box::new(move |res| {
+                let _ = ctx.busy.try_set(false);
+                match res {
+                    Ok(v) => {
+                        let _ = ctx.rollback_out.try_set(v.clone());
+                        let _ = rollback_gate.try_set(false);
+                        let _ = rollback_ack.try_set(false);
+                        if dry_run {
+                            app.toast("info", "Rollback dry-run preview ready");
+                        } else {
+                            app.toast("ok", "Rolled back to safe shadow snapshot");
+                            refresh_tx_state(ctx, Some(app));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ctx.action_err.try_set(Some(crate::api::fmt_wrap(
+                            "Rollback failed: ",
+                            &(e),
+                            ". Verify a snapshot exists and runtime mutations are unlocked.",
+                        )));
+                        app.toast("danger", crate::api::fmt_pre("Rollback failed: ", &(e)));
                     }
                 }
-                Err(e) => {
-                    ctx.action_err.set(Some(format!(
-                        "Rollback failed: {e}. Verify a snapshot exists and runtime mutations are unlocked."
-                    )));
-                    app.toast("danger", format!("Rollback failed: {e}"));
-                }
-            }
-        });
+            }),
+        );
     };
 
     let domain_boxes: Vec<AnyView> = CUTOVER_DOMAINS
@@ -2886,24 +2905,15 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                     let web = ctx.live_cfg.get().get("web").cloned().unwrap_or(Value::Null);
                     span_t(
                         "",
-                        format!(
-                            "Live Compat Shims — /sonarr: {} · /radarr: {} · /qbit: {}",
-                            if b_field(&web, &["enable_sonarr_compat"]) {
+                        crate::api::sbuf!("Live Compat Shims — /sonarr: ", if b_field(&web, &["enable_sonarr_compat"]) {
                                 "Active"
                             } else {
                                 "Off"
-                            },
-                            if b_field(&web, &["enable_radarr_compat"]) {
+                            }, " · /radarr: ", if b_field(&web, &["enable_radarr_compat"]) {
                                 "Active"
                             } else {
                                 "Off"
-                            },
-                            if b_field(&web, &["enable_qbit_compat"]) {
-                                "Active"
-                            } else {
-                                "Off"
-                            }
-                        ),
+                            }),
                     )
                 })],
             ),
@@ -2917,11 +2927,7 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                             dyn_v(move || {
                                 span_t(
                                     "badge mono",
-                                    format!(
-                                        "{} / {} selected",
-                                        ctx.selected_domains.get().len(),
-                                        CUTOVER_DOMAINS.len()
-                                    ),
+                                    crate::api::sbuf!(ctx.selected_domains.get().len(), " / ", CUTOVER_DOMAINS.len(), " selected"),
                                 )
                             }),
                         ],
@@ -2951,19 +2957,13 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
             el("domain-grid", domain_boxes),
             checkbox_row(
                 "check-row",
-                "Enable /sonarr, /radarr & /qbit compatibility shims",
+                "Enable /sonarr & /radarr compatibility shims",
                 enable_compat_shims,
-            ),
-            checkbox_row(
-                "check-row",
-                "Migrate non-whitelist transfers to native_bt (BTN / PTP stay pinned to qBittorrent)",
-                migrate_transfers,
             ),
             el_cls_dyn(
                 move || if cutover_gate.get() { "banner warn" } else { "hidden" },
-                vec![el_s(
-                    "stack",
-                    "width:100%;",
+                vec![el(
+                    "stack w-full",
                     vec![
                         strong_t("Confirm Live Cutover Execution".to_string()),
                         checkbox_row(
@@ -3009,18 +3009,13 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                 let mut opts = vec![(String::new(), "Latest Snapshot".to_string())];
                 for s in snaps {
                     let sid = s_field(&s, &["id"]).to_string();
-                    let lbl = format!(
-                        "{} · {} ({})",
-                        s_field(&s, &["label"]),
-                        short_iso_time(s_field(&s, &["created_at"])),
-                        short_id(&sid)
-                    );
+                    let lbl = crate::api::sbuf!(s_field(&s, &["label"]), " · ", short_iso_time(s_field(&s, &["created_at"])), " (", short_id(&sid), ")");
                     opts.push((sid, lbl));
                 }
                 el(
                     "flex wrap",
                     vec![
-                        select_sig("", "flex:1;min-width:220px;", opts, selected_snapshot),
+                        select_sig("f-220", opts, selected_snapshot),
                         btn_busy("btn sm", "Dry-Run Rollback", ctx.busy, move || {
                             run_rollback(true)
                         }),
@@ -3044,9 +3039,8 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                         "hidden"
                     }
                 },
-                vec![el_s(
-                    "stack",
-                    "width:100%;",
+                vec![el(
+                    "stack w-full",
                     vec![
                         strong_t("Confirm Transition Rollback".to_string()),
                         checkbox_row(

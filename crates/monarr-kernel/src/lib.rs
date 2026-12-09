@@ -8,16 +8,22 @@ pub mod scheduler;
 pub use admission::{
     AdmissionKind, AdmissionPermit, AdmissionSnapshot, AdmissionTier, SharedAdmissionController,
 };
-pub use control::{ControlPlane, McpHttpBridge};
+pub use control::{ControlPlane, McpHttpAuthContext, McpHttpAuthError, McpHttpBridge};
 pub use ffmpeg::{
     build_live_remux_args, build_live_transcode_hls_args, build_live_transcode_ts_args,
     hwaccel_h264_encoder, hwaccel_input_args, is_valid_hls_segment_name, normalize_audio_codec,
-    parse_hwaccel_override, redact_ffmpeg_argv, validate_hls_segment_name,
+    parse_hwaccel_override, redact_ffmpeg_argv, try_build_live_remux_args,
+    try_build_live_transcode_hls_args, try_build_live_transcode_ts_args,
+    validate_ffmpeg_extra_args, validate_hls_segment_name, LIVE_NETWORK_PROTOCOL_WHITELIST,
 };
+#[allow(deprecated)]
+pub use http::send_with_ssrf_redirects;
 pub use http::{
-    is_restricted_ip, redact_error, redact_url, retry_with_backoff, send_with_ssrf_redirects,
-    validate_http_url, HostRateLimiter, HttpClientPool, SharedHttpPool, SsrfValidatingResolver,
-    MAX_SSRF_REDIRECT_HOPS,
+    is_ip_blocked, is_link_local_or_metadata_ip, is_non_public_ip, is_restricted_hostname,
+    read_bounded_bytes, read_bounded_json, redact_error, redact_url, retry_with_backoff,
+    send_with_ssrf_redirects_with_policy, validate_http_url, validate_http_url_with_policy,
+    HostRateLimiter, HttpClientPool, IpScopePolicy, SharedHttpPool, SsrfValidatingResolver,
+    DNS_LOOKUP_TIMEOUT, MAX_SSRF_REDIRECT_HOPS,
 };
 pub use memory::{
     BoundedRing, ContainerMemoryBudget, LruCache, MemoryBudget, MemoryPressureLevel,
@@ -32,12 +38,21 @@ use monarr_core::{
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+
+/// Recover gracefully from a poisoned `std::sync::Mutex` so a panic in one
+/// caller cannot cascade across rate limiters or circuit breakers.
+pub(crate) fn lock_recover<'a, T>(m: &'a Mutex<T>, name: &'static str) -> MutexGuard<'a, T> {
+    m.lock().unwrap_or_else(|poisoned| {
+        warn!(lock = name, "recovering poisoned mutex");
+        poisoned.into_inner()
+    })
+}
 
 /// Token-bucket rate limiter guaranteeing per-indexer / per-module request budgets.
 #[derive(Clone)]
@@ -67,7 +82,7 @@ impl TokenBucket {
     }
 
     pub fn try_acquire(&self) -> std::result::Result<(), Duration> {
-        let mut st = self.inner.lock().expect("token bucket lock");
+        let mut st = lock_recover(&self.inner, "token bucket lock");
         let now = Instant::now();
         let elapsed = now.duration_since(st.last_refill).as_secs_f64();
         st.tokens = (st.tokens + elapsed * st.refill_per_sec).min(st.capacity);
@@ -100,21 +115,31 @@ pub struct CircuitBreaker {
 
 struct CircuitState {
     consecutive_failures: u32,
-    open_until: Option<DateTime<Utc>>,
-    base_backoff_secs: i64,
-    max_backoff_secs: i64,
+    open_until_mono: Option<tokio::time::Instant>,
+    base_backoff_secs: u64,
+    max_backoff_secs: u64,
     threshold: u32,
     last_error: Option<String>,
 }
 
+fn duration_to_utc_deadline(remaining: Duration) -> DateTime<Utc> {
+    let delta = ChronoDuration::from_std(remaining)
+        .unwrap_or_else(|_| ChronoDuration::seconds(i64::MAX / 2));
+    Utc::now() + delta
+}
+
 impl CircuitBreaker {
     pub fn new(threshold: u32, base_backoff_secs: i64, max_backoff_secs: i64) -> Self {
+        let base = u64::try_from(base_backoff_secs.max(1)).unwrap_or(1);
+        let max_b = u64::try_from(max_backoff_secs.max(1))
+            .unwrap_or(base)
+            .max(base);
         Self {
             inner: Arc::new(Mutex::new(CircuitState {
                 consecutive_failures: 0,
-                open_until: None,
-                base_backoff_secs: base_backoff_secs.max(1),
-                max_backoff_secs: max_backoff_secs.max(base_backoff_secs.max(1)),
+                open_until_mono: None,
+                base_backoff_secs: base,
+                max_backoff_secs: max_b,
                 threshold: threshold.max(1),
                 last_error: None,
             })),
@@ -122,10 +147,13 @@ impl CircuitBreaker {
     }
 
     pub fn check_ready(&self) -> std::result::Result<(), DateTime<Utc>> {
-        let st = self.inner.lock().expect("circuit lock");
-        if let Some(until) = st.open_until {
-            if Utc::now() < until {
-                return Err(until);
+        let st = lock_recover(&self.inner, "circuit lock");
+        if let Some(deadline) = st.open_until_mono {
+            let now = tokio::time::Instant::now();
+            if now < deadline {
+                return Err(duration_to_utc_deadline(
+                    deadline.saturating_duration_since(now),
+                ));
             }
         }
         Ok(())
@@ -138,10 +166,10 @@ impl CircuitBreaker {
     /// Resets failure state and returns `true` iff this call transitioned the
     /// breaker from unhealthy (`consecutive_failures > 0`) back to healthy (`0`).
     pub fn record_success_changed(&self) -> bool {
-        let mut st = self.inner.lock().expect("circuit lock");
+        let mut st = lock_recover(&self.inner, "circuit lock");
         let was_unhealthy = st.consecutive_failures > 0;
         st.consecutive_failures = 0;
-        st.open_until = None;
+        st.open_until_mono = None;
         st.last_error = None;
         was_unhealthy
     }
@@ -156,16 +184,17 @@ impl CircuitBreaker {
         &self,
         err: impl Into<String>,
     ) -> (Option<DateTime<Utc>>, bool) {
-        let mut st = self.inner.lock().expect("circuit lock");
+        let mut st = lock_recover(&self.inner, "circuit lock");
         let became_unhealthy = st.consecutive_failures == 0;
         st.consecutive_failures = st.consecutive_failures.saturating_add(1);
         st.last_error = Some(err.into());
         let open_until = if st.consecutive_failures >= st.threshold {
             let exp = st.consecutive_failures.saturating_sub(st.threshold).min(10);
-            let secs = (st.base_backoff_secs.saturating_mul(1i64 << exp)).min(st.max_backoff_secs);
-            let until = Utc::now() + ChronoDuration::seconds(secs);
-            st.open_until = Some(until);
-            Some(until)
+            let secs = (st.base_backoff_secs.saturating_mul(1u64 << exp)).min(st.max_backoff_secs);
+            let dur = Duration::from_secs(secs);
+            let deadline = tokio::time::Instant::now() + dur;
+            st.open_until_mono = Some(deadline);
+            Some(duration_to_utc_deadline(dur))
         } else {
             None
         };
@@ -180,22 +209,69 @@ impl CircuitBreaker {
         err: impl Into<String>,
         backoff_secs: i64,
     ) -> (DateTime<Utc>, bool) {
-        let mut st = self.inner.lock().expect("circuit lock");
+        let mut st = lock_recover(&self.inner, "circuit lock");
         let became_unhealthy = st.consecutive_failures == 0;
         st.consecutive_failures = st.consecutive_failures.saturating_add(1);
         st.last_error = Some(err.into());
-        let until = Utc::now() + ChronoDuration::seconds(backoff_secs.max(60));
-        st.open_until = Some(until);
-        (until, became_unhealthy)
+        let dur = Duration::from_secs(u64::try_from(backoff_secs.max(60)).unwrap_or(60));
+        let deadline = tokio::time::Instant::now() + dur;
+        st.open_until_mono = Some(deadline);
+        (duration_to_utc_deadline(dur), became_unhealthy)
     }
 
     pub fn snapshot(&self) -> (u32, Option<DateTime<Utc>>, Option<String>) {
-        let st = self.inner.lock().expect("circuit lock");
-        (
-            st.consecutive_failures,
-            st.open_until,
-            st.last_error.clone(),
-        )
+        let st = lock_recover(&self.inner, "circuit lock");
+        let now = tokio::time::Instant::now();
+        let open_until = st.open_until_mono.and_then(|deadline| {
+            if now < deadline {
+                Some(duration_to_utc_deadline(
+                    deadline.saturating_duration_since(now),
+                ))
+            } else {
+                None
+            }
+        });
+        (st.consecutive_failures, open_until, st.last_error.clone())
+    }
+}
+
+/// Bounded auto-restart supervision policy for long-lived daemon modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleRestartPolicy {
+    pub enabled: bool,
+    pub max_restarts: u32,
+    pub base_backoff: Duration,
+    pub max_backoff: Duration,
+    pub stable_reset_after: Duration,
+}
+
+impl ModuleRestartPolicy {
+    /// Disable automatic restarts (default for legacy `ModuleRegistry::register`).
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            max_restarts: 0,
+            base_backoff: Duration::from_secs(2),
+            max_backoff: Duration::from_secs(60),
+            stable_reset_after: Duration::from_secs(120),
+        }
+    }
+
+    /// Bounded exponential backoff restart policy (`max 5` attempts, `2s..60s`, `120s` stability reset).
+    pub const fn bounded_default() -> Self {
+        Self {
+            enabled: true,
+            max_restarts: 5,
+            base_backoff: Duration::from_secs(2),
+            max_backoff: Duration::from_secs(60),
+            stable_reset_after: Duration::from_secs(120),
+        }
+    }
+}
+
+impl Default for ModuleRestartPolicy {
+    fn default() -> Self {
+        Self::disabled()
     }
 }
 
@@ -207,6 +283,7 @@ struct RegisteredModule {
     cancel: Option<CancellationToken>,
     task: Option<JoinHandle<()>>,
     generation: u64,
+    restart_policy: ModuleRestartPolicy,
 }
 
 #[inline]
@@ -240,6 +317,17 @@ impl ModuleRegistry {
     }
 
     pub async fn register(&self, module: Arc<dyn Module>, enabled: bool) {
+        self.register_with_policy(module, enabled, ModuleRestartPolicy::disabled())
+            .await;
+    }
+
+    /// Register a module with an explicit auto-restart supervision policy.
+    pub async fn register_with_policy(
+        &self,
+        module: Arc<dyn Module>,
+        enabled: bool,
+        restart_policy: ModuleRestartPolicy,
+    ) {
         let id = module.id();
         let bit = module_bit(id);
         let state = if enabled {
@@ -258,6 +346,7 @@ impl ModuleRegistry {
                 cancel: None,
                 task: None,
                 generation: 0,
+                restart_policy,
             },
         );
         self.compiled_bits.fetch_or(bit, Ordering::SeqCst);
@@ -342,8 +431,8 @@ impl ModuleRegistry {
             }
             entry.generation = entry.generation.wrapping_add(1);
             let my_gen = entry.generation;
+            let policy = entry.restart_policy;
             let child_cancel = self.root_cancel.child_token();
-            let child_cancel_check = child_cancel.clone();
             let module = Arc::clone(&entry.module);
             let modules_ref = Arc::clone(&self.modules);
             let events = self.events.clone();
@@ -358,54 +447,207 @@ impl ModuleRegistry {
                 at: Utc::now(),
             });
 
-            let handle = tokio::spawn(async move {
-                info!(module = %id, "starting module");
-                match module.run(child_cancel).await {
-                    Ok(()) => {
-                        let mut m = modules_ref.write().await;
-                        if let Some(reg) = m.get_mut(&id) {
-                            if reg.generation != my_gen {
-                                return;
-                            }
-                            if reg.enabled && !child_cancel_check.is_cancelled() {
-                                warn!(module = %id, "module exited cleanly before cancellation; marking degraded");
-                                reg.state = ModuleState::Degraded;
-                                events.publish(MonarrEvent::ModuleStateChanged {
-                                    module: id,
-                                    state: ModuleState::Degraded,
-                                    detail: Some(
-                                        "module exited unexpectedly before cancellation".into(),
-                                    ),
-                                    at: Utc::now(),
-                                });
-                            } else if reg.enabled {
-                                info!(module = %id, "module stopped cleanly");
-                                reg.state = ModuleState::Stopping;
-                            } else {
-                                info!(module = %id, "module stopped cleanly");
-                                reg.state = ModuleState::Disabled;
-                            }
-                        }
+            struct AbortOnDrop(Option<JoinHandle<Result<()>>>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    if let Some(h) = self.0.take() {
+                        h.abort();
                     }
-                    Err(e) => {
-                        error!(module = %id, error = %e, "module exited with error");
+                }
+            }
+
+            let handle = tokio::spawn(async move {
+                let mut attempts: u32 = 0;
+                loop {
+                    info!(module = %id, attempt = attempts, "starting module");
+                    let started_at = Instant::now();
+                    let run_module = Arc::clone(&module);
+                    let run_cancel = child_cancel.clone();
+                    let mut inner_guard = AbortOnDrop(Some(tokio::spawn(async move {
+                        run_module.run(run_cancel).await
+                    })));
+                    let join_res = match inner_guard.0.as_mut() {
+                        Some(h) => h.await,
+                        None => unreachable!(),
+                    };
+                    inner_guard.0 = None;
+                    let run_res = match join_res {
+                        Ok(res) => res,
+                        Err(join_err) if join_err.is_panic() => {
+                            error!(module = %id, error = %join_err, "module task panicked");
+                            Err(MonarrError::Internal(format!(
+                                "module panicked: {join_err}"
+                            )))
+                        }
+                        Err(join_err) => Err(MonarrError::Internal(format!(
+                            "module task aborted: {join_err}"
+                        ))),
+                    };
+                    let elapsed = started_at.elapsed();
+
+                    let delay_opt = {
                         let mut m = modules_ref.write().await;
-                        if let Some(reg) = m.get_mut(&id) {
-                            if reg.generation != my_gen {
-                                return;
-                            }
-                            reg.state = ModuleState::Failed;
-                            reg.last_error = Some(e.to_string());
-                        } else {
+                        let Some(reg) = m.get_mut(&id) else {
+                            return;
+                        };
+                        if reg.generation != my_gen {
                             return;
                         }
-                        events.publish(MonarrEvent::ModuleStateChanged {
-                            module: id,
-                            state: ModuleState::Failed,
-                            detail: Some(e.to_string()),
-                            at: Utc::now(),
-                        });
+
+                        if child_cancel.is_cancelled() || !reg.enabled {
+                            match run_res {
+                                Ok(()) => {
+                                    info!(module = %id, "module stopped cleanly");
+                                    reg.state = if reg.enabled {
+                                        ModuleState::Stopping
+                                    } else {
+                                        ModuleState::Disabled
+                                    };
+                                }
+                                Err(e) => {
+                                    error!(module = %id, error = %e, "module exited with error");
+                                    let err_msg = e.to_string();
+                                    reg.last_error = Some(err_msg.clone());
+                                    if !reg.enabled {
+                                        reg.state = ModuleState::Disabled;
+                                    } else {
+                                        reg.state = ModuleState::Failed;
+                                        events.publish(MonarrEvent::ModuleStateChanged {
+                                            module: id,
+                                            state: ModuleState::Failed,
+                                            detail: Some(err_msg),
+                                            at: Utc::now(),
+                                        });
+                                    }
+                                }
+                            }
+                            return;
+                        }
+
+                        if !policy.stable_reset_after.is_zero()
+                            && elapsed >= policy.stable_reset_after
+                        {
+                            attempts = 0;
+                        }
+
+                        if policy.enabled && attempts < policy.max_restarts {
+                            attempts = attempts.saturating_add(1);
+                            let exp = attempts.saturating_sub(1).min(16);
+                            let base = policy.base_backoff.max(Duration::from_millis(1));
+                            let max_b = policy.max_backoff.max(base);
+                            let delay = base.saturating_mul(1u32 << exp).min(max_b);
+                            let countdown = format!(
+                                "restarting in {}s (attempt {}/{})",
+                                delay.as_secs(),
+                                attempts,
+                                policy.max_restarts
+                            );
+                            match &run_res {
+                                Ok(()) => {
+                                    warn!(
+                                        module = %id,
+                                        detail = %countdown,
+                                        "module exited cleanly before cancellation; scheduling restart"
+                                    );
+                                    reg.last_error = None;
+                                }
+                                Err(e) => {
+                                    error!(
+                                        module = %id,
+                                        error = %e,
+                                        detail = %countdown,
+                                        "module exited with error; scheduling restart"
+                                    );
+                                    reg.last_error = Some(e.to_string());
+                                }
+                            }
+                            reg.state = ModuleState::Degraded;
+                            events.publish(MonarrEvent::ModuleStateChanged {
+                                module: id,
+                                state: ModuleState::Degraded,
+                                detail: Some(countdown),
+                                at: Utc::now(),
+                            });
+                            Some(delay)
+                        } else {
+                            match run_res {
+                                Ok(()) => {
+                                    warn!(module = %id, "module exited cleanly before cancellation; marking degraded");
+                                    reg.state = ModuleState::Degraded;
+                                    let detail = if policy.enabled {
+                                        format!(
+                                            "module exited unexpectedly before cancellation (restarts exhausted {attempts}/{})",
+                                            policy.max_restarts
+                                        )
+                                    } else {
+                                        "module exited unexpectedly before cancellation".to_string()
+                                    };
+                                    events.publish(MonarrEvent::ModuleStateChanged {
+                                        module: id,
+                                        state: ModuleState::Degraded,
+                                        detail: Some(detail),
+                                        at: Utc::now(),
+                                    });
+                                }
+                                Err(e) => {
+                                    error!(module = %id, error = %e, "module exited with error");
+                                    let err_msg = e.to_string();
+                                    reg.state = ModuleState::Failed;
+                                    reg.last_error = Some(err_msg.clone());
+                                    events.publish(MonarrEvent::ModuleStateChanged {
+                                        module: id,
+                                        state: ModuleState::Failed,
+                                        detail: Some(err_msg),
+                                        at: Utc::now(),
+                                    });
+                                }
+                            }
+                            None
+                        }
+                    };
+
+                    let Some(delay) = delay_opt else {
+                        return;
+                    };
+
+                    tokio::select! {
+                        _ = child_cancel.cancelled() => {
+                            let mut m = modules_ref.write().await;
+                            if let Some(reg) = m.get_mut(&id) {
+                                if reg.generation == my_gen {
+                                    reg.state = if reg.enabled {
+                                        ModuleState::Stopping
+                                    } else {
+                                        ModuleState::Disabled
+                                    };
+                                }
+                            }
+                            return;
+                        }
+                        _ = tokio::time::sleep(delay) => {}
                     }
+
+                    let mut m = modules_ref.write().await;
+                    let Some(reg) = m.get_mut(&id) else {
+                        return;
+                    };
+                    if reg.generation != my_gen || !reg.enabled || child_cancel.is_cancelled() {
+                        if reg.generation == my_gen && !reg.enabled {
+                            reg.state = ModuleState::Disabled;
+                        }
+                        return;
+                    }
+                    reg.state = ModuleState::Running;
+                    reg.last_error = None;
+                    events.publish(MonarrEvent::ModuleStateChanged {
+                        module: id,
+                        state: ModuleState::Running,
+                        detail: Some(format!(
+                            "restarted (attempt {attempts}/{})",
+                            policy.max_restarts
+                        )),
+                        at: Utc::now(),
+                    });
                 }
             });
             entry.task = Some(handle);
@@ -771,5 +1013,278 @@ mod tests {
         panic!(
             "module exiting Ok(()) before cancellation must transition to ModuleState::Degraded"
         );
+    }
+
+    type RunScriptFn = fn(usize) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+    struct FlakyScriptedModule {
+        id: ModuleId,
+        runs: Arc<AtomicUsize>,
+        behavior: RunScriptFn,
+    }
+
+    #[async_trait::async_trait]
+    impl Module for FlakyScriptedModule {
+        fn id(&self) -> ModuleId {
+            self.id
+        }
+        fn display_name(&self) -> &'static str {
+            "Flaky Scripted"
+        }
+        fn description(&self) -> &'static str {
+            "Fails or sleeps deterministically for restart supervision tests"
+        }
+        async fn run(&self, _cancel: CancellationToken) -> Result<()> {
+            let idx = self.runs.fetch_add(1, Ordering::SeqCst);
+            (self.behavior)(idx).await
+        }
+    }
+
+    #[tokio::test]
+    async fn module_registry_bounded_restart_backoff_and_exhaustion() {
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let cancel = CancellationToken::new();
+        let reg = ModuleRegistry::new(events, cancel.clone());
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        reg.register_with_policy(
+            Arc::new(FlakyScriptedModule {
+                id: ModuleId::Indexers,
+                runs: Arc::clone(&runs),
+                behavior: |idx| {
+                    Box::pin(async move { Err(MonarrError::Internal(format!("crash #{idx}"))) })
+                },
+            }),
+            false,
+            ModuleRestartPolicy {
+                enabled: true,
+                max_restarts: 2,
+                base_backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_millis(30),
+                stable_reset_after: Duration::from_secs(60),
+            },
+        )
+        .await;
+
+        reg.set_enabled(ModuleId::Indexers, true).await.unwrap();
+
+        let mut final_state = ModuleState::Running;
+        for _ in 0..80 {
+            let state = reg
+                .list()
+                .await
+                .into_iter()
+                .find(|d| d.id == ModuleId::Indexers)
+                .unwrap()
+                .state;
+            if state == ModuleState::Failed {
+                final_state = state;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(final_state, ModuleState::Failed);
+        // 1 initial run + 2 bounded restarts = 3 total invocations.
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+
+        let mut countdown_details = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let MonarrEvent::ModuleStateChanged {
+                module: ModuleId::Indexers,
+                state: ModuleState::Degraded,
+                detail: Some(d),
+                ..
+            } = ev
+            {
+                countdown_details.push(d);
+            }
+        }
+        assert_eq!(countdown_details.len(), 2);
+        assert!(countdown_details[0].contains("(attempt 1/2)"));
+        assert!(countdown_details[1].contains("(attempt 2/2)"));
+
+        // Verify stable_reset_after resets the restart budget when a run stays healthy long enough.
+        let stable_runs = Arc::new(AtomicUsize::new(0));
+        reg.register_with_policy(
+            Arc::new(FlakyScriptedModule {
+                id: ModuleId::Plex,
+                runs: Arc::clone(&stable_runs),
+                behavior: |idx| {
+                    Box::pin(async move {
+                        if idx < 2 {
+                            // Longer than stable_reset_after (15ms), so each failure resets attempts=0.
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                        Err(MonarrError::Internal(format!("late crash #{idx}")))
+                    })
+                },
+            }),
+            false,
+            ModuleRestartPolicy {
+                enabled: true,
+                max_restarts: 1,
+                base_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(10),
+                stable_reset_after: Duration::from_millis(15),
+            },
+        )
+        .await;
+        reg.set_enabled(ModuleId::Plex, true).await.unwrap();
+        for _ in 0..100 {
+            let state = reg
+                .list()
+                .await
+                .into_iter()
+                .find(|d| d.id == ModuleId::Plex)
+                .unwrap()
+                .state;
+            if state == ModuleState::Failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Without stability reset, max_restarts=1 would cap at 2 runs. With stability reset on runs
+        // 0 and 1, runs 0, 1, and 2 execute before a quick crash exhausts the budget.
+        assert_eq!(stable_runs.load(Ordering::SeqCst), 3);
+        reg.shutdown_all(Duration::from_secs(1)).await;
+    }
+
+    #[test]
+    fn token_bucket_and_circuit_breaker_recover_from_poisoned_mutex() {
+        let tb = TokenBucket::new(600, 5);
+        let tb_inner = Arc::clone(&tb.inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = tb_inner.lock().unwrap();
+            panic!("poison token bucket");
+        })
+        .join();
+        assert!(tb.try_acquire().is_ok());
+
+        let cb = CircuitBreaker::new(2, 5, 60);
+        let cb_inner = Arc::clone(&cb.inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = cb_inner.lock().unwrap();
+            panic!("poison circuit breaker");
+        })
+        .join();
+        assert!(cb.check_ready().is_ok());
+        assert!(cb.record_failure("transient").is_none());
+        let (fails, _, err) = cb.snapshot();
+        assert_eq!(fails, 1);
+        assert_eq!(err.as_deref(), Some("transient"));
+        assert!(cb.record_success_changed());
+        assert!(cb.check_ready().is_ok());
+    }
+
+    #[test]
+    fn circuit_breaker_uses_monotonic_clock_for_expiry() {
+        let cb = CircuitBreaker::new(1, 10, 60);
+        assert!(cb.record_failure("upstream 503").is_some());
+        assert!(cb.check_ready().is_err());
+        assert!(cb.snapshot().1.is_some());
+
+        // Advance past the monotonic deadline without relying on wall-clock Utc::now().
+        {
+            let mut st = lock_recover(&cb.inner, "circuit test lock");
+            let now_mono = tokio::time::Instant::now();
+            assert!(
+                st.open_until_mono.is_some_and(|d| d > now_mono),
+                "circuit breaker must store a future monotonic Instant deadline"
+            );
+            st.open_until_mono = now_mono.checked_sub(Duration::from_millis(1));
+        }
+
+        assert!(cb.check_ready().is_ok());
+        assert!(cb.snapshot().1.is_none());
+    }
+
+    #[tokio::test]
+    async fn module_registry_catches_panics_sets_failed_and_restarts_per_policy() {
+        // 1. Disabled restart policy: panic must transition immediately to Failed with last_error.
+        let events = EventBus::default();
+        let cancel = CancellationToken::new();
+        let reg = ModuleRegistry::new(events, cancel.clone());
+        let runs_once = Arc::new(AtomicUsize::new(0));
+        reg.register(
+            Arc::new(FlakyScriptedModule {
+                id: ModuleId::Integrity,
+                runs: Arc::clone(&runs_once),
+                behavior: |_| {
+                    Box::pin(async move {
+                        panic!("simulated module crash");
+                    })
+                },
+            }),
+            false,
+        )
+        .await;
+        reg.set_enabled(ModuleId::Integrity, true).await.unwrap();
+
+        let mut desc = None;
+        for _ in 0..80 {
+            let d = reg
+                .list()
+                .await
+                .into_iter()
+                .find(|d| d.id == ModuleId::Integrity)
+                .unwrap();
+            if d.state == ModuleState::Failed {
+                desc = Some(d);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let d = desc.expect("panicking module must transition out of Running to Failed");
+        assert_eq!(runs_once.load(Ordering::SeqCst), 1);
+        assert!(
+            d.last_error
+                .as_deref()
+                .is_some_and(|m| m.contains("module panicked")),
+            "expected panic reason in last_error, got: {:?}",
+            d.last_error
+        );
+
+        // 2. Bounded restart policy: panic triggers retries and stops in Failed once exhausted.
+        let runs_retry = Arc::new(AtomicUsize::new(0));
+        reg.register_with_policy(
+            Arc::new(FlakyScriptedModule {
+                id: ModuleId::Transcode,
+                runs: Arc::clone(&runs_retry),
+                behavior: |_| {
+                    Box::pin(async move {
+                        panic!("repeated module panic");
+                    })
+                },
+            }),
+            false,
+            ModuleRestartPolicy {
+                enabled: true,
+                max_restarts: 2,
+                base_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(15),
+                stable_reset_after: Duration::from_secs(60),
+            },
+        )
+        .await;
+        reg.set_enabled(ModuleId::Transcode, true).await.unwrap();
+
+        let mut final_retry = ModuleState::Running;
+        for _ in 0..100 {
+            let d = reg
+                .list()
+                .await
+                .into_iter()
+                .find(|d| d.id == ModuleId::Transcode)
+                .unwrap();
+            if d.state == ModuleState::Failed {
+                final_retry = d.state;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(final_retry, ModuleState::Failed);
+        assert_eq!(runs_retry.load(Ordering::SeqCst), 3);
+        reg.shutdown_all(Duration::from_secs(1)).await;
     }
 }

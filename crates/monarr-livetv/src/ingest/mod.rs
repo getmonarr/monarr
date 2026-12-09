@@ -8,7 +8,7 @@ use monarr_kernel::HttpClientPool;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use zeroize::Zeroize;
 
 /// Write-only credentials payload sealed inside `secrets_vault` under `livetv.source.<id>`.
@@ -187,7 +187,75 @@ pub fn parse_filter_groups(raw_json: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Dispatch ingestion for any configured `LiveTvSourceRow`.
+/// Validate that a local M3U/XMLTV source path contains no `..` or NUL bytes, resolves to a
+/// regular file, and stays strictly inside one of `allowed_local_roots` (default `<data_dir>/imports`)
+/// after symlink canonicalization.
+pub fn validate_contained_local_source_path(
+    raw: &str,
+    data_dir: &Path,
+    allowed_local_roots: &[PathBuf],
+) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(MonarrError::Policy(
+            "local source path is empty or contains NUL byte".into(),
+        ));
+    }
+    let candidate = Path::new(trimmed);
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(MonarrError::Policy(format!(
+            "local source path '{trimmed}' must not contain '..'"
+        )));
+    }
+    let default_root = data_dir.join("imports");
+    let roots: Vec<PathBuf> = if allowed_local_roots.is_empty() {
+        vec![default_root.clone()]
+    } else {
+        allowed_local_roots
+            .iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned()
+            .collect()
+    };
+    let candidate_abs = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        default_root.join(candidate)
+    };
+    let canon_roots: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .filter(|r| r.is_dir())
+        .collect();
+    if canon_roots.is_empty() {
+        return Err(MonarrError::Policy(format!(
+            "no configured local import root exists on disk (create '{}/imports' or configure livetv.allowed_local_roots)",
+            data_dir.display()
+        )));
+    }
+    let canon_file = std::fs::canonicalize(&candidate_abs).map_err(|e| {
+        MonarrError::Policy(format!(
+            "local source path '{trimmed}' cannot be resolved inside allowed import roots: {e}"
+        ))
+    })?;
+    if !canon_file.is_file() {
+        return Err(MonarrError::Policy(format!(
+            "local source path '{trimmed}' is not a regular file"
+        )));
+    }
+    if !canon_roots.iter().any(|root| canon_file.starts_with(root)) {
+        return Err(MonarrError::Policy(format!(
+            "local source path '{trimmed}' escapes allowed import roots (place file under '{}/imports' or add root to livetv.allowed_local_roots)",
+            data_dir.display()
+        )));
+    }
+    Ok(canon_file)
+}
+
+/// Dispatch ingestion for any configured `LiveTvSourceRow` (defaulting local root to `<data_dir>/imports`).
 pub async fn sync_source(
     db: &Database,
     vault: &SecretVault,
@@ -196,8 +264,32 @@ pub async fn sync_source(
     data_dir: &Path,
     source: &LiveTvSourceRow,
 ) -> Result<SourceSyncSummary> {
+    sync_source_with_allowed_roots(db, vault, http, events, data_dir, &[], source).await
+}
+
+/// Dispatch ingestion for any configured `LiveTvSourceRow`, enforcing `allowed_local_roots`
+/// containment on local `file_path` sources.
+pub async fn sync_source_with_allowed_roots(
+    db: &Database,
+    vault: &SecretVault,
+    http: &HttpClientPool,
+    events: &EventBus,
+    data_dir: &Path,
+    allowed_local_roots: &[PathBuf],
+    source: &LiveTvSourceRow,
+) -> Result<SourceSyncSummary> {
     let res = match source.kind.trim().to_ascii_lowercase().as_str() {
-        "m3u" => m3u::sync_m3u_source(db, vault, http, data_dir, source).await,
+        "m3u" => {
+            m3u::sync_m3u_source_with_allowed_roots(
+                db,
+                vault,
+                http,
+                data_dir,
+                allowed_local_roots,
+                source,
+            )
+            .await
+        }
         "xtream" => xtream::sync_xtream_source(db, vault, http, events, source).await,
         "custom" | "monarr_virtual" => {
             let now = std::time::Instant::now();

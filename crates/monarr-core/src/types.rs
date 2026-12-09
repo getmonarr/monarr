@@ -10,7 +10,6 @@ use std::path::PathBuf;
 #[serde(rename_all = "kebab-case")]
 pub enum ModuleId {
     Indexers,
-    BtNative,
     BtExternal,
     Usenet,
     MediaTv,
@@ -38,7 +37,6 @@ pub enum ModuleId {
 impl ModuleId {
     pub const ALL: &'static [ModuleId] = &[
         ModuleId::Indexers,
-        ModuleId::BtNative,
         ModuleId::BtExternal,
         ModuleId::Usenet,
         ModuleId::MediaTv,
@@ -66,7 +64,6 @@ impl ModuleId {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Indexers => "indexers",
-            Self::BtNative => "bt-native",
             Self::BtExternal => "bt-external",
             Self::Usenet => "usenet",
             Self::MediaTv => "media-tv",
@@ -95,8 +92,9 @@ impl ModuleId {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "indexers" | "prowlarr" => Some(Self::Indexers),
-            "bt-native" | "bt_native" | "bt" => Some(Self::BtNative),
-            "bt-external" | "bt_external" | "clients" => Some(Self::BtExternal),
+            "bt-external" | "bt_external" | "clients" | "qbittorrent" | "qbit" => {
+                Some(Self::BtExternal)
+            }
             "usenet" | "nzb" => Some(Self::Usenet),
             "media-tv" | "media_tv" | "tv" | "sonarr" => Some(Self::MediaTv),
             "media-movies" | "media_movies" | "movies" | "radarr" => Some(Self::MediaMovies),
@@ -136,7 +134,7 @@ impl ModuleId {
                 ArrArchetype::CatalogAcquisition
             }
             Self::Indexers | Self::Racer | Self::Horizon => ArrArchetype::DiscoveryAndSignal,
-            Self::BtNative | Self::BtExternal | Self::Usenet | Self::CrossSeed | Self::Guardian => {
+            Self::BtExternal | Self::Usenet | Self::CrossSeed | Self::Guardian => {
                 ArrArchetype::TransportAndLifecycle
             }
             Self::MediaSubtitles | Self::Transcode | Self::Integrity | Self::Collections => {
@@ -308,19 +306,44 @@ pub enum DeletePolicy {
     ForceDelete,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransferBackendKind {
-    NativeBt,
+    #[default]
     Qbittorrent,
     Transmission,
     Usenet,
 }
 
+impl<'de> Deserialize<'de> for TransferBackendKind {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "qbittorrent" | "qbit" => Ok(Self::Qbittorrent),
+            "transmission" => Ok(Self::Transmission),
+            "usenet" | "sabnzbd" | "nzbget" => Ok(Self::Usenet),
+            "native_bt" | "native-bt" | "monarr_bt" | "monarr-bt" | "monarrbt" => {
+                tracing::warn!(
+                    legacy_backend = %raw,
+                    "deprecated transfer backend mapped to 'qbittorrent' (monarr-bt is now a standalone repository)"
+                );
+                Ok(Self::Qbittorrent)
+            }
+            _ => Err(serde::de::Error::unknown_variant(
+                &raw,
+                &["qbittorrent", "transmission", "usenet"],
+            )),
+        }
+    }
+}
+
 impl fmt::Display for TransferBackendKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
-            Self::NativeBt => "native_bt",
             Self::Qbittorrent => "qbittorrent",
             Self::Transmission => "transmission",
             Self::Usenet => "usenet",
@@ -390,6 +413,8 @@ pub struct TransferInfo {
     pub info_hash: String,
     pub name: String,
     pub backend: TransferBackendKind,
+    #[serde(default)]
+    pub instance_id: String,
     pub state: TransferState,
     pub is_private: bool,
     pub tracker_domain: Option<String>,
@@ -418,6 +443,149 @@ pub struct TransferInfo {
     pub inactive_seeding_time_limit_mins: Option<i64>,
     #[serde(default)]
     pub client_state: Option<String>,
+    #[serde(default)]
+    pub eta_secs: Option<i64>,
+    #[serde(default)]
+    pub num_seeds: Option<i64>,
+    #[serde(default)]
+    pub num_leechs: Option<i64>,
+    #[serde(default)]
+    pub num_complete: Option<i64>,
+    #[serde(default)]
+    pub num_incomplete: Option<i64>,
+    #[serde(default)]
+    pub availability: Option<f64>,
+    #[serde(default)]
+    pub amount_left: Option<u64>,
+    #[serde(default)]
+    pub auto_tmm: Option<bool>,
+    #[serde(default)]
+    pub dl_limit_bps: Option<i64>,
+    #[serde(default)]
+    pub up_limit_bps: Option<i64>,
+    #[serde(default)]
+    pub force_start: Option<bool>,
+    #[serde(default)]
+    pub sequential_download: Option<bool>,
+    #[serde(default)]
+    pub first_last_piece_prio: Option<bool>,
+    #[serde(default)]
+    pub super_seeding: Option<bool>,
+    #[serde(default)]
+    pub time_active_secs: Option<u64>,
+    #[serde(default)]
+    pub root_path: Option<PathBuf>,
+    #[serde(default)]
+    pub content_path: Option<PathBuf>,
+    #[serde(default)]
+    pub download_path: Option<PathBuf>,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub popularity: Option<f64>,
+    #[serde(default)]
+    pub has_metadata: Option<bool>,
+    #[serde(default)]
+    pub reannounce_secs: Option<i64>,
+    #[serde(default)]
+    pub share_limit_action: Option<String>,
+    #[serde(default)]
+    pub share_limits_mode: Option<String>,
+    #[serde(default)]
+    pub has_tracker_warning: Option<bool>,
+    #[serde(default)]
+    pub has_tracker_error: Option<bool>,
+    #[serde(default)]
+    pub has_other_announce_error: Option<bool>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub creation_date: Option<i64>,
+    #[serde(default)]
+    pub piece_size: Option<u64>,
+    #[serde(default)]
+    pub pieces_have: Option<u64>,
+    #[serde(default)]
+    pub pieces_num: Option<u64>,
+    #[serde(default)]
+    pub total_wasted: Option<u64>,
+    #[serde(default)]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub queue_position: Option<i64>,
+    #[serde(default)]
+    pub info_hash_v2: Option<String>,
+}
+
+impl Default for TransferInfo {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            info_hash: String::new(),
+            name: String::new(),
+            backend: TransferBackendKind::Qbittorrent,
+            instance_id: String::new(),
+            state: TransferState::Queued,
+            is_private: false,
+            tracker_domain: None,
+            tracker_status: None,
+            category: None,
+            tags: Vec::new(),
+            save_path: PathBuf::new(),
+            total_bytes: 0,
+            downloaded_bytes: 0,
+            uploaded_bytes: 0,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            progress: 0.0,
+            ratio: 0.0,
+            seed_time_secs: 0,
+            added_at: Utc::now(),
+            completed_at: None,
+            files: Vec::new(),
+            last_activity_at: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
+            eta_secs: None,
+            num_seeds: None,
+            num_leechs: None,
+            num_complete: None,
+            num_incomplete: None,
+            availability: None,
+            amount_left: None,
+            auto_tmm: None,
+            dl_limit_bps: None,
+            up_limit_bps: None,
+            force_start: None,
+            sequential_download: None,
+            first_last_piece_prio: None,
+            super_seeding: None,
+            time_active_secs: None,
+            root_path: None,
+            content_path: None,
+            download_path: None,
+            comment: None,
+            popularity: None,
+            has_metadata: None,
+            reannounce_secs: None,
+            share_limit_action: None,
+            share_limits_mode: None,
+            has_tracker_warning: None,
+            has_tracker_error: None,
+            has_other_announce_error: None,
+            created_by: None,
+            creation_date: None,
+            piece_size: None,
+            pieces_have: None,
+            pieces_num: None,
+            total_wasted: None,
+            error_message: None,
+            queue_position: None,
+            info_hash_v2: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -449,6 +617,71 @@ pub struct AddTransferRequest {
     pub ratio_limit: Option<f64>,
     #[serde(default)]
     pub seeding_time_limit_mins: Option<i64>,
+    #[serde(default)]
+    pub download_path: Option<PathBuf>,
+    #[serde(default)]
+    pub use_download_path: Option<bool>,
+    #[serde(default)]
+    pub stop_condition: Option<String>,
+    #[serde(default)]
+    pub sequential_download: Option<bool>,
+    #[serde(default)]
+    pub first_last_piece_prio: Option<bool>,
+    #[serde(default)]
+    pub inactive_seeding_time_limit_mins: Option<i64>,
+    #[serde(default)]
+    pub share_limit_action: Option<String>,
+    #[serde(default)]
+    pub dl_limit_bps: Option<i64>,
+    #[serde(default)]
+    pub up_limit_bps: Option<i64>,
+    #[serde(default)]
+    pub rename: Option<String>,
+    #[serde(default)]
+    pub add_to_top_of_queue: Option<bool>,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+}
+
+impl AddTransferRequest {
+    pub fn from_source(source: TransferSource) -> Self {
+        Self {
+            source,
+            save_path: None,
+            category: None,
+            tags: Vec::new(),
+            paused: false,
+            skip_hash_check: false,
+            preferred_backend: None,
+            tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            download_path: None,
+            use_download_path: None,
+            stop_condition: None,
+            sequential_download: None,
+            first_last_piece_prio: None,
+            inactive_seeding_time_limit_mins: None,
+            share_limit_action: None,
+            dl_limit_bps: None,
+            up_limit_bps: None,
+            rename: None,
+            add_to_top_of_queue: None,
+            instance_id: None,
+        }
+    }
+
+    pub fn effective_instance_id(&self) -> Option<&str> {
+        self.instance_id
+            .as_deref()
+            .or(self.preferred_backend_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,9 +811,11 @@ pub struct InodeStats {
     pub saved_bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ClientVersionInfo {
     pub backend: TransferBackendKind,
+    pub instance_id: String,
     pub client_name: String,
     pub app_version: String,
     pub api_version: Option<String>,
@@ -635,8 +870,20 @@ pub struct TransferPeerInfo {
     pub downloaded_bytes: u64,
     pub uploaded_bytes: u64,
     pub flags: String,
+    #[serde(default)]
+    pub flags_desc: Option<String>,
     pub connection: String,
     pub country: Option<String>,
+    #[serde(default)]
+    pub country_code: Option<String>,
+    #[serde(default)]
+    pub relevance: Option<f64>,
+    #[serde(default)]
+    pub i2p_dest: Option<String>,
+    #[serde(default)]
+    pub host_name: Option<String>,
+    #[serde(default)]
+    pub contribution: Option<f64>,
     #[serde(default)]
     pub rtt_ms: Option<u32>,
     #[serde(default)]
@@ -645,7 +892,8 @@ pub struct TransferPeerInfo {
     pub have_rx_count: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TransferTrackerInfo {
     pub url: String,
     pub tier: Option<i64>,
@@ -654,6 +902,10 @@ pub struct TransferTrackerInfo {
     pub num_seeds: Option<i64>,
     pub num_leeches: Option<i64>,
     pub msg: String,
+    #[serde(default)]
+    pub next_announce: Option<i64>,
+    #[serde(default)]
+    pub min_announce: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -708,6 +960,8 @@ pub struct TransferTuningPatch {
     pub ratio_limit: Option<f64>,
     pub seeding_time_limit_mins: Option<i64>,
     pub inactive_seeding_time_limit_mins: Option<i64>,
+    pub share_limit_action: Option<String>,
+    pub share_limits_mode: Option<String>,
     pub force_start: Option<bool>,
     pub super_seeding: Option<bool>,
     pub sequential_download: Option<bool>,
@@ -718,6 +972,7 @@ pub struct TransferTuningPatch {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GlobalSpeedLimits {
+    pub instance_id: String,
     pub download_limit_bps: u64,
     pub upload_limit_bps: u64,
     pub alt_speed_enabled: bool,
@@ -725,7 +980,8 @@ pub struct GlobalSpeedLimits {
     pub current_ul_rate_bps: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TransferDetailView {
     pub info: TransferInfo,
     pub trackers: Vec<TransferTrackerInfo>,
@@ -739,18 +995,27 @@ pub struct TransferDetailView {
     pub first_last_piece_prio: bool,
     pub super_seeding: bool,
     pub auto_tmm: bool,
-    #[serde(default)]
     pub inactive_seeding_time_limit_mins: Option<i64>,
-    #[serde(default)]
+    pub share_limit_action: Option<String>,
+    pub share_limits_mode: Option<String>,
     pub inactive_seeding_secs: u64,
-    #[serde(default)]
     pub last_activity_at: Option<DateTime<Utc>>,
-    #[serde(default)]
     pub queue_position: Option<u32>,
-    #[serde(default)]
     pub content_path: Option<PathBuf>,
-    #[serde(default)]
     pub info_hash_v2: Option<String>,
+    pub comment: Option<String>,
+    pub created_by: Option<String>,
+    pub creation_date: Option<i64>,
+    pub piece_size: Option<u64>,
+    pub pieces_have: Option<u64>,
+    pub pieces_num: Option<u64>,
+    pub addition_date: Option<i64>,
+    pub total_wasted: Option<u64>,
+    pub reannounce_secs: Option<i64>,
+    pub nb_connections: Option<i64>,
+    pub nb_connections_limit: Option<i64>,
+    pub infohash_v1: Option<String>,
+    pub webseeds: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -840,6 +1105,8 @@ pub struct TorrentPeerBatch {
     pub info_hash: String,
     pub name: String,
     pub backend: TransferBackendKind,
+    #[serde(default)]
+    pub instance_id: String,
     pub state: TransferState,
     pub candidate_peers: usize,
     pub peers: Vec<TransferPeerInfo>,
@@ -949,6 +1216,8 @@ pub struct GlobeAtlasStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GlobeBackendSummary {
     pub backend: TransferBackendKind,
+    #[serde(default)]
+    pub instance_id: Option<String>,
     pub label: String,
     pub reachable: bool,
     pub read_only: bool,

@@ -1,21 +1,16 @@
 use crate::api::{
-    api_delete, api_get, api_post, arr_field, b_field, f_field, fmt_bytes, format_local_time_parts,
-    i_field, s_field, short_iso_time, url_encode,
+    arr_field, b_field, cap_first_lower_rest_ascii, f_field, fmt_bytes, fmt_fixed0, fmt_fixed1,
+    fmt_fixed2, format_local_time_parts, i_field, s_field, short_iso_time, spawn_req_cb,
+    spawn_req_res, url_encode,
 };
-use crate::components::icons::IconKind;
-use crate::components::modals::ui_kit as k;
+use crate::components::dom::{self as d, IconKind};
+use crate::json_lite::{json, Value};
 use crate::state::{AppState, DangerConfirmReq};
-use crate::views::schedule::kit as sk;
-use crate::views::settings_setup::set_kit as hk;
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use wasm_bindgen::JsValue;
-use wasm_bindgen_futures::spawn_local;
-
-use super::ops_kit as ok;
 
 // ---------------------------------------------------------------------------
 // Minimal non-generic leaf helpers for attributes not covered by shared kits
@@ -30,8 +25,7 @@ fn tab_btn_kids(
     let s1 = sel.clone();
     view! {
         <button
-            class=move || if sel() { "seg-btn active" } else { "seg-btn" }
-            style="display:inline-flex;align-items:center;gap:6px;"
+            class=move || if sel() { "seg-btn active if-c g-6" } else { "seg-btn if-c g-6" }
             type="button"
             role="tab"
             aria-selected=move || if s1() { "true" } else { "false" }
@@ -58,69 +52,8 @@ fn btn_expanded_kids(
     .into_any()
 }
 
-fn select_aria(
-    cls: &'static str,
-    style: &'static str,
-    aria_label: &'static str,
-    sig: RwSignal<String>,
-    opts: &'static [(&'static str, &'static str)],
-) -> AnyView {
-    let opt_views: Vec<AnyView> = opts
-        .iter()
-        .map(|&(v, l)| view! { <option value=v>{l}</option> }.into_any())
-        .collect();
-    view! {
-        <select
-            class=cls
-            style=style
-            aria-label=aria_label
-            prop:value=move || sig.get()
-            on:change=move |ev| sig.set(event_target_value(&ev))
-        >{opt_views}</select>
-    }
-    .into_any()
-}
-
-fn checkbox_aria(
-    aria_label: String,
-    checked: Box<dyn Fn() -> bool + Send + Sync>,
-    on_change: Box<dyn Fn(bool)>,
-) -> AnyView {
-    view! {
-        <input
-            type="checkbox"
-            aria-label=aria_label
-            prop:checked=checked
-            on:change=move |ev| on_change(event_target_checked(&ev))
-        />
-    }
-    .into_any()
-}
-
 fn tr_cls_dyn(cls: Box<dyn Fn() -> &'static str + Send + Sync>, cells: Vec<AnyView>) -> AnyView {
     view! { <tr class=cls>{cells}</tr> }.into_any()
-}
-
-fn th_cell(style: &'static str, title: &'static str, child: AnyView) -> AnyView {
-    let t = (!title.is_empty()).then_some(title);
-    view! { <th style=style title=t>{child}</th> }.into_any()
-}
-
-fn table_with_ths(max_h: &'static str, ths: Vec<AnyView>, rows: Vec<AnyView>) -> AnyView {
-    view! {
-        <div class="table-wrap" style=max_h>
-            <table>
-                <thead><tr>{ths}</tr></thead>
-                <tbody>{rows}</tbody>
-            </table>
-        </div>
-    }
-    .into_any()
-}
-
-fn div_title(cls: &'static str, title: String, kids: Vec<AnyView>) -> AnyView {
-    let t = (!title.is_empty()).then_some(title);
-    view! { <div class=cls title=t>{kids}</div> }.into_any()
 }
 
 /// Bundled copyable signal state for the Audit & Prune workspace tab.
@@ -140,39 +73,38 @@ struct AuditTabState {
 }
 
 /// Operations workspace for HnR Guardian, Share Limits, Orphans, and BTN RPC Sync/Intel.
-#[component]
-pub fn GuardianWorkspace() -> impl IntoView {
+pub fn guardian_workspace() -> AnyView {
     let app = expect_context::<AppState>();
 
-    let sub = hk::sig_str("audit"); // audit | rules | orphans | btn
-    let audit = hk::sig_null();
-    let history = hk::sig_vals();
-    let rules_val = hk::sig_null();
-    let orphans_val = hk::sig_null();
-    let btn_account = hk::sig_null();
-    let refreshing = hk::sig_bool(false);
+    let sub = d::sig_str("audit"); // audit | rules | orphans | btn
+    let audit = d::sig_null();
+    let history = d::sig_vals();
+    let rules_val = d::sig_null();
+    let orphans_val = d::sig_null();
+    let btn_account = d::sig_null();
+    let refreshing = d::sig_bool(false);
 
     // Audit & Prune interactive state
-    let search = hk::sig_str("");
-    let cls_filter = hk::sig_str("all");
-    let show_all_ledger = hk::sig_bool(false);
-    let delete_policy = hk::sig_str("safe_hardlink");
+    let search = d::sig_str("");
+    let cls_filter = d::sig_str("all");
+    let show_all_ledger = d::sig_bool(false);
+    let delete_policy = d::sig_str("safe_hardlink");
     let selected_prunes = RwSignal::new(BTreeSet::<String>::new());
     let dry_run_result = RwSignal::new(Option::<Value>::None);
-    let scanning = hk::sig_bool(false);
-    let inode_scanned = hk::sig_bool(false);
-    let dry_running = hk::sig_bool(false);
+    let scanning = d::sig_bool(false);
+    let inode_scanned = d::sig_bool(false);
+    let dry_running = d::sig_bool(false);
 
     // Orphans interactive state
-    let orphan_scanning = hk::sig_bool(false);
+    let orphan_scanning = d::sig_bool(false);
     let orphan_scan_report = RwSignal::new(Option::<Value>::None);
     let orphan_dry_purge_out = RwSignal::new(Option::<Value>::None);
 
     // BTN Sync & Intel interactive state
-    let btn_sync_out = hk::sig_null();
-    let btn_intel_out = hk::sig_null();
-    let btn_xseed_hashes = hk::sig_str("");
-    let btn_xseed_out = hk::sig_null();
+    let btn_sync_out = d::sig_null();
+    let btn_intel_out = d::sig_null();
+    let btn_xseed_hashes = d::sig_str("");
+    let btn_xseed_out = d::sig_null();
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
@@ -187,61 +119,86 @@ pub fn GuardianWorkspace() -> impl IntoView {
 
         {
             let rem = Arc::clone(&remaining);
-            spawn_local(async move {
-                if let Ok(v) = api_get("/api/v1/guardian/audit").await {
-                    let valid_hashes: BTreeSet<String> = collect_proposals(&v)
-                        .iter()
-                        .map(|p| s_field(p, &["info_hash", "hash"]).to_ascii_lowercase())
-                        .filter(|h| !h.is_empty())
-                        .collect();
-                    let _ = selected_prunes.try_update(|sel| {
-                        sel.retain(|h| valid_hashes.contains(&h.to_ascii_lowercase()));
-                    });
-                    let _ = audit.try_set(v);
-                }
-                done_one(&rem);
-            });
+            spawn_req_res(
+                "GET",
+                "/api/v1/guardian/audit".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let valid_hashes: BTreeSet<String> = collect_proposals(&v)
+                            .iter()
+                            .map(|p| s_field(p, &["info_hash", "hash"]).to_ascii_lowercase())
+                            .filter(|h| !h.is_empty())
+                            .collect();
+                        let _ = selected_prunes.try_update(|sel| {
+                            sel.retain(|h| valid_hashes.contains(&h.to_ascii_lowercase()));
+                        });
+                        let _ = audit.try_set(v);
+                    }
+                    done_one(&rem);
+                }),
+            );
         }
         {
             let rem = Arc::clone(&remaining);
-            spawn_local(async move {
-                if let Ok(v) = api_get("/api/v1/guardian/history").await {
-                    let _ =
-                        history.try_set(arr_field(&v, &["entries", "history", "items"]).to_vec());
-                }
-                done_one(&rem);
-            });
+            spawn_req_res(
+                "GET",
+                "/api/v1/guardian/history".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let _ = history
+                            .try_set(arr_field(&v, &["entries", "history", "items"]).to_vec());
+                    }
+                    done_one(&rem);
+                }),
+            );
         }
         {
             let rem = Arc::clone(&remaining);
-            spawn_local(async move {
-                if let Ok(v) = api_get("/api/v1/guardian/rules").await {
-                    let _ = rules_val.try_set(v);
-                }
-                done_one(&rem);
-            });
+            spawn_req_res(
+                "GET",
+                "/api/v1/guardian/rules".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let _ = rules_val.try_set(v);
+                    }
+                    done_one(&rem);
+                }),
+            );
         }
         {
             let rem = Arc::clone(&remaining);
-            spawn_local(async move {
-                if let Ok(v) = api_get("/api/v1/guardian/orphans?limit=500").await {
-                    let _ = orphans_val.try_set(v);
-                }
-                done_one(&rem);
-            });
+            spawn_req_res(
+                "GET",
+                "/api/v1/guardian/orphans?limit=500".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let _ = orphans_val.try_set(v);
+                    }
+                    done_one(&rem);
+                }),
+            );
         }
         {
             let rem = Arc::clone(&remaining);
-            spawn_local(async move {
-                if let Ok(v) = api_get("/api/v1/guardian/btn-account").await {
-                    let _ = btn_account.try_set(v);
-                }
-                done_one(&rem);
-            });
+            spawn_req_res(
+                "GET",
+                "/api/v1/guardian/btn-account".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        let _ = btn_account.try_set(v);
+                    }
+                    done_one(&rem);
+                }),
+            );
         }
     });
 
-    let tabs = k::dyn_v(Box::new(move || {
+    let tabs = d::dyn_v_boxed(Box::new(move || {
         let a = audit.get();
         let eligible_cnt = collect_proposals(&a).len();
         let rv = rules_val.get();
@@ -300,9 +257,9 @@ pub fn GuardianWorkspace() -> impl IntoView {
         ]
         .into_iter()
         .map(|(key, lbl, count, badge_cls)| {
-            let mut kids = vec![k::span("", lbl.to_string())];
+            let mut kids = vec![d::span_t("", lbl.to_string())];
             if count > 0 {
-                kids.push(k::span(badge_cls, count.to_string()));
+                kids.push(d::span_t(badge_cls, count.to_string()));
             }
             tab_btn_kids(
                 Box::new(move || sub.get() == key),
@@ -314,7 +271,7 @@ pub fn GuardianWorkspace() -> impl IntoView {
         btns.into_any()
     }));
 
-    let last_audited = k::dyn_v(Box::new(move || {
+    let last_audited = d::dyn_v_boxed(Box::new(move || {
         let a = audit.get();
         let gen_raw = s_field(&a, &["generated_at"]);
         let disp = if gen_raw.is_empty() {
@@ -328,10 +285,14 @@ pub fn GuardianWorkspace() -> impl IntoView {
             }
         };
         let (_, _, tip) = format_local_time_parts(gen_raw);
-        hk::span_ex("field-hint mono", "", tip, format!("Last audited: {disp}"))
+        d::span_t_title(
+            "field-hint mono",
+            tip,
+            crate::api::fmt_pre("Last audited: ", &(disp)),
+        )
     }));
 
-    let refresh_btn = ok::btn_icon_dis(
+    let refresh_btn = d::btn_icon_dis(
         "btn sm",
         IconKind::Refresh,
         14,
@@ -346,7 +307,7 @@ pub fn GuardianWorkspace() -> impl IntoView {
         Box::new(move || app.trigger_refresh()),
     );
 
-    let body = k::dyn_v(Box::new(move || match sub.get().as_str() {
+    let body = d::dyn_v_boxed(Box::new(move || match sub.get().as_str() {
         "rules" => rules_tab(app, rules_val),
         "orphans" => orphans_tab(
             app,
@@ -382,14 +343,20 @@ pub fn GuardianWorkspace() -> impl IntoView {
         }
     }));
 
-    k::div(
+    d::el(
         "page-wrap",
         vec![
-            k::div(
+            d::el(
                 "ops-header-bar",
                 vec![
-                    hk::div_role("segmented", "", "tablist", "Guardian sections", vec![tabs]),
-                    k::div("ops-action-bar", vec![last_audited, refresh_btn]),
+                    d::el_role(
+                        "segmented",
+                        "tablist",
+                        "Guardian sections".to_string(),
+                        false,
+                        vec![tabs],
+                    ),
+                    d::el("ops-action-bar", vec![last_audited, refresh_btn]),
                 ],
             ),
             body,
@@ -413,7 +380,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
     } = st;
 
     // 3-Step Safety Workflow Strip
-    let step1 = sk::el_cls_dyn(
+    let step1 = d::el_cls_dyn(
         move || {
             if inode_scanned.get() {
                 "ops-step done"
@@ -422,40 +389,37 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
             }
         },
         vec![
-            k::div_text("ops-step-num", "1".to_string()),
-            k::div(
+            d::div_t("ops-step-num", "1".to_string()),
+            d::el(
                 "ops-step-body",
                 vec![
-                    sk::strong_cls("ops-step-title", "Scan Disk Inodes".to_string()),
-                    k::span(
+                    d::strong_cls("ops-step-title", "Scan Disk Inodes".to_string()),
+                    d::span_t(
                         "",
                         "Verifies hardlink counts (nlink > 1) so shared library & cross-seed files stay protected."
                             .to_string(),
                     ),
-                    sk::el_s(
-                        "",
-                        "margin-top:4px;",
-                        vec![hk::btn_busy_lbl(
+                    d::el(
+                        "mt-4",
+                        vec![d::btn_busy_lbl(
                             "btn sm",
                             "Scan Disk Inodes",
                             "Scanning...",
                             Box::new(move || scanning.get()),
                             Box::new(move || {
-                                scanning.set(true);
-                                spawn_local(async move {
-                                    let res = api_post("/api/v1/storage/scan", json!({})).await;
-                                    let _ = scanning.try_set(false);
-                                    match res {
-                                        Ok(_) => {
-                                            let _ = inode_scanned.try_set(true);
-                                            app.toast("ok", "Disk inode scan complete");
-                                            app.trigger_refresh();
-                                        }
-                                        Err(e) => {
-                                            app.toast("danger", format!("Inode scan failed: {e}"))
-                                        }
-                                    }
-                                });
+                                spawn_req_cb(
+                                    app,
+                                    "POST",
+                                    "/api/v1/storage/scan".to_string(),
+                                    Some(json!({})),
+                                    Some(scanning),
+                                    "Inode scan failed",
+                                    Box::new(move |_| {
+                                        let _ = inode_scanned.try_set(true);
+                                        app.toast("ok", "Disk inode scan complete");
+                                        app.trigger_refresh();
+                                    }),
+                                );
                             }),
                         )],
                     ),
@@ -464,7 +428,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
         ],
     );
 
-    let step2 = sk::el_cls_dyn(
+    let step2 = d::el_cls_dyn(
         move || {
             if dry_run_result.get().is_some() {
                 "ops-step done"
@@ -475,52 +439,42 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
             }
         },
         vec![
-            k::div_text("ops-step-num", "2".to_string()),
-            k::div(
+            d::div_t("ops-step-num", "2".to_string()),
+            d::el(
                 "ops-step-body",
                 vec![
-                    sk::strong_cls("ops-step-title", "Preview Prune (Dry-Run)".to_string()),
-                    k::span(
+                    d::strong_cls("ops-step-title", "Preview Prune (Dry-Run)".to_string()),
+                    d::span_t(
                         "",
                         "Safely simulates removals using your chosen delete policy without deleting anything."
                             .to_string(),
                     ),
-                    sk::el_s(
-                        "",
-                        "margin-top:4px;",
-                        vec![hk::btn_busy_lbl(
+                    d::el(
+                        "mt-4",
+                        vec![d::btn_busy_lbl(
                             "btn sm primary",
                             "Preview Prune (Dry-Run)",
                             "Simulating...",
                             Box::new(move || dry_running.get()),
                             Box::new(move || {
                                 let pol = delete_policy.get_untracked();
-                                dry_running.set(true);
-                                spawn_local(async move {
-                                    let res = api_post(
-                                        "/api/v1/guardian/prune",
-                                        json!({ "dry_run": true, "delete_policy": pol }),
-                                    )
-                                    .await;
-                                    let _ = dry_running.try_set(false);
-                                    match res {
-                                        Ok(v) => {
-                                            let cnt = arr_field(&v, &["pruned", "items"]).len();
-                                            let _ = dry_run_result.try_set(Some(v));
-                                            app.toast(
-                                                "ok",
-                                                format!(
-                                                    "Dry-run complete: {cnt} transfer(s) eligible"
-                                                ),
-                                            );
-                                            app.trigger_refresh();
-                                        }
-                                        Err(e) => app.toast(
-                                            "danger",
-                                            format!("Dry-run prune failed: {e}"),
-                                        ),
-                                    }
-                                });
+                                spawn_req_cb(
+                                    app,
+                                    "POST",
+                                    "/api/v1/guardian/prune".to_string(),
+                                    Some(json!({ "dry_run": true, "delete_policy": pol })),
+                                    Some(dry_running),
+                                    "Dry-run prune failed",
+                                    Box::new(move |v| {
+                                        let cnt = arr_field(&v, &["pruned", "items"]).len();
+                                        let _ = dry_run_result.try_set(Some(v));
+                                        app.toast(
+                                            "ok",
+                                            crate::api::fmt_wrap("Dry-run complete: ", &(cnt), " transfer(s) eligible"),
+                                        );
+                                        app.trigger_refresh();
+                                    }),
+                                );
                             }),
                         )],
                     ),
@@ -529,7 +483,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
         ],
     );
 
-    let step3 = sk::el_cls_dyn(
+    let step3 = d::el_cls_dyn(
         move || {
             let has_sel = !selected_prunes.get().is_empty();
             let has_props = !collect_proposals(&audit.get()).is_empty();
@@ -542,28 +496,25 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
             }
         },
         vec![
-            k::div_text("ops-step-num", "3".to_string()),
-            k::div(
+            d::div_t("ops-step-num", "3".to_string()),
+            d::el(
                 "ops-step-body",
                 vec![
-                    sk::strong_cls("ops-step-title", "Review & Approve Selected".to_string()),
-                    k::span(
+                    d::strong_cls("ops-step-title", "Review & Approve Selected".to_string()),
+                    d::span_t(
                         "",
                         "Select eligible rows below and confirm in the 2-phase approval modal. Nothing is auto-deleted."
                             .to_string(),
                     ),
-                    sk::el_s(
-                        "field-hint",
-                        "margin-top:4px;",
-                        vec![k::dyn_v(Box::new(move || {
+                    d::el(
+                        "field-hint mt-4",
+                        vec![d::dyn_v_boxed(Box::new(move || {
                             let sel_cnt = selected_prunes.get().len();
                             let prop_cnt = collect_proposals(&audit.get()).len();
                             if sel_cnt > 0 {
-                                format!(
-                                    "{sel_cnt} of {prop_cnt} eligible transfer(s) selected for approval"
-                                )
+                                crate::api::sbuf!(sel_cnt, " of ", prop_cnt, " eligible transfer(s) selected for approval")
                             } else if prop_cnt > 0 {
-                                format!("{prop_cnt} eligible transfer(s) awaiting manual selection")
+                                crate::api::fmt_suf(&(prop_cnt), " eligible transfer(s) awaiting manual selection")
                             } else {
                                 "0 eligible proposals pending".to_string()
                             }
@@ -575,12 +526,12 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
         ],
     );
 
-    let workflow_strip = k::div("ops-workflow-strip", vec![step1, step2, step3]);
+    let workflow_strip = d::el("ops-workflow-strip", vec![step1, step2, step3]);
 
     // Dismissible Dry-Run Preview Callout
-    let dry_run_callout = k::dyn_v(Box::new(move || {
+    let dry_run_callout = d::dyn_v_boxed(Box::new(move || {
         let Some(res) = dry_run_result.get() else {
-            return sk::empty();
+            return d::empty();
         };
         let evaluated = i_field(&res, &["evaluated"]).max(0);
         let pruned_hashes = arr_field(&res, &["pruned"]).to_vec();
@@ -615,7 +566,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
         let mut action_btns = Vec::new();
         if !selectable_hashes.is_empty() {
             let to_select = selectable_hashes;
-            action_btns.push(k::btn(
+            action_btns.push(d::btn(
                 "btn xs primary",
                 "Select Eligible in Proposals",
                 Box::new(move || {
@@ -627,12 +578,16 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     });
                     app.toast(
                         "ok",
-                        format!("Selected {n} eligible transfer(s) in Proposals"),
+                        crate::api::fmt_wrap(
+                            "Selected ",
+                            &(n),
+                            " eligible transfer(s) in Proposals",
+                        ),
                     );
                 }),
             ));
         }
-        action_btns.push(sk::btn_icon(
+        action_btns.push(d::btn_icon(
             "btn xs ghost",
             IconKind::Close,
             13,
@@ -640,36 +595,46 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
             move || dry_run_result.set(None),
         ));
 
-        let head_row = k::div(
+        let head_row = d::el(
             "row",
             vec![
-                k::div(
+                d::el(
                     "flex wrap",
                     vec![
-                        k::strong(if would_count > 0 {
-                            format!("Dry-Run Preview: {would_count} transfer(s) would be pruned")
+                        d::strong_t(if would_count > 0 {
+                            crate::api::fmt_wrap(
+                                "Dry-Run Preview: ",
+                                &(would_count),
+                                " transfer(s) would be pruned",
+                            )
                         } else {
                             "Dry-Run Preview: All audited transfers are protected".to_string()
                         }),
-                        k::span("badge info mono", format!("Evaluated: {evaluated}")),
-                        k::span(
+                        d::span_t(
+                            "badge info mono",
+                            crate::api::fmt_pre("Evaluated: ", &(evaluated)),
+                        ),
+                        d::span_t(
                             if would_count > 0 {
                                 "badge warn mono"
                             } else {
                                 "badge ok mono"
                             },
-                            format!("Would Prune: {would_count}"),
+                            crate::api::fmt_pre("Would Prune: ", &(would_count)),
                         ),
-                        k::span("badge mono", format!("Skipped: {}", skipped_list.len())),
-                        k::span("badge", format!("Policy: {policy_used}")),
+                        d::span_t(
+                            "badge mono",
+                            crate::api::fmt_pre("Skipped: ", &(skipped_list.len())),
+                        ),
+                        d::span_t("badge", crate::api::fmt_pre("Policy: ", &(policy_used))),
                     ],
                 ),
-                k::div("ops-action-bar", action_btns),
+                d::el("ops-action-bar", action_btns),
             ],
         );
 
         let items_view = if items.is_empty() {
-            k::div_text(
+            d::div_t(
                 "field-hint",
                 "No transfers met prune criteria under active HnR, bonus-point, tag, and hardlink safety rules."
                     .to_string(),
@@ -693,9 +658,9 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                             ex.to_string()
                         }
                     };
-                    sk::tr_cells(vec![
-                        sk::td_v("", sk::sensitive(rel)),
-                        sk::td_t(
+                    d::tr_cells(vec![
+                        d::td_v("", d::sensitive(rel)),
+                        d::td_t(
                             "sensitive-text",
                             if trk.is_empty() {
                                 "—".to_string()
@@ -703,17 +668,17 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                                 trk
                             },
                         ),
-                        sk::td_v("", hk::badge_icon(act_tone, act_lbl, act_icon)),
-                        sk::td_v(
+                        d::td_v("", d::badge_icon(act_tone, act_lbl, act_icon)),
+                        d::td_v(
                             "mono",
-                            k::span(if is_shared { "badge accent" } else { "badge" }, links_lbl),
+                            d::span_t(if is_shared { "badge accent" } else { "badge" }, links_lbl),
                         ),
-                        sk::td_t("", pol_lbl.to_string()),
-                        sk::td_t("field-hint sensitive-text", expl),
+                        d::td_t("", pol_lbl.to_string()),
+                        d::td_t("field-hint sensitive-text", expl),
                     ])
                 })
                 .collect();
-            hk::table_raw(
+            d::table_wrap(
                 &[
                     "Release",
                     "Tracker",
@@ -722,26 +687,22 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     "Policy",
                     "Explanation",
                 ],
-                "max-height:var(--scroll-sm);",
+                "scroll-sm",
                 rows,
             )
         };
 
-        hk::div_role(
+        d::el_role(
             tone_cls,
-            "",
             "region",
-            "Dry-run prune preview",
-            vec![sk::el_s(
-                "stack",
-                "flex:1 1 100%;min-width:0;gap:10px;",
-                vec![head_row, items_view],
-            )],
+            "Dry-run prune preview".to_string(),
+            false,
+            vec![d::el("stack f-100p mw-0 g-10", vec![head_row, items_view])],
         )
     }));
 
     // 4-Card KPI Strip + Proposals + Ledger + Activity Log
-    let main_body = k::dyn_v(Box::new(move || {
+    let main_body = d::dyn_v_boxed(Box::new(move || {
         let a = audit.get();
         let entries = arr_field(&a, &["entries", "items", "transfers"]).to_vec();
         let proposals = collect_proposals(&a);
@@ -783,7 +744,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
         let proposals_for_all = StoredValue::new(proposals.clone());
         let prop_count = proposals.len();
 
-        let q = search.get().trim().to_lowercase();
+        let q = search.get().trim().to_ascii_lowercase();
         let chip = cls_filter.get();
         let matching_entries: Vec<Value> = entries
             .into_iter()
@@ -806,15 +767,18 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                 }
                 let (_, _, badge_lbl) =
                     classification_badge(s_field(e, &["classification", "status"]));
-                format!(
-                    "{} {} {} {} {}",
+                crate::api::sbuf!(
                     s_field(e, &["name", "release"]),
+                    " ",
                     s_field(e, &["tracker_domain", "tracker"]),
+                    " ",
                     s_field(e, &["classification", "status"]),
+                    " ",
                     badge_lbl,
+                    " ",
                     s_field(e, &["reason", "recommended_action", "action"])
                 )
-                .to_lowercase()
+                .to_ascii_lowercase()
                 .contains(&q)
             })
             .collect();
@@ -839,29 +803,41 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
             }
         }
 
-        let kpis = k::div(
+        let kpis = d::el(
             "kpi-grid",
             vec![
-                sk::kpi_card(
+                d::kpi_card(
                     "Audited Transfers",
                     total_transfers.to_string(),
-                    format!("{active_dl} downloading · {pending_reannounce} pending reannounce"),
+                    crate::api::sbuf!(
+                        active_dl,
+                        " downloading · ",
+                        pending_reannounce,
+                        " pending reannounce"
+                    ),
                 ),
-                hk::kpi_tone(
+                d::kpi_tone(
                     "Protected",
                     prot_total.to_string(),
-                    format!(
-                        "{hnr_cnt} HnR · {bonus_cnt} Bonus · {tag_cnt} Tag · {hl_cnt} Hardlink"
+                    crate::api::sbuf!(
+                        hnr_cnt,
+                        " HnR · ",
+                        bonus_cnt,
+                        " Bonus · ",
+                        tag_cnt,
+                        " Tag · ",
+                        hl_cnt,
+                        " Hardlink"
                     ),
                     "ok",
                 ),
-                hk::kpi_tone(
+                d::kpi_tone(
                     "Eligible to Prune",
                     kpi_eligible.to_string(),
-                    format!("{elig_cnt} limit met · {unreg_cnt} unregistered"),
+                    crate::api::sbuf!(elig_cnt, " limit met · ", unreg_cnt, " unregistered"),
                     if kpi_eligible > 0 { "warn" } else { "" },
                 ),
-                hk::kpi_tone(
+                d::kpi_tone(
                     "Orphan Files",
                     orphan_files_cnt.to_string(),
                     if orphan_files_cnt > 0 {
@@ -876,9 +852,8 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
 
         // Pending Prune Proposals Card
         let mut prop_actions = vec![
-            select_aria(
-                "input-sm",
-                "max-width:100%;min-width:0;",
+            d::select_static(
+                "input-sm maxw-full mw-0",
                 "Delete policy",
                 delete_policy,
                 &[
@@ -892,10 +867,12 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     ),
                 ],
             ),
-            sk::btn_dyn(
+            d::btn_dyn(
                 || "btn sm primary",
                 move || selected_prunes.get().is_empty(),
-                move || format!("Approve Selected ({})", selected_prunes.get().len()),
+                move || {
+                    crate::api::fmt_wrap("Approve Selected (", &(selected_prunes.get().len()), ")")
+                },
                 move || {
                     let hashes: Vec<String> = selected_prunes.get_untracked().into_iter().collect();
                     if hashes.is_empty() {
@@ -910,7 +887,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                         pol,
                         &props,
                         hl_cnt,
-                        format!("Approve {cnt} Prune Proposal(s)"),
+                        crate::api::fmt_wrap("Approve ", &(cnt), " Prune Proposal(s)"),
                     );
                 },
             ),
@@ -918,9 +895,9 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
 
         if prop_count > 0 {
             let hashes = all_hashes_for_prune;
-            prop_actions.push(sk::btn_s(
+            prop_actions.push(d::btn_s(
                 "btn sm danger",
-                format!("Prune All Eligible ({prop_count})"),
+                crate::api::fmt_wrap("Prune All Eligible (", &(prop_count), ")"),
                 move || {
                     if hashes.is_empty() {
                         return;
@@ -934,19 +911,19 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                         pol,
                         &props,
                         hl_cnt,
-                        format!("Prune All Eligible ({cnt})"),
+                        crate::api::fmt_wrap("Prune All Eligible (", &(cnt), ")"),
                     );
                 },
             ));
         }
 
         let prop_body = if proposals.is_empty() {
-            sk::empty_state(
+            d::empty_state(
                 "No transfers eligible for pruning",
                 "All audited transfers are protected by HnR, bonus-point, tag, or hardlink rules.",
             )
         } else {
-            let select_all_chk = checkbox_aria(
+            let select_all_chk = d::checkbox_aria(
                 "Select all eligible proposals".to_string(),
                 Box::new(move || {
                     !all_hashes_for_chk.is_empty() && {
@@ -970,18 +947,18 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                 }),
             );
             let ths = vec![
-                th_cell("width:40px;", "", select_all_chk),
-                th_cell("", "", "Release".into_any()),
-                th_cell("", "", "Tracker".into_any()),
-                th_cell("", "", "Status".into_any()),
-                th_cell("", "", "Seed Time".into_any()),
-                th_cell("", "", "Ratio".into_any()),
-                th_cell(
+                d::th_cell("w-40", "", select_all_chk),
+                d::th_cell("", "", "Release".into_any()),
+                d::th_cell("", "", "Tracker".into_any()),
+                d::th_cell("", "", "Status".into_any()),
+                d::th_cell("", "", "Seed Time".into_any()),
+                d::th_cell("", "", "Ratio".into_any()),
+                d::th_cell(
                     "",
                     "Inode link count (nlink). >1 shared links remain protected under Safe Hardlink.",
                     "Disk Links".into_any(),
                 ),
-                th_cell("", "", "Reason".into_any()),
+                d::th_cell("", "", "Reason".into_any()),
             ];
             let rows: Vec<AnyView> = proposals
                 .into_iter()
@@ -994,12 +971,12 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     let (cls_tone, cls_icon, cls_lbl) =
                         classification_badge(s_field(&p, &["classification", "status"]));
                     let seed_lbl = format_seed_hours(f_field(&p, &["seed_time_hours"]));
-                    let ratio_lbl = format!("{:.2}", f_field(&p, &["ratio"]));
+                    let ratio_lbl = fmt_fixed2(f_field(&p, &["ratio"]));
                     let (is_shared, links_lbl) = format_disk_links(&p);
                     let reason = s_field(&p, &["reason", "explanation"]).to_string();
 
-                    let row_chk = checkbox_aria(
-                        format!("Select {}", if rel.is_empty() { &h } else { &rel }),
+                    let row_chk = d::checkbox_aria(
+                        crate::api::fmt_pre("Select ", &(if rel.is_empty() { &h } else { &rel })),
                         Box::new(move || selected_prunes.get().contains(&h)),
                         Box::new(move |on| {
                             selected_prunes.update(|s| {
@@ -1021,9 +998,9 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                             }
                         }),
                         vec![
-                            sk::td_v("", row_chk),
-                            sk::td_v("", sk::sensitive(rel)),
-                            sk::td_t(
+                            d::td_v("", row_chk),
+                            d::td_v("", d::sensitive(rel)),
+                            d::td_t(
                                 "sensitive-text",
                                 if trk.is_empty() {
                                     "—".to_string()
@@ -1031,45 +1008,49 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                                     trk
                                 },
                             ),
-                            sk::td_v("", hk::badge_icon(cls_tone, cls_lbl, cls_icon)),
-                            sk::td_t("mono", seed_lbl),
-                            sk::td_t("mono sensitive-text", ratio_lbl),
-                            sk::td_v(
+                            d::td_v("", d::badge_icon(cls_tone, cls_lbl, cls_icon)),
+                            d::td_t("mono", seed_lbl),
+                            d::td_t("mono sensitive-text", ratio_lbl),
+                            d::td_v(
                                 "mono",
-                                k::span(
+                                d::span_t(
                                     if is_shared { "badge accent" } else { "badge" },
                                     links_lbl,
                                 ),
                             ),
-                            sk::td_t("field-hint", reason),
+                            d::td_t("field-hint", reason),
                         ],
                     )
                 })
                 .collect();
-            table_with_ths("max-height:var(--scroll-md);", ths, rows)
+            d::table_custom(ths, "scroll-md", rows)
         };
 
-        let proposals_card = k::div(
+        let proposals_card = d::el(
             "card",
             vec![
-                k::div(
+                d::el(
                     "card-head",
                     vec![
-                        k::div(
+                        d::el(
                             "",
                             vec![
-                                k::div_text(
+                                d::div_t(
                                     "card-title",
-                                    format!("Pending Prune Proposals ({prop_count})"),
+                                    crate::api::fmt_wrap(
+                                        "Pending Prune Proposals (",
+                                        &(prop_count),
+                                        ")",
+                                    ),
                                 ),
-                                k::div_text(
+                                d::div_t(
                                     "card-sub",
                                     "Monarr never auto-deletes without explicit approval"
                                         .to_string(),
                                 ),
                             ],
                         ),
-                        k::div("ops-action-bar", prop_actions),
+                        d::el("ops-action-bar", prop_actions),
                     ],
                 ),
                 prop_body,
@@ -1077,21 +1058,27 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
         );
 
         // HnR Guardian & Inode Safety Ledger Table
-        let mut ledger_head_kids = vec![k::div(
+        let mut ledger_head_kids = vec![d::el(
             "",
             vec![
-                k::div_text(
+                d::div_t(
                     "card-title",
                     "HnR Guardian & Inode Safety Ledger".to_string(),
                 ),
-                k::div_text(
+                d::div_t(
                     "card-sub",
-                    format!("Showing {displayed_len} of {matching_len} matching transfers"),
+                    crate::api::sbuf!(
+                        "Showing ",
+                        displayed_len,
+                        " of ",
+                        matching_len,
+                        " matching transfers"
+                    ),
                 ),
             ],
         )];
         if matching_len > 200 {
-            ledger_head_kids.push(sk::btn_dyn(
+            ledger_head_kids.push(d::btn_dyn(
                 || "btn xs",
                 || false,
                 move || {
@@ -1117,7 +1104,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
         ]
         .into_iter()
         .map(|(key, lbl)| {
-            hk::chip_btn_dyn(
+            d::chip_btn_dyn(
                 Box::new(move || cls_filter.get() == key),
                 Box::new(move || lbl.to_string()),
                 Box::new(move || cls_filter.set(key.to_string())),
@@ -1125,45 +1112,45 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
         })
         .collect();
 
-        let filter_bar = k::div(
+        let filter_bar = d::el(
             "ops-filter-bar",
             vec![
-                hk::div_role(
+                d::el_role(
                     "chip-bar",
-                    "",
                     "group",
-                    "Filter transfers by classification",
+                    "Filter transfers by classification".to_string(),
+                    false,
                     chip_btns,
                 ),
-                ok::input_aria(
+                d::input_aria(
                     "search",
                     "input-sm",
-                    "",
                     "Filter release, tracker, or reason...",
                     "Filter transfers",
                     search,
+                    None,
                 ),
             ],
         );
 
         let ledger_body = if displayed_entries.is_empty() {
-            sk::empty_state(
+            d::empty_state(
                 "No matching transfers",
                 "Adjust the classification chip or search filter above.",
             )
         } else {
             let ths = vec![
-                th_cell("", "", "Release".into_any()),
-                th_cell("", "", "Tracker".into_any()),
-                th_cell("", "", "Classification".into_any()),
-                th_cell("", "", "Seed Time".into_any()),
-                th_cell("", "", "Ratio".into_any()),
-                th_cell(
+                d::th_cell("", "", "Release".into_any()),
+                d::th_cell("", "", "Tracker".into_any()),
+                d::th_cell("", "", "Classification".into_any()),
+                d::th_cell("", "", "Seed Time".into_any()),
+                d::th_cell("", "", "Ratio".into_any()),
+                d::th_cell(
                     "",
                     "Inode link count (nlink). Transfers with >1 shared links remain protected under Safe Hardlink so library files stay intact.",
                     "Disk Links".into_any(),
                 ),
-                th_cell("", "", "Action / Reason".into_any()),
+                d::th_cell("", "", "Action / Reason".into_any()),
             ];
             let rows: Vec<AnyView> = displayed_entries
                 .into_iter()
@@ -1173,7 +1160,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     let (tone, icon, cls_lbl) =
                         classification_badge(s_field(&e, &["classification", "status"]));
                     let seed_lbl = format_seed_hours(f_field(&e, &["seed_time_hours"]));
-                    let ratio_lbl = format!("{:.2}", f_field(&e, &["ratio"]));
+                    let ratio_lbl = fmt_fixed2(f_field(&e, &["ratio"]));
                     let (is_shared, links_lbl) = format_disk_links(&e);
                     let rec_act =
                         humanize_recommended_action(s_field(&e, &["recommended_action", "action"]));
@@ -1181,20 +1168,15 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
 
                     let mut act_kids = Vec::new();
                     if !rec_act.is_empty() && rec_act != "—" {
-                        act_kids.push(hk::span_ex(
-                            "",
-                            "font-weight:600;font-size:var(--text-xs);color:var(--ink-1);",
-                            String::new(),
-                            rec_act,
-                        ));
+                        act_kids.push(d::span_t("fw-600 fs-xs fg-1", rec_act));
                     }
                     if !reason.is_empty() {
-                        act_kids.push(k::span("field-hint", reason));
+                        act_kids.push(d::span_t("field-hint", reason));
                     }
 
-                    sk::tr_cells(vec![
-                        sk::td_v("", sk::sensitive(rel)),
-                        sk::td_t(
+                    d::tr_cells(vec![
+                        d::td_v("", d::sensitive(rel)),
+                        d::td_t(
                             "sensitive-text",
                             if trk.is_empty() {
                                 "—".to_string()
@@ -1202,44 +1184,45 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                                 trk
                             },
                         ),
-                        sk::td_v("", hk::badge_icon(tone, cls_lbl, icon)),
-                        sk::td_t("mono", seed_lbl),
-                        sk::td_t("mono sensitive-text", ratio_lbl),
-                        sk::td_v(
+                        d::td_v("", d::badge_icon(tone, cls_lbl, icon)),
+                        d::td_t("mono", seed_lbl),
+                        d::td_t("mono sensitive-text", ratio_lbl),
+                        d::td_v(
                             "mono",
-                            k::span(if is_shared { "badge accent" } else { "badge" }, links_lbl),
+                            d::span_t(if is_shared { "badge accent" } else { "badge" }, links_lbl),
                         ),
-                        sk::td_v("", sk::el_s("stack", "gap:2px;", act_kids)),
+                        d::td_v("", d::el("stack g-2", act_kids)),
                     ])
                 })
                 .collect();
-            table_with_ths("max-height:var(--scroll-lg);", ths, rows)
+            d::table_custom(ths, "scroll-lg", rows)
         };
 
-        let ledger_card = k::div(
+        let ledger_card = d::el(
             "card",
             vec![
-                k::div("card-head", ledger_head_kids),
+                d::el("card-head", ledger_head_kids),
                 filter_bar,
                 ledger_body,
             ],
         );
 
         // Pruning & Audit Activity Log
-        let history_card = k::div(
+        let history_card = d::el(
             "card",
             vec![
-                k::card_head(
-                    "Pruning & Audit Activity Log".to_string(),
-                    ok::span_dyn(
+                d::card_head(
+                    "Pruning & Audit Activity Log",
+                    "",
+                    vec![d::span_dyn(
                         "badge mono",
-                        Box::new(move || format!("{} entries", history.get().len())),
-                    ),
+                        Box::new(move || crate::api::fmt_suf(&(history.get().len()), " entries")),
+                    )],
                 ),
-                k::dyn_v(Box::new(move || {
+                d::dyn_v_boxed(Box::new(move || {
                     let rows = history.get();
                     if rows.is_empty() {
-                        return sk::empty_state(
+                        return d::empty_state(
                             "No audit activity recorded yet",
                             "Dry-run simulations and approved prunes appear here with full reasons.",
                         );
@@ -1263,70 +1246,66 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                             let reason = s_field(&h, &["reason", "explanation"]).to_string();
 
                             let rel_cell = match resolved_name {
-                                Some(nm) => hk::span_ex("sensitive-text", "", ih, nm),
+                                Some(nm) => d::span_t_title("sensitive-text", ih, nm),
                                 None => {
                                     let short = short_hash_label(&ih);
-                                    hk::span_ex("mono sensitive-text", "", ih, short)
+                                    d::span_t_title("mono sensitive-text", ih, short)
                                 }
                             };
 
-                            sk::tr_cells(vec![
-                                sk::td_v("", time_cell(ts_raw)),
-                                sk::td_v("", hk::badge_icon(act_tone, act_lbl, act_icon)),
-                                sk::td_v("", rel_cell),
-                                sk::td_t("field-hint", reason),
+                            d::tr_cells(vec![
+                                d::td_v("", time_cell(ts_raw)),
+                                d::td_v("", d::badge_icon(act_tone, act_lbl, act_icon)),
+                                d::td_v("", rel_cell),
+                                d::td_t("field-hint", reason),
                             ])
                         })
                         .collect();
-                    hk::table_raw(
-                        &["Time", "Action", "Release", "Reason"],
-                        "max-height:var(--scroll-sm);",
-                        trs,
-                    )
+                    d::table_wrap(&["Time", "Action", "Release", "Reason"], "scroll-sm", trs)
                 })),
             ],
         );
 
-        k::div(
+        d::el(
             "stack",
             vec![kpis, proposals_card, ledger_card, history_card],
         )
     }));
 
-    k::div("stack", vec![workflow_strip, dry_run_callout, main_body])
+    d::el("stack", vec![workflow_strip, dry_run_callout, main_body])
 }
 
 fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
-    let add_open = hk::sig_bool(false);
-    let busy = hk::sig_bool(false);
+    let add_open = d::sig_bool(false);
+    let busy = d::sig_bool(false);
     let auto_dry_out = RwSignal::new(Option::<Value>::None);
-    let auto_running = hk::sig_bool(false);
+    let auto_running = d::sig_bool(false);
 
     // Inline Add Rule form state
-    let rule_kind = hk::sig_str("tracker"); // tracker | share_limit
-    let f_domain = hk::sig_str("");
-    let f_display_name = hk::sig_str("");
-    let f_tag = hk::sig_str("");
-    let f_min_seed_hrs = hk::sig_str("24");
-    let f_min_ratio = hk::sig_str("1.0");
-    let f_max_seed_days = hk::sig_str("");
-    let f_max_ratio = hk::sig_str("");
-    let f_max_inactive_days = hk::sig_str("");
-    let f_delete_policy = hk::sig_str("safe_hardlink");
-    let f_priority = hk::sig_str("10");
-    let f_enforce_hnr = hk::sig_bool(true);
-    let f_protect_bonus = hk::sig_bool(true);
-    let f_enabled = hk::sig_bool(true);
+    let rule_kind = d::sig_str("tracker"); // tracker | share_limit
+    let f_domain = d::sig_str("");
+    let f_display_name = d::sig_str("");
+    let f_tag = d::sig_str("");
+    let f_min_seed_hrs = d::sig_str("24");
+    let f_min_ratio = d::sig_str("1.0");
+    let f_max_seed_days = d::sig_str("");
+    let f_max_ratio = d::sig_str("");
+    let f_max_inactive_days = d::sig_str("");
+    let f_delete_policy = d::sig_str("safe_hardlink");
+    let f_priority = d::sig_str("10");
+    let f_enforce_hnr = d::sig_bool(true);
+    let f_protect_bonus = d::sig_bool(true);
+    let f_enabled = d::sig_bool(true);
 
     // Share-limit specific fields
-    let sl_name = hk::sig_str("");
-    let sl_domains = hk::sig_str("");
-    let sl_inc_cats = hk::sig_str("");
-    let sl_exc_tags = hk::sig_str("");
-    let sl_min_seed_mins = hk::sig_str("1440");
-    let sl_max_seed_mins = hk::sig_str("");
-    let sl_cleanup = hk::sig_bool(false);
-    let sl_resume = hk::sig_bool(true);
+    let sl_name = d::sig_str("");
+    let sl_domains = d::sig_str("");
+    let sl_inc_cats = d::sig_str("");
+    let sl_exc_tags = d::sig_str("");
+    let sl_min_seed_mins = d::sig_str("1440");
+    let sl_max_seed_mins = d::sig_str("");
+    let sl_cleanup = d::sig_bool(false);
+    let sl_resume = d::sig_bool(true);
 
     let reset_form = move || {
         f_domain.set(String::new());
@@ -1352,51 +1331,44 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
         sl_resume.set(true);
     };
 
-    let head = k::div(
+    let head = d::el(
         "card-head",
         vec![
-            k::div(
+            d::el(
                 "",
                 vec![
-                    k::div_text(
+                    d::div_t(
                         "card-title",
                         "Guardian Tracker Share Limits & Rules".to_string(),
                     ),
-                    k::div_text(
+                    d::div_t(
                         "card-sub",
                         "Enforces private tracker HnR windows, bonus-point permaseed locks, and cleanup thresholds"
                             .to_string(),
                     ),
                 ],
             ),
-            k::div(
+            d::el(
                 "ops-action-bar",
                 vec![
-                    hk::btn_busy_lbl(
+                    d::btn_busy_lbl(
                         "btn sm",
                         "Preview Tag Automation",
                         "Evaluating...",
                         Box::new(move || auto_running.get()),
                         Box::new(move || {
-                            auto_running.set(true);
-                            spawn_local(async move {
-                                let res = api_post(
-                                    "/api/v1/guardian/automation/run",
-                                    json!({ "dry_run": true }),
-                                )
-                                .await;
-                                let _ = auto_running.try_set(false);
-                                match res {
-                                    Ok(v) => {
-                                        let _ = auto_dry_out.try_set(Some(v));
-                                        app.toast("ok", "Automation dry-run evaluation complete");
-                                    }
-                                    Err(e) => app.toast(
-                                        "danger",
-                                        format!("Automation dry-run failed: {e}"),
-                                    ),
-                                }
-                            });
+                            spawn_req_cb(
+                                app,
+                                "POST",
+                                "/api/v1/guardian/automation/run".to_string(),
+                                Some(json!({ "dry_run": true })),
+                                Some(auto_running),
+                                "Automation dry-run failed",
+                                Box::new(move |v| {
+                                    let _ = auto_dry_out.try_set(Some(v));
+                                    app.toast("ok", "Automation dry-run evaluation complete");
+                                }),
+                            );
                         }),
                     ),
                     btn_expanded_kids(
@@ -1404,8 +1376,8 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                         Box::new(move || add_open.get()),
                         Box::new(move || add_open.update(|v| *v = !*v)),
                         vec![
-                            k::dyn_v(Box::new(move || {
-                                sk::icon(
+                            d::dyn_v_boxed(Box::new(move || {
+                                d::icon(
                                     if add_open.get() {
                                         IconKind::Close
                                     } else {
@@ -1414,7 +1386,7 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                     14,
                                 )
                             })),
-                            ok::span_dyn(
+                            d::span_dyn(
                                 "",
                                 Box::new(move || {
                                     if add_open.get() {
@@ -1432,48 +1404,54 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
         ],
     );
 
-    let auto_dry_callout = k::dyn_v(Box::new(move || {
+    let auto_dry_callout = d::dyn_v_boxed(Box::new(move || {
         let Some(rep) = auto_dry_out.get() else {
-            return sk::empty();
+            return d::empty();
         };
         let evaluated = i_field(&rep, &["evaluated", "transfers_evaluated"]).max(0);
         let diffs = arr_field(&rep, &["diffs", "changes", "updates"]).len();
-        k::div(
+        d::el(
             "ops-callout info",
             vec![
-                k::div(
+                d::el(
                     "flex wrap",
                     vec![
-                        k::strong("Tag Automation Dry-Run:".to_string()),
-                        k::span("badge mono", format!("Evaluated: {evaluated}")),
-                        k::span("badge accent mono", format!("Planned updates: {diffs}")),
+                        d::strong_t("Tag Automation Dry-Run:".to_string()),
+                        d::span_t(
+                            "badge mono",
+                            crate::api::fmt_pre("Evaluated: ", &(evaluated)),
+                        ),
+                        d::span_t(
+                            "badge accent mono",
+                            crate::api::fmt_pre("Planned updates: ", &(diffs)),
+                        ),
                     ],
                 ),
-                sk::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
+                d::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
                     auto_dry_out.set(None);
                 }),
             ],
         )
     }));
 
-    let add_form = k::show_if(
+    let add_form = d::show_if_boxed(
         Box::new(move || add_open.get()),
         Box::new(move || {
-            let form_fields = k::dyn_v(Box::new(move || {
+            let form_fields = d::dyn_v_boxed(Box::new(move || {
                 if rule_kind.get() == "tracker" {
-                    k::div(
+                    d::el(
                         "stack",
                         vec![
-                            k::div(
+                            d::el(
                                 "two-col",
                                 vec![
-                                    k::input(
+                                    d::field_input_ty(
                                         "Tracker Domain *",
                                         "text",
                                         "broadcasthe.net",
                                         f_domain,
                                     ),
-                                    k::input(
+                                    d::field_input_ty(
                                         "Display Name",
                                         "text",
                                         "BTN (defaults to domain)",
@@ -1481,12 +1459,12 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                     ),
                                 ],
                             ),
-                            k::div(
+                            d::el(
                                 "three-col",
                                 vec![
-                                    hk::num_field("Min Seed Hours", "0", "0.5", "", f_min_seed_hrs),
-                                    hk::num_field("Min Ratio", "0", "0.1", "", f_min_ratio),
-                                    k::select(
+                                    d::num_field("Min Seed Hours", "0", "0.5", "", f_min_seed_hrs),
+                                    d::num_field("Min Ratio", "0", "0.1", "", f_min_ratio),
+                                    d::field_select(
                                         "Delete Policy",
                                         f_delete_policy,
                                         &[
@@ -1502,24 +1480,24 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                     ),
                                 ],
                             ),
-                            k::div(
+                            d::el(
                                 "three-col",
                                 vec![
-                                    hk::num_field(
+                                    d::num_field(
                                         "Max Seed Days (optional)",
                                         "0",
                                         "0.5",
                                         "e.g. 30",
                                         f_max_seed_days,
                                     ),
-                                    hk::num_field(
+                                    d::num_field(
                                         "Max Ratio (optional)",
                                         "0",
                                         "0.1",
                                         "e.g. 4.0",
                                         f_max_ratio,
                                     ),
-                                    hk::num_field(
+                                    d::num_field(
                                         "Max Inactive Days (optional)",
                                         "0",
                                         "1",
@@ -1528,11 +1506,16 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                     ),
                                 ],
                             ),
-                            k::div(
+                            d::el(
                                 "two-col",
                                 vec![
-                                    k::input("Tracker Tag (optional)", "text", "e.g. btn", f_tag),
-                                    hk::num_field(
+                                    d::field_input_ty(
+                                        "Tracker Tag (optional)",
+                                        "text",
+                                        "e.g. btn",
+                                        f_tag,
+                                    ),
+                                    d::num_field(
                                         "Priority (lower runs first)",
                                         "",
                                         "1",
@@ -1541,19 +1524,22 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                     ),
                                 ],
                             ),
-                            sk::el_s(
-                                "flex wrap",
-                                "gap:14px;",
+                            d::el(
+                                "flex wrap g-14",
                                 vec![
-                                    k::check("Enforce HnR", f_enforce_hnr),
-                                    k::check("Protect Bonus Points (Permaseed)", f_protect_bonus),
-                                    k::check("Enabled", f_enabled),
+                                    d::checkbox_row("check-row", "Enforce HnR", f_enforce_hnr),
+                                    d::checkbox_row(
+                                        "check-row",
+                                        "Protect Bonus Points (Permaseed)",
+                                        f_protect_bonus,
+                                    ),
+                                    d::checkbox_row("check-row", "Enabled", f_enabled),
                                 ],
                             ),
-                            k::div(
+                            d::el(
                                 "ops-action-bar",
                                 vec![
-                                    hk::btn_busy_lbl(
+                                    d::btn_busy_lbl(
                                         "btn sm primary",
                                         "Save Tracker Rule",
                                         "Saving...",
@@ -1657,30 +1643,23 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                                 "priority": prio,
                                                 "enabled": f_enabled.get_untracked(),
                                             });
-                                            busy.set(true);
-                                            spawn_local(async move {
-                                                let res = api_post(
-                                                    "/api/v1/guardian/rules/tracker",
-                                                    body,
-                                                )
-                                                .await;
-                                                let _ = busy.try_set(false);
-                                                match res {
-                                                    Ok(_) => {
-                                                        reset_form();
-                                                        let _ = add_open.try_set(false);
-                                                        app.toast("ok", "Tracker rule saved");
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast(
-                                                        "danger",
-                                                        format!("Failed to save rule: {e}"),
-                                                    ),
-                                                }
-                                            });
+                                            spawn_req_cb(
+                                                app,
+                                                "POST",
+                                                "/api/v1/guardian/rules/tracker".to_string(),
+                                                Some(body),
+                                                Some(busy),
+                                                "Failed to save rule",
+                                                Box::new(move |_| {
+                                                    reset_form();
+                                                    let _ = add_open.try_set(false);
+                                                    app.toast("ok", "Tracker rule saved");
+                                                    app.trigger_refresh();
+                                                }),
+                                            );
                                         }),
                                     ),
-                                    k::btn(
+                                    d::btn(
                                         "btn sm",
                                         "Cancel",
                                         Box::new(move || add_open.set(false)),
@@ -1690,19 +1669,19 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                         ],
                     )
                 } else {
-                    k::div(
+                    d::el(
                         "stack",
                         vec![
-                            k::div(
+                            d::el(
                                 "two-col",
                                 vec![
-                                    k::input(
+                                    d::field_input_ty(
                                         "Rule Name *",
                                         "text",
                                         "e.g. Public Trackers Cap",
                                         sl_name,
                                     ),
-                                    k::input(
+                                    d::field_input_ty(
                                         "Tracker Domains (comma-separated)",
                                         "text",
                                         "e.g. tracker.example.org",
@@ -1710,16 +1689,16 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                     ),
                                 ],
                             ),
-                            k::div(
+                            d::el(
                                 "two-col",
                                 vec![
-                                    k::input(
+                                    d::field_input_ty(
                                         "Include Categories (comma-separated)",
                                         "text",
                                         "e.g. tv, movies",
                                         sl_inc_cats,
                                     ),
-                                    k::input(
+                                    d::field_input_ty(
                                         "Exclude Tags (comma-separated)",
                                         "text",
                                         "e.g. keep, permaseed",
@@ -1727,24 +1706,18 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                     ),
                                 ],
                             ),
-                            k::div(
+                            d::el(
                                 "three-col",
                                 vec![
-                                    hk::num_field(
-                                        "Min Seed Minutes",
-                                        "0",
-                                        "",
-                                        "",
-                                        sl_min_seed_mins,
-                                    ),
-                                    hk::num_field(
+                                    d::num_field("Min Seed Minutes", "0", "", "", sl_min_seed_mins),
+                                    d::num_field(
                                         "Max Seed Minutes (optional)",
                                         "0",
                                         "",
                                         "e.g. 20160",
                                         sl_max_seed_mins,
                                     ),
-                                    hk::num_field(
+                                    d::num_field(
                                         "Max Ratio (optional)",
                                         "0",
                                         "0.1",
@@ -1753,19 +1726,26 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                     ),
                                 ],
                             ),
-                            sk::el_s(
-                                "flex wrap",
-                                "gap:14px;",
+                            d::el(
+                                "flex wrap g-14",
                                 vec![
-                                    k::check("Eligible for Cleanup When Met", sl_cleanup),
-                                    k::check("Resume Torrent After Change", sl_resume),
-                                    k::check("Enabled", f_enabled),
+                                    d::checkbox_row(
+                                        "check-row",
+                                        "Eligible for Cleanup When Met",
+                                        sl_cleanup,
+                                    ),
+                                    d::checkbox_row(
+                                        "check-row",
+                                        "Resume Torrent After Change",
+                                        sl_resume,
+                                    ),
+                                    d::checkbox_row("check-row", "Enabled", f_enabled),
                                 ],
                             ),
-                            k::div(
+                            d::el(
                                 "ops-action-bar",
                                 vec![
-                                    hk::btn_busy_lbl(
+                                    d::btn_busy_lbl(
                                         "btn sm primary",
                                         "Save Share Limit Rule",
                                         "Saving...",
@@ -1821,30 +1801,23 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                                 "resume_torrent_after_change": sl_resume.get_untracked(),
                                                 "add_group_to_tag": false,
                                             });
-                                            busy.set(true);
-                                            spawn_local(async move {
-                                                let res = api_post(
-                                                    "/api/v1/guardian/rules/share_limit",
-                                                    body,
-                                                )
-                                                .await;
-                                                let _ = busy.try_set(false);
-                                                match res {
-                                                    Ok(_) => {
-                                                        reset_form();
-                                                        let _ = add_open.try_set(false);
-                                                        app.toast("ok", "Share limit rule saved");
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast(
-                                                        "danger",
-                                                        format!("Failed to save rule: {e}"),
-                                                    ),
-                                                }
-                                            });
+                                            spawn_req_cb(
+                                                app,
+                                                "POST",
+                                                "/api/v1/guardian/rules/share_limit".to_string(),
+                                                Some(body),
+                                                Some(busy),
+                                                "Failed to save rule",
+                                                Box::new(move |_| {
+                                                    reset_form();
+                                                    let _ = add_open.try_set(false);
+                                                    app.toast("ok", "Share limit rule saved");
+                                                    app.trigger_refresh();
+                                                }),
+                                            );
                                         }),
                                     ),
-                                    k::btn(
+                                    d::btn(
                                         "btn sm",
                                         "Cancel",
                                         Box::new(move || add_open.set(false)),
@@ -1856,17 +1829,14 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                 }
             }));
 
-            k::div(
+            d::el(
                 "subbox stack",
                 vec![
-                    k::div(
+                    d::el(
                         "row",
                         vec![
-                            sk::strong_s(
-                                "font-size:var(--text-sm);",
-                                "Create Guardian Rule".to_string(),
-                            ),
-                            sk::segmented(
+                            d::strong_cls("fs-sm", "Create Guardian Rule".to_string()),
+                            d::segmented(
                                 vec![
                                     ("tracker", "Tracker HnR & Ratio Rule"),
                                     ("share_limit", "Share Limit Rule"),
@@ -1882,12 +1852,12 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
     );
 
     // Rules Tables
-    let tables = k::dyn_v(Box::new(move || {
+    let tables = d::dyn_v_boxed(Box::new(move || {
         let raw = rules_val.get();
         let (tracker_rules, share_rules, auto_rules) = split_rule_groups(&raw);
 
         let tracker_view = if tracker_rules.is_empty() {
-            sk::empty_state(
+            d::empty_state(
                 "No tracker rules configured",
                 "Built-in defaults apply until you add a custom tracker rule above.",
             )
@@ -1917,68 +1887,85 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                     let enabled = b_field(&r, &["enabled"]);
 
                     let ratio_str = match max_r {
-                        Some(mr) => format!("≥ {min_r:.2} / Max {mr:.2}"),
-                        None => format!("≥ {min_r:.2} / No cap"),
+                        Some(mr) => {
+                            crate::api::sbuf!("≥ ", fmt_fixed2(min_r), " / Max ", fmt_fixed2(mr))
+                        }
+                        None => crate::api::fmt_wrap("≥ ", &(fmt_fixed2(min_r)), " / No cap"),
                     };
                     let seed_str = match (max_d, max_inact) {
                         (Some(md), Some(mi)) => {
-                            format!(
-                                "{} min / {md:.1}d max ({mi:.0}d idle)",
-                                format_seed_hours(min_h)
+                            crate::api::sbuf!(
+                                format_seed_hours(min_h),
+                                " min / ",
+                                fmt_fixed1(md),
+                                "d max (",
+                                fmt_fixed0(mi),
+                                "d idle)"
                             )
                         }
                         (Some(md), None) => {
-                            format!("{} min / {md:.1}d max", format_seed_hours(min_h))
+                            crate::api::sbuf!(
+                                format_seed_hours(min_h),
+                                " min / ",
+                                fmt_fixed1(md),
+                                "d max"
+                            )
                         }
                         (None, Some(mi)) => {
-                            format!("{} min / {mi:.0}d idle max", format_seed_hours(min_h))
+                            crate::api::sbuf!(
+                                format_seed_hours(min_h),
+                                " min / ",
+                                fmt_fixed0(mi),
+                                "d idle max"
+                            )
                         }
-                        (None, None) => format!("{} min / Permaseed", format_seed_hours(min_h)),
+                        (None, None) => {
+                            crate::api::fmt_suf(&(format_seed_hours(min_h)), " min / Permaseed")
+                        }
                     };
 
                     let r_toggle = r.clone();
                     let id_del = id;
 
                     let mut sub_row =
-                        vec![k::span("field-hint mono sensitive-text", domain.clone())];
+                        vec![d::span_t("field-hint mono sensitive-text", domain.clone())];
                     if !tag.is_empty() {
-                        sub_row.push(k::span("badge mono", tag));
+                        sub_row.push(d::span_t("badge mono", tag));
                     }
 
                     let mut prot_kids = Vec::new();
                     if enforce_hnr {
-                        prot_kids.push(hk::badge_icon("ok", "HnR".to_string(), IconKind::Shield));
+                        prot_kids.push(d::badge_icon("ok", "HnR".to_string(), IconKind::Shield));
                     }
                     if prot_bonus {
-                        prot_kids.push(hk::badge_icon(
+                        prot_kids.push(d::badge_icon(
                             "accent",
                             "Bonus".to_string(),
                             IconKind::Shield,
                         ));
                     }
-                    prot_kids.push(k::span("badge", del_pol.to_string()));
+                    prot_kids.push(d::span_t("badge", del_pol.to_string()));
 
-                    sk::tr_cells(vec![
-                        sk::td_v(
+                    d::tr_cells(vec![
+                        d::td_v(
                             "",
-                            sk::el_s(
-                                "stack",
-                                "gap:2px;",
+                            d::el(
+                                "stack g-2",
                                 vec![
-                                    sk::strong_cls(
+                                    d::strong_cls(
                                         "sensitive-text",
                                         if disp.is_empty() { domain } else { disp },
                                     ),
-                                    sk::el_s("flex wrap", "gap:4px;", sub_row),
+                                    d::el("flex wrap g-4", sub_row),
                                 ],
                             ),
                         ),
-                        sk::td_t("mono", ratio_str),
-                        sk::td_t("mono", seed_str),
-                        sk::td_v("", sk::el_s("flex wrap", "gap:4px;", prot_kids)),
-                        sk::td_v(
+                        d::td_t("mono", ratio_str),
+                        d::td_t("mono", seed_str),
+                        d::td_v("", d::el("flex wrap g-4", prot_kids)),
+                        d::td_v(
                             "",
-                            hk::badge_icon(
+                            d::badge_icon(
                                 if enabled { "ok" } else { "info" },
                                 if enabled {
                                     "Enabled".to_string()
@@ -1992,12 +1979,12 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                 },
                             ),
                         ),
-                        sk::td_v(
+                        d::td_v(
                             "",
-                            k::div(
+                            d::el(
                                 "flex wrap",
                                 vec![
-                                    k::btn(
+                                    d::btn(
                                         "btn xs",
                                         if enabled { "Pause" } else { "Enable" },
                                         Box::new(move || {
@@ -2006,48 +1993,46 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                                 obj.insert("enabled".to_string(), json!(!enabled));
                                                 obj.remove("updated_at");
                                             }
-                                            spawn_local(async move {
-                                                match api_post(
-                                                    "/api/v1/guardian/rules/tracker",
-                                                    updated,
-                                                )
-                                                .await
-                                                {
-                                                    Ok(_) => {
-                                                        app.toast(
-                                                            "ok",
-                                                            if enabled {
-                                                                "Rule paused"
-                                                            } else {
-                                                                "Rule enabled"
-                                                            },
-                                                        );
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                }
-                                            });
+                                            spawn_req_cb(
+                                                app,
+                                                "POST",
+                                                "/api/v1/guardian/rules/tracker".to_string(),
+                                                Some(updated),
+                                                None,
+                                                "Update rule failed",
+                                                Box::new(move |_| {
+                                                    app.toast(
+                                                        "ok",
+                                                        if enabled {
+                                                            "Rule paused"
+                                                        } else {
+                                                            "Rule enabled"
+                                                        },
+                                                    );
+                                                    app.trigger_refresh();
+                                                }),
+                                            );
                                         }),
                                     ),
-                                    k::btn(
+                                    d::btn(
                                         "btn xs danger",
                                         "Delete",
                                         Box::new(move || {
-                                            let del_id = id_del.clone();
-                                            spawn_local(async move {
-                                                match api_delete(&format!(
-                                                    "/api/v1/guardian/rules/tracker/{}",
-                                                    url_encode(&del_id)
-                                                ))
-                                                .await
-                                                {
-                                                    Ok(_) => {
-                                                        app.toast("ok", "Tracker rule deleted");
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                }
-                                            });
+                                            spawn_req_cb(
+                                                app,
+                                                "DELETE",
+                                                crate::api::fmt_pre(
+                                                    "/api/v1/guardian/rules/tracker/",
+                                                    &(url_encode(&id_del)),
+                                                ),
+                                                None,
+                                                None,
+                                                "Delete rule failed",
+                                                Box::new(move |_| {
+                                                    app.toast("ok", "Tracker rule deleted");
+                                                    app.trigger_refresh();
+                                                }),
+                                            );
                                         }),
                                     ),
                                 ],
@@ -2056,7 +2041,7 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                     ])
                 })
                 .collect();
-            sk::table_view(
+            d::table_view(
                 &[
                     "Rule Match",
                     "Min / Max Ratio",
@@ -2089,35 +2074,39 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                     let doms = join_str_arr(&r, "tracker_domains");
                     let cats = join_str_arr(&r, "include_categories");
                     let scope = match (doms.is_empty(), cats.is_empty()) {
-                        (false, false) => format!("{doms} · {cats}"),
+                        (false, false) => crate::api::sbuf!(doms, " · ", cats),
                         (false, true) => doms,
-                        (true, false) => format!("Categories: {cats}"),
+                        (true, false) => crate::api::fmt_pre("Categories: ", &(cats)),
                         (true, true) => "All transfers".to_string(),
                     };
                     let min_m = i_field(&r, &["min_seeding_time_mins"]).max(0) as f64 / 60.0;
                     let max_m = r.get("max_seeding_time_mins").and_then(Value::as_i64);
                     let max_r = r.get("max_ratio").and_then(Value::as_f64);
-                    let lim_str = format!(
-                        "{} min{}{}",
+                    let lim_str = crate::api::sbuf!(
                         format_seed_hours(min_m),
+                        " min",
                         max_m
-                            .map(|m| format!(" / {} max", format_seed_hours(m as f64 / 60.0)))
+                            .map(|m| crate::api::fmt_wrap(
+                                " / ",
+                                &(format_seed_hours(m as f64 / 60.0)),
+                                " max"
+                            ))
                             .unwrap_or_default(),
                         max_r
-                            .map(|mr| format!(" / Ratio {mr:.2}"))
-                            .unwrap_or_default(),
+                            .map(|mr| crate::api::fmt_pre(" / Ratio ", &(fmt_fixed2(mr))))
+                            .unwrap_or_default()
                     );
                     let cleanup = b_field(&r, &["cleanup"]);
                     let enabled = b_field(&r, &["enabled"]);
                     let id_del = id;
 
-                    sk::tr_cells(vec![
-                        sk::td_v("", sk::strong_cls("sensitive-text", name)),
-                        sk::td_t("field-hint sensitive-text", scope),
-                        sk::td_t("mono", lim_str),
-                        sk::td_v(
+                    d::tr_cells(vec![
+                        d::td_v("", d::strong_cls("sensitive-text", name)),
+                        d::td_t("field-hint sensitive-text", scope),
+                        d::td_t("mono", lim_str),
+                        d::td_v(
                             "",
-                            sk::status_badge(
+                            d::status_badge(
                                 if cleanup { "warn" } else { "info" },
                                 if cleanup {
                                     "Cleanup Enabled".to_string()
@@ -2126,9 +2115,9 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                 },
                             ),
                         ),
-                        sk::td_v(
+                        d::td_v(
                             "",
-                            sk::status_badge(
+                            d::status_badge(
                                 if enabled { "ok" } else { "info" },
                                 if enabled {
                                     "Enabled".to_string()
@@ -2137,44 +2126,44 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                 },
                             ),
                         ),
-                        sk::td_v(
+                        d::td_v(
                             "",
-                            k::btn(
+                            d::btn(
                                 "btn xs danger",
                                 "Delete",
                                 Box::new(move || {
-                                    let del_id = id_del.clone();
-                                    spawn_local(async move {
-                                        match api_delete(&format!(
-                                            "/api/v1/guardian/rules/share_limit/{}",
-                                            url_encode(&del_id)
-                                        ))
-                                        .await
-                                        {
-                                            Ok(_) => {
-                                                app.toast("ok", "Share limit rule deleted");
-                                                app.trigger_refresh();
-                                            }
-                                            Err(e) => app.toast("danger", e.to_string()),
-                                        }
-                                    });
+                                    spawn_req_cb(
+                                        app,
+                                        "DELETE",
+                                        crate::api::fmt_pre(
+                                            "/api/v1/guardian/rules/share_limit/",
+                                            &(url_encode(&id_del)),
+                                        ),
+                                        None,
+                                        None,
+                                        "Delete share limit failed",
+                                        Box::new(move |_| {
+                                            app.toast("ok", "Share limit rule deleted");
+                                            app.trigger_refresh();
+                                        }),
+                                    );
                                 }),
                             ),
                         ),
                     ])
                 })
                 .collect();
-            stack_kids.push(k::div(
+            stack_kids.push(d::el(
                 "subbox stack",
                 vec![
-                    k::div(
+                    d::el(
                         "row",
-                        vec![sk::strong_s(
-                            "font-size:var(--text-sm);",
-                            format!("Share Limit Rules ({sl_len})"),
+                        vec![d::strong_cls(
+                            "fs-sm",
+                            crate::api::fmt_wrap("Share Limit Rules (", &(sl_len), ")"),
                         )],
                     ),
-                    sk::table_view(
+                    d::table_view(
                         &[
                             "Rule",
                             "Scope",
@@ -2214,21 +2203,23 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                         .map(|a| s_field(a, &["set_category"]))
                         .unwrap_or("");
                     let act_desc = match (add_tag.is_empty(), set_cat.is_empty()) {
-                        (false, false) => format!("Tag '{add_tag}' · Category '{set_cat}'"),
-                        (false, true) => format!("Add tag '{add_tag}'"),
-                        (true, false) => format!("Set category '{set_cat}'"),
+                        (false, false) => {
+                            crate::api::sbuf!("Tag '", add_tag, "' · Category '", set_cat, "'")
+                        }
+                        (false, true) => crate::api::fmt_wrap("Add tag '", &(add_tag), "'"),
+                        (true, false) => crate::api::fmt_wrap("Set category '", &(set_cat), "'"),
                         (true, true) => "Match only".to_string(),
                     };
                     let enabled = b_field(&r, &["enabled"]);
                     let id_del = id;
 
-                    sk::tr_cells(vec![
-                        sk::td_v("", k::strong(name)),
-                        sk::td_v("", k::span("badge", kind)),
-                        sk::td_t("field-hint sensitive-text", act_desc),
-                        sk::td_v(
+                    d::tr_cells(vec![
+                        d::td_v("", d::strong_t(name)),
+                        d::td_v("", d::span_t("badge", kind)),
+                        d::td_t("field-hint sensitive-text", act_desc),
+                        d::td_v(
                             "",
-                            sk::status_badge(
+                            d::status_badge(
                                 if enabled { "ok" } else { "info" },
                                 if enabled {
                                     "Enabled".to_string()
@@ -2237,52 +2228,52 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                 },
                             ),
                         ),
-                        sk::td_v(
+                        d::td_v(
                             "",
-                            k::btn(
+                            d::btn(
                                 "btn xs danger",
                                 "Delete",
                                 Box::new(move || {
-                                    let del_id = id_del.clone();
-                                    spawn_local(async move {
-                                        match api_delete(&format!(
-                                            "/api/v1/guardian/rules/automation/{}",
-                                            url_encode(&del_id)
-                                        ))
-                                        .await
-                                        {
-                                            Ok(_) => {
-                                                app.toast("ok", "Automation rule deleted");
-                                                app.trigger_refresh();
-                                            }
-                                            Err(e) => app.toast("danger", e.to_string()),
-                                        }
-                                    });
+                                    spawn_req_cb(
+                                        app,
+                                        "DELETE",
+                                        crate::api::fmt_pre(
+                                            "/api/v1/guardian/rules/automation/",
+                                            &(url_encode(&id_del)),
+                                        ),
+                                        None,
+                                        None,
+                                        "Delete automation rule failed",
+                                        Box::new(move |_| {
+                                            app.toast("ok", "Automation rule deleted");
+                                            app.trigger_refresh();
+                                        }),
+                                    );
                                 }),
                             ),
                         ),
                     ])
                 })
                 .collect();
-            stack_kids.push(k::div(
+            stack_kids.push(d::el(
                 "subbox stack",
                 vec![
-                    sk::strong_s(
-                        "font-size:var(--text-sm);",
-                        format!("Tag Automation Rules ({ar_len})"),
+                    d::strong_cls(
+                        "fs-sm",
+                        crate::api::fmt_wrap("Tag Automation Rules (", &(ar_len), ")"),
                     ),
-                    sk::table_view(&["Name", "Rule Type", "Action", "Status", "Actions"], rows),
+                    d::table_view(&["Name", "Rule Type", "Action", "Status", "Actions"], rows),
                 ],
             ));
         }
 
-        stack_kids.push(hk::raw_json(raw, "Inspect raw rules JSON"));
-        k::div("stack", stack_kids)
+        stack_kids.push(d::raw_json(raw, "Inspect raw rules JSON"));
+        d::el("stack", stack_kids)
     }));
 
-    k::div(
+    d::el(
         "stack",
-        vec![k::div(
+        vec![d::el(
             "card",
             vec![head, auto_dry_callout, add_form, tables],
         )],
@@ -2299,95 +2290,84 @@ fn orphans_tab(
 ) -> AnyView {
     let staging_id = RwSignal::new(Option::<String>::None);
     let restoring_id = RwSignal::new(Option::<String>::None);
-    let purging_dry = hk::sig_bool(false);
-    let show_history = hk::sig_bool(false);
+    let purging_dry = d::sig_bool(false);
+    let show_history = d::sig_bool(false);
 
-    let head = k::div(
+    let head = d::el(
         "card-head",
         vec![
-            k::div(
+            d::el(
                 "",
                 vec![
-                    k::div_text("card-title", "Orphans & .RecycleBin Staging".to_string()),
-                    k::div_text(
+                    d::div_t("card-title", "Orphans & .RecycleBin Staging".to_string()),
+                    d::div_t(
                         "card-sub",
                         "Unlinked files (nlink ≤ 1) in download roots are staged safely to .RecycleBin before TTL expiry purge"
                             .to_string(),
                     ),
                 ],
             ),
-            k::div(
+            d::el(
                 "ops-action-bar",
                 vec![
-                    hk::btn_busy_lbl(
+                    d::btn_busy_lbl(
                         "btn sm primary",
                         "Scan Orphans",
                         "Scanning...",
                         Box::new(move || orphan_scanning.get()),
                         Box::new(move || {
-                            orphan_scanning.set(true);
-                            spawn_local(async move {
-                                let res = api_post("/api/v1/guardian/orphans/scan", json!({})).await;
-                                let _ = orphan_scanning.try_set(false);
-                                match res {
-                                    Ok(v) => {
-                                        let aborted = b_field(&v, &["aborted"]);
-                                        let found =
-                                            i_field(&v, &["total_candidates", "found"]).max(0);
-                                        let _ = orphan_scan_report.try_set(Some(v));
-                                        if aborted {
-                                            app.toast(
-                                                "warn",
-                                                "Orphan scan aborted safely (fail-closed guard)",
-                                            );
-                                        } else {
-                                            app.toast(
-                                                "ok",
-                                                format!(
-                                                    "Orphan scan complete: {found} candidate(s)"
-                                                ),
-                                            );
-                                        }
-                                        app.trigger_refresh();
+                            spawn_req_cb(
+                                app,
+                                "POST",
+                                "/api/v1/guardian/orphans/scan".to_string(),
+                                Some(json!({})),
+                                Some(orphan_scanning),
+                                "Orphan scan failed",
+                                Box::new(move |v| {
+                                    let aborted = b_field(&v, &["aborted"]);
+                                    let found = i_field(&v, &["total_candidates", "found"]).max(0);
+                                    let _ = orphan_scan_report.try_set(Some(v));
+                                    if aborted {
+                                        app.toast(
+                                            "warn",
+                                            "Orphan scan aborted safely (fail-closed guard)",
+                                        );
+                                    } else {
+                                        app.toast(
+                                            "ok",
+                                            crate::api::fmt_wrap("Orphan scan complete: ", &(found), " candidate(s)"),
+                                        );
                                     }
-                                    Err(e) => {
-                                        app.toast("danger", format!("Orphan scan failed: {e}"))
-                                    }
-                                }
-                            });
+                                    app.trigger_refresh();
+                                }),
+                            );
                         }),
                     ),
-                    hk::btn_busy_lbl(
+                    d::btn_busy_lbl(
                         "btn sm",
                         "Preview Expired Purge",
                         "Checking...",
                         Box::new(move || purging_dry.get()),
                         Box::new(move || {
-                            purging_dry.set(true);
-                            spawn_local(async move {
-                                let res = api_post(
-                                    "/api/v1/guardian/orphans/purge",
-                                    json!({ "dry_run": true }),
-                                )
-                                .await;
-                                let _ = purging_dry.try_set(false);
-                                match res {
-                                    Ok(v) => {
-                                        let cnt = arr_field(&v, &["purged"]).len();
-                                        let _ = orphan_dry_purge_out.try_set(Some(v));
-                                        app.toast(
-                                            "ok",
-                                            format!("Dry-run purge: {cnt} expired file(s) ready"),
-                                        );
-                                    }
-                                    Err(e) => {
-                                        app.toast("danger", format!("Dry-run purge failed: {e}"))
-                                    }
-                                }
-                            });
+                            spawn_req_cb(
+                                app,
+                                "POST",
+                                "/api/v1/guardian/orphans/purge".to_string(),
+                                Some(json!({ "dry_run": true })),
+                                Some(purging_dry),
+                                "Dry-run purge failed",
+                                Box::new(move |v| {
+                                    let cnt = arr_field(&v, &["purged"]).len();
+                                    let _ = orphan_dry_purge_out.try_set(Some(v));
+                                    app.toast(
+                                        "ok",
+                                        crate::api::fmt_wrap("Dry-run purge: ", &(cnt), " expired file(s) ready"),
+                                    );
+                                }),
+                            );
                         }),
                     ),
-                    k::btn(
+                    d::btn(
                         "btn sm danger",
                         "Purge .RecycleBin",
                         Box::new(move || {
@@ -2400,9 +2380,7 @@ fn orphans_tab(
                                 .count();
                             app.danger_confirm.set(Some(DangerConfirmReq {
                                 title: "Purge Expired .RecycleBin Files".to_string(),
-                                subtitle: format!(
-                                    "{staged_cnt} file(s) currently staged in .RecycleBin"
-                                ),
+                                subtitle: crate::api::fmt_suf(&(staged_cnt), " file(s) currently staged in .RecycleBin"),
                                 blast_summary: "Permanently deletes staged .RecycleBin orphan files whose retention TTL has expired. Each file is re-checked for nlink <= 1 before unlinking.".to_string(),
                                 confirm_label: "Purge .RecycleBin".to_string(),
                                 ack_label: None,
@@ -2419,9 +2397,9 @@ fn orphans_tab(
     );
 
     // Scan Report Callout
-    let scan_callout = k::dyn_v(Box::new(move || {
+    let scan_callout = d::dyn_v_boxed(Box::new(move || {
         let Some(rep) = orphan_scan_report.get() else {
-            return sk::empty();
+            return d::empty();
         };
         let aborted = b_field(&rep, &["aborted"]);
         let reason = s_field(&rep, &["abort_reason"]).to_string();
@@ -2433,7 +2411,7 @@ fn orphans_tab(
             "ops-callout info"
         };
         let detail = if aborted {
-            k::span(
+            d::span_t(
                 "",
                 if reason.is_empty() {
                     "Backend hydration incomplete; scan aborted to protect active transfers."
@@ -2443,21 +2421,24 @@ fn orphans_tab(
                 },
             )
         } else {
-            sk::span_kids(
+            d::span_kids(
                 "flex wrap",
                 vec![
-                    k::span("badge mono", format!("Candidates: {total}")),
-                    k::span("badge mono", format!("Empty dirs: {empty_dirs}")),
+                    d::span_t("badge mono", crate::api::fmt_pre("Candidates: ", &(total))),
+                    d::span_t(
+                        "badge mono",
+                        crate::api::fmt_pre("Empty dirs: ", &(empty_dirs)),
+                    ),
                 ],
             )
         };
-        k::div(
+        d::el(
             cls,
             vec![
-                k::div(
+                d::el(
                     "flex wrap",
                     vec![
-                        k::strong(
+                        d::strong_t(
                             if aborted {
                                 "Orphan Scan Fail-Closed Guard:"
                             } else {
@@ -2468,7 +2449,7 @@ fn orphans_tab(
                         detail,
                     ],
                 ),
-                sk::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
+                d::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
                     orphan_scan_report.set(None);
                 }),
             ],
@@ -2476,22 +2457,25 @@ fn orphans_tab(
     }));
 
     // Dry-Run Purge Callout
-    let dry_purge_callout = k::dyn_v(Box::new(move || {
+    let dry_purge_callout = d::dyn_v_boxed(Box::new(move || {
         let Some(rep) = orphan_dry_purge_out.get() else {
-            return sk::empty();
+            return d::empty();
         };
         let purged = arr_field(&rep, &["purged"]).to_vec();
         let skipped = arr_field(&rep, &["skipped"]).len();
-        let mut inner = vec![k::div(
+        let mut inner = vec![d::el(
             "flex wrap",
             vec![
-                k::strong("Expired .RecycleBin Purge Preview (Dry-Run):".to_string()),
-                k::span("badge mono", format!("Would purge: {}", purged.len())),
-                k::span("badge mono", format!("Skipped: {skipped}")),
+                d::strong_t("Expired .RecycleBin Purge Preview (Dry-Run):".to_string()),
+                d::span_t(
+                    "badge mono",
+                    crate::api::fmt_pre("Would purge: ", &(purged.len())),
+                ),
+                d::span_t("badge mono", crate::api::fmt_pre("Skipped: ", &(skipped))),
             ],
         )];
         if !purged.is_empty() {
-            inner.push(k::div_text(
+            inner.push(d::div_t(
                 "field-hint mono sensitive-text",
                 purged
                     .iter()
@@ -2501,22 +2485,22 @@ fn orphans_tab(
                     .join(" · "),
             ));
         }
-        k::div(
+        d::el(
             if purged.is_empty() {
                 "ops-callout ok"
             } else {
                 "ops-callout warn"
             },
             vec![
-                sk::el_s("stack", "flex:1 1 260px;gap:4px;", inner),
-                sk::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
+                d::el("stack f-260 g-4", inner),
+                d::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
                     orphan_dry_purge_out.set(None);
                 }),
             ],
         )
     }));
 
-    let body = k::dyn_v(Box::new(move || {
+    let body = d::dyn_v_boxed(Box::new(move || {
         let raw = orphans_val.get();
         let items = arr_field(&raw, &["items", "orphans"]).to_vec();
         let audit_snap = audit.get();
@@ -2537,18 +2521,15 @@ fn orphans_tab(
         let det_len = detected.len();
         let detected_body = if detected.is_empty() {
             if !audit_orphan_paths.is_empty() {
-                k::div(
+                d::el(
                     "ops-callout info",
-                    vec![k::span(
+                    vec![d::span_t(
                         "",
-                        format!(
-                            "Audit noted {} unlinked file(s) in download roots. Click Scan Orphans above to inspect inodes and enable staging.",
-                            audit_orphan_paths.len()
-                        ),
+                        crate::api::fmt_wrap("Audit noted ", &(audit_orphan_paths.len()), " unlinked file(s) in download roots. Click Scan Orphans above to inspect inodes and enable staging."),
                     )],
                 )
             } else {
-                sk::empty_state(
+                d::empty_state(
                     "No detected orphan files",
                     "Click Scan Orphans to scan download roots with fail-closed inode protection.",
                 )
@@ -2564,20 +2545,22 @@ fn orphans_tab(
                     let sz = fmt_bytes(i_field(&o, &["size_bytes", "size"]).max(0) as u64);
                     let nlink = i_field(&o, &["nlink_at_scan", "nlink"]).max(1);
                     let seen = s_field(&o, &["first_seen_at", "modified_at", "updated_at"]);
-                    sk::tr_cells(vec![
-                        sk::td_v("mono", sk::sensitive(path)),
-                        sk::td_t("mono", sz),
-                        sk::td_t(
+                    d::tr_cells(vec![
+                        d::td_v("mono", d::sensitive(path)),
+                        d::td_t("mono", sz),
+                        d::td_t(
                             "mono",
-                            format!(
-                                "{nlink} ({})",
-                                if nlink > 1 { "shared" } else { "unshared" }
+                            crate::api::sbuf!(
+                                nlink,
+                                " (",
+                                if nlink > 1 { "shared" } else { "unshared" },
+                                ")"
                             ),
                         ),
-                        sk::td_v("", time_cell(seen)),
-                        sk::td_v(
+                        d::td_v("", time_cell(seen)),
+                        d::td_v(
                             "",
-                            hk::btn_busy_lbl(
+                            d::btn_busy_lbl(
                                 "btn xs warning",
                                 "Stage to .RecycleBin",
                                 "Staging...",
@@ -2587,55 +2570,69 @@ fn orphans_tab(
                                 Box::new(move || {
                                     let oid = id_act.clone();
                                     staging_id.set(Some(oid.clone()));
-                                    spawn_local(async move {
-                                        let res = api_post(
-                                            "/api/v1/guardian/orphans/stage",
-                                            json!({ "ids": [oid], "dry_run": false }),
-                                        )
-                                        .await;
-                                        let _ = staging_id.try_set(None);
-                                        match res {
-                                            Ok(v) => {
-                                                let staged_n = arr_field(&v, &["staged"]).len();
-                                                let skipped_n = arr_field(&v, &["skipped"]).len();
-                                                if b_field(&v, &["dry_run"]) {
-                                                    app.toast(
-                                                        "warn",
-                                                        format!(
-                                                            "Dry-run policy active: {staged_n} would stage, {skipped_n} skipped"
-                                                        ),
-                                                    );
-                                                } else if staged_n > 0 {
-                                                    app.toast(
-                                                        "ok",
-                                                        format!(
-                                                            "Staged {staged_n} file(s) to .RecycleBin"
-                                                        ),
-                                                    );
-                                                    app.trigger_refresh();
-                                                } else {
-                                                    let first_skip = arr_field(&v, &["skipped"])
-                                                        .first()
-                                                        .and_then(Value::as_str)
-                                                        .unwrap_or("file protected or skipped");
-                                                    app.toast(
-                                                        "warn",
-                                                        format!("Skipped: {first_skip}"),
-                                                    );
+                                    spawn_req_res(
+                                        "POST",
+                                        "/api/v1/guardian/orphans/stage".to_string(),
+                                        Some(json!({ "ids": [oid], "dry_run": false })),
+                                        Box::new(move |res| {
+                                            let _ = staging_id.try_set(None);
+                                            match res {
+                                                Ok(v) => {
+                                                    let staged_n = arr_field(&v, &["staged"]).len();
+                                                    let skipped_n =
+                                                        arr_field(&v, &["skipped"]).len();
+                                                    if b_field(&v, &["dry_run"]) {
+                                                        app.toast(
+                                                            "warn",
+                                                            crate::api::sbuf!(
+                                                                "Dry-run policy active: ",
+                                                                staged_n,
+                                                                " would stage, ",
+                                                                skipped_n,
+                                                                " skipped"
+                                                            ),
+                                                        );
+                                                    } else if staged_n > 0 {
+                                                        app.toast(
+                                                            "ok",
+                                                            crate::api::fmt_wrap(
+                                                                "Staged ",
+                                                                &(staged_n),
+                                                                " file(s) to .RecycleBin",
+                                                            ),
+                                                        );
+                                                        app.trigger_refresh();
+                                                    } else {
+                                                        let first_skip =
+                                                            arr_field(&v, &["skipped"])
+                                                                .first()
+                                                                .and_then(Value::as_str)
+                                                                .unwrap_or(
+                                                                    "file protected or skipped",
+                                                                );
+                                                        app.toast(
+                                                            "warn",
+                                                            crate::api::fmt_pre(
+                                                                "Skipped: ",
+                                                                &(first_skip),
+                                                            ),
+                                                        );
+                                                    }
                                                 }
+                                                Err(e) => app.toast(
+                                                    "danger",
+                                                    crate::api::fmt_pre("Stage failed: ", &(e)),
+                                                ),
                                             }
-                                            Err(e) => {
-                                                app.toast("danger", format!("Stage failed: {e}"))
-                                            }
-                                        }
-                                    });
+                                        }),
+                                    );
                                 }),
                             ),
                         ),
                     ])
                 })
                 .collect();
-            hk::table_raw(
+            d::table_wrap(
                 &[
                     "Original Path",
                     "Size",
@@ -2643,22 +2640,22 @@ fn orphans_tab(
                     "First Seen",
                     "Action",
                 ],
-                "max-height:var(--scroll-md);",
+                "scroll-md",
                 rows,
             )
         };
 
-        let detected_box = k::div(
+        let detected_box = d::el(
             "subbox stack",
             vec![
-                k::div(
+                d::el(
                     "row",
                     vec![
-                        sk::strong_s(
-                            "font-size:var(--text-sm);",
-                            format!("Detected Orphan Files ({det_len})"),
+                        d::strong_cls(
+                            "fs-sm",
+                            crate::api::fmt_wrap("Detected Orphan Files (", &(det_len), ")"),
                         ),
-                        k::span(
+                        d::span_t(
                             "field-hint",
                             "Files on disk unreferenced by transfers, library, or cross-seeds"
                                 .to_string(),
@@ -2672,7 +2669,7 @@ fn orphans_tab(
         // Staged .RecycleBin Table
         let stg_len = staged.len();
         let staged_body = if staged.is_empty() {
-            sk::empty_state(
+            d::empty_state(
                 "No files staged in .RecycleBin",
                 "Staged orphans wait here until their retention TTL expires or you restore them.",
             )
@@ -2688,22 +2685,22 @@ fn orphans_tab(
                     let sz = fmt_bytes(i_field(&o, &["size_bytes", "size"]).max(0) as u64);
                     let staged_at = s_field(&o, &["staged_at"]);
                     let purge_after = s_field(&o, &["purge_after"]);
-                    sk::tr_cells(vec![
-                        sk::td_v("mono", sk::sensitive(orig)),
-                        sk::td_v(
+                    d::tr_cells(vec![
+                        d::td_v("mono", d::sensitive(orig)),
+                        d::td_v(
                             "mono",
-                            sk::sensitive(if stg.is_empty() {
+                            d::sensitive(if stg.is_empty() {
                                 "—".to_string()
                             } else {
                                 stg
                             }),
                         ),
-                        sk::td_t("mono", sz),
-                        sk::td_v("", time_cell(staged_at)),
-                        sk::td_v("", time_cell(purge_after)),
-                        sk::td_v(
+                        d::td_t("mono", sz),
+                        d::td_v("", time_cell(staged_at)),
+                        d::td_v("", time_cell(purge_after)),
+                        d::td_v(
                             "",
-                            hk::btn_busy_lbl(
+                            d::btn_busy_lbl(
                                 "btn xs primary",
                                 "Restore",
                                 "Restoring...",
@@ -2713,33 +2710,38 @@ fn orphans_tab(
                                 Box::new(move || {
                                     let oid = id_act.clone();
                                     restoring_id.set(Some(oid.clone()));
-                                    spawn_local(async move {
-                                        let res = api_post(
-                                            &format!(
-                                                "/api/v1/guardian/orphans/{}/restore",
-                                                url_encode(&oid)
-                                            ),
-                                            json!({}),
-                                        )
-                                        .await;
-                                        let _ = restoring_id.try_set(None);
-                                        match res {
-                                            Ok(_) => {
-                                                app.toast("ok", "Orphan restored to original path");
-                                                app.trigger_refresh();
+                                    spawn_req_res(
+                                        "POST",
+                                        crate::api::fmt_wrap(
+                                            "/api/v1/guardian/orphans/",
+                                            &(url_encode(&oid)),
+                                            "/restore",
+                                        ),
+                                        Some(json!({})),
+                                        Box::new(move |res| {
+                                            let _ = restoring_id.try_set(None);
+                                            match res {
+                                                Ok(_) => {
+                                                    app.toast(
+                                                        "ok",
+                                                        "Orphan restored to original path",
+                                                    );
+                                                    app.trigger_refresh();
+                                                }
+                                                Err(e) => app.toast(
+                                                    "danger",
+                                                    crate::api::fmt_pre("Restore failed: ", &(e)),
+                                                ),
                                             }
-                                            Err(e) => {
-                                                app.toast("danger", format!("Restore failed: {e}"))
-                                            }
-                                        }
-                                    });
+                                        }),
+                                    );
                                 }),
                             ),
                         ),
                     ])
                 })
                 .collect();
-            hk::table_raw(
+            d::table_wrap(
                 &[
                     "Original Path",
                     "Staged Path",
@@ -2748,22 +2750,19 @@ fn orphans_tab(
                     "Purge After",
                     "Action",
                 ],
-                "max-height:var(--scroll-md);",
+                "scroll-md",
                 rows,
             )
         };
 
-        let staged_box = k::div(
+        let staged_box = d::el(
             "subbox stack",
             vec![
-                k::div(
+                d::el(
                     "row",
                     vec![
-                        sk::strong_s(
-                            "font-size:var(--text-sm);",
-                            format!(".RecycleBin Staged Files ({stg_len})"),
-                        ),
-                        k::span(
+                        d::strong_cls("fs-sm", crate::api::fmt_wrap(".RecycleBin Staged Files (", &(stg_len), ")")),
+                        d::span_t(
                             "field-hint",
                             "Reversible staging — click Restore to move a file back to its original path"
                                 .to_string(),
@@ -2780,19 +2779,20 @@ fn orphans_tab(
         if !past.is_empty() {
             let past_len = past.len();
             let past_sv = StoredValue::new(past);
-            stack_kids.push(k::div(
+            stack_kids.push(d::el(
                 "subbox stack",
                 vec![
-                    k::div(
+                    d::el(
                         "row",
                         vec![
-                            k::span(
+                            d::span_t(
                                 "field-hint",
-                                format!(
-                                    "{past_len} completed orphan record(s) (restored / purged)"
+                                crate::api::fmt_suf(
+                                    &(past_len),
+                                    " completed orphan record(s) (restored / purged)",
                                 ),
                             ),
-                            sk::btn_dyn(
+                            d::btn_dyn(
                                 || "btn xs",
                                 || false,
                                 move || {
@@ -2807,7 +2807,7 @@ fn orphans_tab(
                             ),
                         ],
                     ),
-                    k::show_if(
+                    d::show_if_boxed(
                         Box::new(move || show_history.get()),
                         Box::new(move || {
                             let rows: Vec<AnyView> = past_sv
@@ -2822,17 +2822,17 @@ fn orphans_tab(
                                         i_field(&o, &["size_bytes", "size"]).max(0) as u64
                                     );
                                     let upd = s_field(&o, &["updated_at"]).to_string();
-                                    sk::tr_cells(vec![
-                                        sk::td_v("mono", sk::sensitive(path)),
-                                        sk::td_v("", hk::badge_icon(st_tone, st_lbl, st_icon)),
-                                        sk::td_t("mono", sz),
-                                        sk::td_v("", time_cell(&upd)),
+                                    d::tr_cells(vec![
+                                        d::td_v("mono", d::sensitive(path)),
+                                        d::td_v("", d::badge_icon(st_tone, st_lbl, st_icon)),
+                                        d::td_t("mono", sz),
+                                        d::td_v("", time_cell(&upd)),
                                     ])
                                 })
                                 .collect();
-                            hk::table_raw(
+                            d::table_wrap(
                                 &["Original Path", "State", "Size", "Updated"],
-                                "max-height:var(--scroll-sm);",
+                                "scroll-sm",
                                 rows,
                             )
                         }),
@@ -2841,13 +2841,13 @@ fn orphans_tab(
             ));
         }
 
-        stack_kids.push(hk::raw_json(raw, "Inspect raw orphans JSON"));
-        k::div("stack", stack_kids)
+        stack_kids.push(d::raw_json(raw, "Inspect raw orphans JSON"));
+        d::el("stack", stack_kids)
     }));
 
-    k::div(
+    d::el(
         "stack",
-        vec![k::div(
+        vec![d::el(
             "card",
             vec![head, scan_callout, dry_purge_callout, body],
         )],
@@ -2862,71 +2862,77 @@ fn btn_sync_intel_tab(
     btn_xseed_hashes: RwSignal<String>,
     btn_xseed_out: RwSignal<Value>,
 ) -> AnyView {
-    let syncing = hk::sig_bool(false);
-    let intel_loading = hk::sig_bool(false);
-    let xseed_scanning = hk::sig_bool(false);
-    let intel_feed_tab = hk::sig_str("news"); // news | tv_news | blog | inbox
+    let syncing = d::sig_bool(false);
+    let intel_loading = d::sig_bool(false);
+    let xseed_scanning = d::sig_bool(false);
+    let intel_feed_tab = d::sig_str("news"); // news | tv_news | blog | inbox
 
-    let sync_card_head = k::div(
+    let sync_card_head = d::el(
         "card-head",
         vec![
-            k::div(
+            d::el(
                 "",
                 vec![
-                    k::div_text("card-title", "BTN Account & H&R Live Sync".to_string()),
-                    k::div_text(
+                    d::div_t("card-title", "BTN Account & H&R Live Sync".to_string()),
+                    d::div_t(
                         "card-sub",
                         "Quota-guarded JSON-RPC sync (150/hr budget, zero HTML crawling)"
                             .to_string(),
                     ),
                 ],
             ),
-            k::div(
+            d::el(
                 "ops-action-bar",
                 vec![
-                    hk::btn_busy_lbl(
+                    d::btn_busy_lbl(
                         "btn sm primary",
                         "Sync Account Now",
                         "Syncing...",
                         Box::new(move || syncing.get()),
                         Box::new(move || {
-                            syncing.set(true);
-                            spawn_local(async move {
-                                let res = api_post("/api/v1/guardian/btn-sync", json!({})).await;
-                                let _ = syncing.try_set(false);
-                                match res {
-                                    Ok(v) => {
-                                        let _ = btn_sync_out.try_set(v);
-                                        if let Ok(acc) =
-                                            api_get("/api/v1/guardian/btn-account").await
-                                        {
+                            spawn_req_cb(
+                                app,
+                                "POST",
+                                "/api/v1/guardian/btn-sync".to_string(),
+                                Some(json!({})),
+                                Some(syncing),
+                                "BTN sync failed",
+                                Box::new(move |v| {
+                                    let _ = btn_sync_out.try_set(v);
+                                    spawn_req_cb(
+                                        app,
+                                        "GET",
+                                        "/api/v1/guardian/btn-account".to_string(),
+                                        None,
+                                        None,
+                                        "",
+                                        Box::new(move |acc| {
                                             let _ = btn_account.try_set(acc);
-                                        }
-                                        app.toast("ok", "BTN account & H&R synced");
-                                    }
-                                    Err(e) => app.toast("danger", e.to_string()),
-                                }
-                            });
+                                        }),
+                                    );
+                                    app.toast("ok", "BTN account & H&R synced");
+                                }),
+                            );
                         }),
                     ),
-                    hk::btn_busy_lbl(
+                    d::btn_busy_lbl(
                         "btn sm",
                         "Load BTN Intel",
                         "Loading Intel...",
                         Box::new(move || intel_loading.get()),
                         Box::new(move || {
-                            intel_loading.set(true);
-                            spawn_local(async move {
-                                let res = api_get("/api/v1/guardian/btn-intel").await;
-                                let _ = intel_loading.try_set(false);
-                                match res {
-                                    Ok(v) => {
-                                        let _ = btn_intel_out.try_set(v);
-                                        app.toast("ok", "BTN intel loaded");
-                                    }
-                                    Err(e) => app.toast("danger", e.to_string()),
-                                }
-                            });
+                            spawn_req_cb(
+                                app,
+                                "GET",
+                                "/api/v1/guardian/btn-intel".to_string(),
+                                None,
+                                Some(intel_loading),
+                                "BTN intel failed",
+                                Box::new(move |v| {
+                                    let _ = btn_intel_out.try_set(v);
+                                    app.toast("ok", "BTN intel loaded");
+                                }),
+                            );
                         }),
                     ),
                 ],
@@ -2934,7 +2940,7 @@ fn btn_sync_intel_tab(
         ],
     );
 
-    let account_summary = k::dyn_v(Box::new(move || {
+    let account_summary = d::dyn_v_boxed(Box::new(move || {
         let acc_resp = btn_account.get();
         let sync_rep = btn_sync_out.get();
         let configured = b_field(&acc_resp, &["configured"]);
@@ -2993,7 +2999,7 @@ fn btn_sync_intel_tab(
         let alerts = arr_field(&sync_rep, &["active_alerts"]).to_vec();
 
         let mut badge_row = vec![
-            hk::badge_icon(
+            d::badge_icon(
                 if configured { "ok" } else { "warn" },
                 if configured {
                     "BTN API Key Configured".to_string()
@@ -3006,7 +3012,7 @@ fn btn_sync_intel_tab(
                     IconKind::Warn
                 },
             ),
-            sk::status_badge(
+            d::status_badge(
                 if horizon_ok { "ok" } else { "info" },
                 if horizon_ok {
                     "Horizon RPC Ready".to_string()
@@ -3014,7 +3020,7 @@ fn btn_sync_intel_tab(
                     "Horizon RPC Offline".to_string()
                 },
             ),
-            sk::status_badge(
+            d::status_badge(
                 if xseed_ok { "ok" } else { "info" },
                 if xseed_ok {
                     "Cross-Seed RPC Ready".to_string()
@@ -3024,18 +3030,18 @@ fn btn_sync_intel_tab(
             ),
         ];
         if !synced_at.is_empty() {
-            badge_row.push(k::span(
+            badge_row.push(d::span_t(
                 "badge mono",
-                format!("Last synced: {}", short_iso_time(&synced_at)),
+                crate::api::fmt_pre("Last synced: ", &(short_iso_time(&synced_at))),
             ));
         }
 
-        let mut kids = vec![sk::el_s("flex wrap", "gap:6px;", badge_row)];
+        let mut kids = vec![d::el("flex wrap g-6", badge_row)];
 
         if !acc_resp.is_null() && !configured {
-            kids.push(k::div(
+            kids.push(d::el(
                 "ops-callout info",
-                vec![k::span(
+                vec![d::span_t(
                     "",
                     "Configure secret `btn.api_key` in Settings → Secrets Vault to enable quota-guarded BTN H&R monitoring and intel feeds."
                         .to_string(),
@@ -3044,27 +3050,31 @@ fn btn_sync_intel_tab(
         }
 
         if !alerts.is_empty() {
-            let mut alert_kids = vec![k::strong(format!("Active BTN Alerts ({})", alerts.len()))];
+            let mut alert_kids = vec![d::strong_t(crate::api::fmt_wrap(
+                "Active BTN Alerts (",
+                &(alerts.len()),
+                ")",
+            ))];
             for msg in alerts
                 .into_iter()
                 .filter_map(|v| v.as_str().map(ToString::to_string))
             {
-                alert_kids.push(k::div_text("sensitive-text", msg));
+                alert_kids.push(d::div_t("sensitive-text", msg));
             }
-            kids.push(hk::div_role(
+            kids.push(d::el_role(
                 "ops-callout danger",
-                "",
                 "alert",
-                "",
-                vec![sk::el_s("stack", "gap:4px;", alert_kids)],
+                String::new(),
+                false,
+                vec![d::el("stack g-4", alert_kids)],
             ));
         }
 
-        kids.push(k::div(
+        kids.push(d::el(
             "kpi-grid",
             vec![
-                sk::kpi_card("User Class", user_class, "broadcasthe.net".to_string()),
-                hk::kpi_tone(
+                d::kpi_card("User Class", user_class, "broadcasthe.net".to_string()),
+                d::kpi_tone(
                     "Active H&Rs",
                     hnr_count.to_string(),
                     if hnr_count == 0 {
@@ -3082,12 +3092,12 @@ fn btn_sync_intel_tab(
                         "ok"
                     },
                 ),
-                sk::kpi_card(
+                d::kpi_card(
                     "Bonus Points",
                     fmt_grouped_int(bonus_points.round() as i64),
-                    format!("{} lumens", fmt_grouped_int(lumens.round() as i64)),
+                    crate::api::fmt_suf(&(fmt_grouped_int(lumens.round() as i64)), " lumens"),
                 ),
-                sk::kpi_card(
+                d::kpi_card(
                     "Recent Snatches",
                     snatches.to_string(),
                     "Tracked in Monarr DB".to_string(),
@@ -3095,14 +3105,14 @@ fn btn_sync_intel_tab(
             ],
         ));
 
-        k::div("stack", kids)
+        d::el("stack", kids)
     }));
 
     // BTN Intel Feeds Panel
-    let intel_panel = k::dyn_v(Box::new(move || {
+    let intel_panel = d::dyn_v_boxed(Box::new(move || {
         let intel = btn_intel_out.get();
         if intel.is_null() {
-            return sk::empty();
+            return d::empty();
         }
         let news = arr_field(&intel, &["news"]).to_vec();
         let tv_news = arr_field(&intel, &["tv_news"]).to_vec();
@@ -3125,26 +3135,29 @@ fn btn_sync_intel_tab(
             _ => news.clone(),
         };
 
-        let mut head_left = vec![sk::strong_s(
-            "font-size:var(--text-sm);",
-            "BTN Site Intel".to_string(),
-        )];
+        let mut head_left = vec![d::strong_cls("fs-sm", "BTN Site Intel".to_string())];
         if !fetched_at.is_empty() {
-            head_left.push(k::span(
+            head_left.push(d::span_t(
                 "field-hint mono",
-                format!("Fetched {}", short_iso_time(&fetched_at)),
+                crate::api::fmt_pre("Fetched ", &(short_iso_time(&fetched_at))),
             ));
         }
 
         let seg_btns: Vec<AnyView> = [
-            ("news", format!("News ({})", news.len())),
-            ("tv_news", format!("TV News ({})", tv_news.len())),
-            ("blog", format!("Blog ({})", blog.len())),
-            ("inbox", format!("Inbox ({unread} unread)")),
+            ("news", crate::api::fmt_wrap("News (", &(news.len()), ")")),
+            (
+                "tv_news",
+                crate::api::fmt_wrap("TV News (", &(tv_news.len()), ")"),
+            ),
+            ("blog", crate::api::fmt_wrap("Blog (", &(blog.len()), ")")),
+            (
+                "inbox",
+                crate::api::fmt_wrap("Inbox (", &(unread), " unread)"),
+            ),
         ]
         .into_iter()
         .map(|(key, lbl)| {
-            sk::btn_dyn(
+            d::btn_dyn(
                 move || {
                     if intel_feed_tab.get() == key {
                         "seg-btn active"
@@ -3159,31 +3172,28 @@ fn btn_sync_intel_tab(
         })
         .collect();
 
-        let mut box_kids = vec![k::div(
+        let mut box_kids = vec![d::el(
             "row",
-            vec![
-                k::div("flex wrap", head_left),
-                k::div("segmented", seg_btns),
-            ],
+            vec![d::el("flex wrap", head_left), d::el("segmented", seg_btns)],
         )];
 
         if !errors_map.is_empty() {
-            let mut err_kids = vec![k::strong("Feed Warnings".to_string())];
+            let mut err_kids = vec![d::strong_t("Feed Warnings".to_string())];
             for (ek, ev) in errors_map {
-                err_kids.push(k::div_text(
+                err_kids.push(d::div_t(
                     "field-hint",
-                    format!("{}: {}", humanize_token(&ek), ev.as_str().unwrap_or("")),
+                    crate::api::sbuf!(humanize_token(&ek), ": ", ev.as_str().unwrap_or("")),
                 ));
             }
-            box_kids.push(k::div(
+            box_kids.push(d::el(
                 "ops-callout warn",
-                vec![sk::el_s("stack", "gap:4px;", err_kids)],
+                vec![d::el("stack g-4", err_kids)],
             ));
         }
 
         let feed_body = if active_tab == "inbox" {
             if convs.is_empty() {
-                k::div_text(
+                d::div_t(
                     "field-hint",
                     "No BTN inbox conversations returned.".to_string(),
                 )
@@ -3202,31 +3212,31 @@ fn btn_sync_intel_tab(
                             .unwrap_or_else(|| "—".to_string());
                         let mut tags = Vec::new();
                         if is_unread {
-                            tags.push(sk::status_badge("warn", "Unread".to_string()));
+                            tags.push(d::status_badge("warn", "Unread".to_string()));
                         }
                         if is_sys {
-                            tags.push(k::span("badge info", "System Notice".to_string()));
+                            tags.push(d::span_t("badge info", "System Notice".to_string()));
                         }
                         if is_sticky {
-                            tags.push(k::span("badge", "Sticky".to_string()));
+                            tags.push(d::span_t("badge", "Sticky".to_string()));
                         }
-                        tags.push(k::span("field-hint mono", dt));
-                        k::div(
+                        tags.push(d::span_t("field-hint mono", dt));
+                        d::el(
                             "ops-job-row",
-                            vec![k::div(
+                            vec![d::el(
                                 "row",
                                 vec![
-                                    sk::strong_cls("sensitive-text", subj),
-                                    k::div("flex wrap", tags),
+                                    d::strong_cls("sensitive-text", subj),
+                                    d::el("flex wrap", tags),
                                 ],
                             )],
                         )
                     })
                     .collect();
-                k::div("ops-scroll-list", rows)
+                d::el("ops-scroll-list", rows)
             }
         } else if posts.is_empty() {
-            k::div_text("field-hint", "No posts returned for this feed.".to_string())
+            d::div_t("field-hint", "No posts returned for this feed.".to_string())
         } else {
             let rows: Vec<AnyView> = posts
                 .into_iter()
@@ -3241,53 +3251,56 @@ fn btn_sync_intel_tab(
                         .unwrap_or_default();
                     let mut meta = Vec::new();
                     if !author.is_empty() {
-                        meta.push(k::span("badge", author));
+                        meta.push(d::span_t("badge", author));
                     }
                     if !ts.is_empty() {
-                        meta.push(k::span("field-hint mono", ts));
+                        meta.push(d::span_t("field-hint mono", ts));
                     }
-                    let mut row_kids = vec![k::div(
+                    let mut row_kids = vec![d::el(
                         "row",
-                        vec![k::strong(title), k::div("flex wrap", meta)],
+                        vec![d::strong_t(title), d::el("flex wrap", meta)],
                     )];
                     if !excerpt.is_empty() {
-                        row_kids.push(k::div_text("field-hint", excerpt));
+                        row_kids.push(d::div_t("field-hint", excerpt));
                     }
-                    k::div("ops-job-row", row_kids)
+                    d::el("ops-job-row", row_kids)
                 })
                 .collect();
-            k::div("ops-scroll-list", rows)
+            d::el("ops-scroll-list", rows)
         };
         box_kids.push(feed_body);
 
         if !user_stats.is_empty() {
-            let mut stat_kids = vec![k::span("field-label", "Class Counts:".to_string())];
+            let mut stat_kids = vec![d::span_t("field-label", "Class Counts:".to_string())];
             for us in user_stats {
                 let cls_name = s_field(&us, &["class"]).to_string();
                 let cnt = i_field(&us, &["count"]).max(0);
-                stat_kids.push(k::span("badge mono", format!("{cls_name}: {cnt}")));
+                stat_kids.push(d::span_t(
+                    "badge mono",
+                    crate::api::sbuf!(cls_name, ": ", cnt),
+                ));
             }
-            box_kids.push(sk::el_s("flex wrap", "gap:6px;", stat_kids));
+            box_kids.push(d::el("flex wrap g-6", stat_kids));
         }
 
-        box_kids.push(hk::raw_json(intel, "Inspect raw BTN intel JSON"));
-        k::div("subbox stack", box_kids)
+        box_kids.push(d::raw_json(intel, "Inspect raw BTN intel JSON"));
+        d::el("subbox stack", box_kids)
     }));
 
     // Pre-2023 BTN Infohash Cross-Seed Scanner
-    let xseed_card = k::div(
+    let xseed_card = d::el(
         "card",
         vec![
-            k::div(
+            d::el(
                 "card-head",
-                vec![k::div(
+                vec![d::el(
                     "",
                     vec![
-                        k::div_text(
+                        d::div_t(
                             "card-title",
                             "Pre-2023 BTN Infohash Cross-Seed Scanner".to_string(),
                         ),
-                        k::div_text(
+                        d::div_t(
                             "card-sub",
                             "Checks SHA-1 hashes via BTN RPC and flags cross-tracker collisions that require an isolated client"
                                 .to_string(),
@@ -3295,54 +3308,50 @@ fn btn_sync_intel_tab(
                     ],
                 )],
             ),
-            k::div(
+            d::el(
                 "ops-filter-bar",
                 vec![
-                    ok::input_aria(
+                    d::input_aria(
                         "text",
-                        "",
-                        "flex:1 1 280px;max-width:none;",
+                        "f-280 maxw-none",
                         "Optional 40-char SHA-1 hashes (comma-separated, leave blank to scan seeding transfers)...",
                         "Infohashes to scan on BTN",
                         btn_xseed_hashes,
+                        None,
                     ),
-                    hk::btn_busy_lbl(
+                    d::btn_busy_lbl(
                         "btn sm primary",
                         "Scan Transfers",
                         "Scanning...",
                         Box::new(move || xseed_scanning.get()),
                         Box::new(move || {
                             let h = btn_xseed_hashes.get_untracked();
-                            xseed_scanning.set(true);
-                            spawn_local(async move {
-                                let hashes: Vec<String> = h
-                                    .split(|c: char| c == ',' || c.is_whitespace())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(ToString::to_string)
-                                    .collect();
-                                let res = api_post(
-                                    "/api/v1/crossseed/btn-hashes",
-                                    json!({ "hashes": hashes }),
-                                )
-                                .await;
-                                let _ = xseed_scanning.try_set(false);
-                                match res {
-                                    Ok(v) => {
-                                        let _ = btn_xseed_out.try_set(v);
-                                        app.toast("ok", "BTN infohash scan complete");
-                                    }
-                                    Err(e) => app.toast("danger", e.to_string()),
-                                }
-                            });
+                            let hashes: Vec<String> = h
+                                .split(|c: char| c == ',' || c.is_whitespace())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .collect();
+                            spawn_req_cb(
+                                app,
+                                "POST",
+                                "/api/v1/crossseed/btn-hashes".to_string(),
+                                Some(json!({ "hashes": hashes })),
+                                Some(xseed_scanning),
+                                "BTN infohash scan failed",
+                                Box::new(move |v| {
+                                    let _ = btn_xseed_out.try_set(v);
+                                    app.toast("ok", "BTN infohash scan complete");
+                                }),
+                            );
                         }),
                     ),
                 ],
             ),
-            k::dyn_v(Box::new(move || {
+            d::dyn_v_boxed(Box::new(move || {
                 let out = btn_xseed_out.get();
                 if out.is_null() {
-                    return sk::empty_state(
+                    return d::empty_state(
                         "Ready to scan BTN infohashes",
                         "Enter 40-char SHA-1 infohashes above or run a full scan across active seeding transfers.",
                     );
@@ -3354,27 +3363,26 @@ fn btn_sync_intel_tab(
                 let collisions = i_field(&out, &["collision_blocked"]).max(0);
                 let hits = arr_field(&out, &["hits"]).to_vec();
 
-                let summary_badges = sk::el_s(
-                    "flex wrap",
-                    "gap:6px;",
+                let summary_badges = d::el(
+                    "flex wrap g-6",
                     vec![
-                        k::span("badge mono", format!("Queried: {queried}")),
-                        k::span("badge info mono", format!("Matched: {matched}")),
-                        k::span("badge ok mono", format!("Safe Candidates: {safe}")),
-                        k::span("badge mono", format!("Already Snatched: {snatched}")),
-                        k::span(
+                        d::span_t("badge mono", crate::api::fmt_pre("Queried: ", &(queried))),
+                        d::span_t("badge info mono", crate::api::fmt_pre("Matched: ", &(matched))),
+                        d::span_t("badge ok mono", crate::api::fmt_pre("Safe Candidates: ", &(safe))),
+                        d::span_t("badge mono", crate::api::fmt_pre("Already Snatched: ", &(snatched))),
+                        d::span_t(
                             if collisions > 0 {
                                 "badge danger mono"
                             } else {
                                 "badge mono"
                             },
-                            format!("Collisions Blocked: {collisions}"),
+                            crate::api::fmt_pre("Collisions Blocked: ", &(collisions)),
                         ),
                     ],
                 );
 
                 let hits_view = if hits.is_empty() {
-                    k::div_text(
+                    d::div_t(
                         "field-hint",
                         "No matching BTN releases found for the queried infohashes.".to_string(),
                     )
@@ -3393,36 +3401,36 @@ fn btn_sync_intel_tab(
                             let conflict_trk = s_field(&hit, &["conflicting_tracker"]).to_string();
                             let conflict_bkd = s_field(&hit, &["conflicting_backend"]).to_string();
 
-                            let mut rel_kids = vec![sk::sensitive(rel)];
+                            let mut rel_kids = vec![d::sensitive(rel)];
                             if !series.is_empty() {
-                                rel_kids.push(k::span("field-hint sensitive-text", series));
+                                rel_kids.push(d::span_t("field-hint sensitive-text", series));
                             }
                             let mut note_kids = Vec::new();
                             if !conflict_trk.is_empty() {
-                                note_kids.push(k::span(
+                                note_kids.push(d::span_t(
                                     "badge danger sensitive-text",
-                                    format!("{conflict_trk} ({conflict_bkd})"),
+                                    crate::api::sbuf!(conflict_trk, " (", conflict_bkd, ")"),
                                 ));
                             }
-                            note_kids.push(k::span("field-hint sensitive-text", note));
+                            note_kids.push(d::span_t("field-hint sensitive-text", note));
 
                             let short_ih = short_hash_label(&ih);
-                            sk::tr_cells(vec![
-                                sk::td_v("", sk::el_s("stack", "gap:2px;", rel_kids)),
-                                hk::td_ex("mono", "", ih, vec![sk::sensitive(short_ih)]),
-                                sk::td_t(
+                            d::tr_cells(vec![
+                                d::td_v("", d::el("stack g-2", rel_kids)),
+                                d::td_ex("mono", ih, vec![d::sensitive(short_ih)]),
+                                d::td_t(
                                     "mono",
                                     match seeders {
-                                        Some(s) => format!("{sz} · {s} seeders"),
+                                        Some(s) => crate::api::sbuf!(sz, " · ", s, " seeders"),
                                         None => sz,
                                     },
                                 ),
-                                sk::td_v("", hk::badge_icon(d_tone, d_lbl, d_icon)),
-                                sk::td_v("", sk::el_s("stack", "gap:2px;", note_kids)),
+                                d::td_v("", d::badge_icon(d_tone, d_lbl, d_icon)),
+                                d::td_v("", d::el("stack g-2", note_kids)),
                             ])
                         })
                         .collect();
-                    hk::table_raw(
+                    d::table_wrap(
                         &[
                             "Release / Series",
                             "Infohash",
@@ -3430,27 +3438,27 @@ fn btn_sync_intel_tab(
                             "Disposition",
                             "Notes",
                         ],
-                        "max-height:var(--scroll-md);",
+                        "scroll-md",
                         rows,
                     )
                 };
 
-                k::div(
+                d::el(
                     "stack",
                     vec![
                         summary_badges,
                         hits_view,
-                        hk::raw_json(out, "Inspect raw cross-seed scan JSON"),
+                        d::raw_json(out, "Inspect raw cross-seed scan JSON"),
                     ],
                 )
             })),
         ],
     );
 
-    k::div(
+    d::el(
         "stack",
         vec![
-            k::div("card", vec![sync_card_head, account_summary, intel_panel]),
+            d::el("card", vec![sync_card_head, account_summary, intel_panel]),
             xseed_card,
         ],
     )
@@ -3508,12 +3516,20 @@ fn open_prune_confirm(
     };
 
     let hl_warn = if hardlink_cnt > 0 {
-        format!(
-            " Hardlink warning: {hardlink_cnt} of {cnt} selected transfer(s) report shared hardlinks (nlink > 1); {total_hl_prot} hardlink-protected transfer(s) in audit."
+        crate::api::sbuf!(
+            " Hardlink warning: ",
+            hardlink_cnt,
+            " of ",
+            cnt,
+            " selected transfer(s) report shared hardlinks (nlink > 1); ",
+            total_hl_prot,
+            " hardlink-protected transfer(s) in audit."
         )
     } else if total_hl_prot > 0 {
-        format!(
-            " Hardlink safety: 0 selected transfer(s) report shared links; {total_hl_prot} hardlink-protected transfer(s) remain untouched."
+        crate::api::fmt_wrap(
+            " Hardlink safety: 0 selected transfer(s) report shared links; ",
+            &(total_hl_prot),
+            " hardlink-protected transfer(s) remain untouched.",
         )
     } else {
         " Hardlink safety: shared library/cross-seed inodes (nlink > 1) are verified before unlinking.".to_string()
@@ -3521,16 +3537,26 @@ fn open_prune_confirm(
 
     app.danger_confirm.set(Some(DangerConfirmReq {
         title,
-        subtitle: format!("Targets: {cnt} selected transfer(s) · Policy: {policy_label}"),
-        blast_summary: format!(
-            "Scope: {cnt} approved transfer(s) with zero HnR obligations. Effective policy: {policy_desc}.{hl_warn}"
+        subtitle: crate::api::sbuf!(
+            "Targets: ",
+            cnt,
+            " selected transfer(s) · Policy: ",
+            policy_label
         ),
-        confirm_label: format!("Approve & Prune ({cnt})"),
+        blast_summary: crate::api::sbuf!(
+            "Scope: ",
+            cnt,
+            " approved transfer(s) with zero HnR obligations. Effective policy: ",
+            policy_desc,
+            ".",
+            hl_warn
+        ),
+        confirm_label: crate::api::fmt_wrap("Approve & Prune (", &(cnt), ")"),
         ack_label: None,
         endpoint: "/api/v1/guardian/prune".to_string(),
         method: "POST".to_string(),
         payload: json!({ "dry_run": false, "info_hashes": hashes, "delete_policy": pol }),
-        on_done_msg: format!("Approved {cnt} prune(s) executed"),
+        on_done_msg: crate::api::fmt_wrap("Approved ", &(cnt), " prune(s) executed"),
     }));
 }
 
@@ -3572,15 +3598,7 @@ fn humanize_token(raw: &str) -> String {
         .trim()
         .split(['_', '-'])
         .filter(|w| !w.is_empty())
-        .map(|w| {
-            let mut chars = w.chars();
-            match chars.next() {
-                Some(first) => {
-                    first.to_uppercase().collect::<String>() + &chars.as_str().to_ascii_lowercase()
-                }
-                None => String::new(),
-            }
-        })
+        .map(cap_first_lower_rest_ascii)
         .collect();
     if words.is_empty() {
         "—".to_string()
@@ -3655,15 +3673,15 @@ fn format_seed_hours(hours: f64) -> String {
         let d = total_h / 24;
         let h = total_h % 24;
         if h > 0 {
-            format!("{d}d {h}h")
+            crate::api::sbuf!(d, "d ", h, "h")
         } else {
-            format!("{d}d")
+            crate::api::fmt_suf(&(d), "d")
         }
     } else if hours >= 1.0 {
-        format!("{hours:.1}h")
+        crate::api::fmt_suf(&(fmt_fixed1(hours)), "h")
     } else {
         let mins = (hours * 60.0).round().max(1.0) as u64;
-        format!("{mins}m")
+        crate::api::fmt_suf(&(mins), "m")
     }
 }
 
@@ -3671,9 +3689,9 @@ fn format_disk_links(v: &Value) -> (bool, String) {
     let shared = i_field(v, &["shared_hardlinks"]).max(0);
     let nlink = i_field(v, &["nlink", "links"]).max(0);
     if shared > 0 {
-        (true, format!("{shared} (shared)"))
+        (true, crate::api::fmt_suf(&(shared), " (shared)"))
     } else if nlink > 1 {
-        (true, format!("{nlink} (shared)"))
+        (true, crate::api::fmt_suf(&(nlink), " (shared)"))
     } else {
         (false, "1 (unshared)".to_string())
     }
@@ -3685,7 +3703,7 @@ fn short_hash_label(hash: &str) -> String {
         "—".to_string()
     } else if t.chars().count() > 12 {
         let prefix: String = t.chars().take(12).collect();
-        format!("{prefix}...")
+        crate::api::fmt_suf(&(prefix), "...")
     } else {
         t.to_string()
     }
@@ -3696,13 +3714,16 @@ fn format_unix_ts(secs: i64) -> String {
         return "—".to_string();
     }
     let d = js_sys::Date::new(&JsValue::from_f64((secs as f64) * 1000.0));
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        d.get_full_year(),
-        d.get_month() + 1,
-        d.get_date(),
-        d.get_hours(),
-        d.get_minutes(),
+    crate::api::sbuf!(
+        crate::api::PadVal(&(d.get_full_year()), 4),
+        "-",
+        crate::api::PadVal(&(d.get_month() + 1), 2),
+        "-",
+        crate::api::PadVal(&(d.get_date()), 2),
+        " ",
+        crate::api::PadVal(&(d.get_hours()), 2),
+        ":",
+        crate::api::PadVal(&(d.get_minutes()), 2)
     )
 }
 
@@ -3725,16 +3746,16 @@ fn fmt_grouped_int(n: i64) -> String {
 fn time_cell(raw: &str) -> AnyView {
     let (rel, local, tip) = format_local_time_parts(raw);
     if (rel.is_empty() || rel == "—") && local.is_empty() {
-        return k::span("field-hint", "—".to_string());
+        return d::span_t("field-hint", "—".to_string());
     }
     let mut kids = Vec::new();
     if !rel.is_empty() {
-        kids.push(k::span("time-rel", rel));
+        kids.push(d::span_t("time-rel", rel));
     }
     if !local.is_empty() {
-        kids.push(k::span("time-local", local));
+        kids.push(d::span_t("time-local", local));
     }
-    div_title("time-cell", tip, kids)
+    d::el_title("time-cell", tip, kids)
 }
 
 fn count_all_rules(raw: &Value) -> usize {

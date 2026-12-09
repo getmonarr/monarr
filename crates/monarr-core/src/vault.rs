@@ -94,10 +94,31 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         verifies_live: true,
     },
     KnownSecretSpec {
-        key: "qbit.password",
+        key: "clients.qbittorrent.password",
         label: "qBittorrent WebUI Password",
-        description: "Password for the external whitelisted qBittorrent instance.",
-        setup_hint: "Used via `${secret:qbit.password}` or direct vault lookup.",
+        description: "Canonical Vault slot for the primary qBittorrent instance WebUI password.",
+        setup_hint: "Named instances use `clients.qbittorrent.<instance_id>.password`; legacy `qbit.password` remains supported as fallback.",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "qbit.password",
+        label: "qBittorrent WebUI Password (Legacy)",
+        description: "Legacy fallback password slot for the primary qBittorrent instance.",
+        setup_hint: "Prefer `clients.qbittorrent.password`; `qbit.password` remains supported for backwards compatibility.",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "clients.qbittorrent.api_key",
+        label: "qBittorrent WebUI API Key",
+        description: "Canonical Vault slot for the primary qBittorrent v5.2+ Bearer API key (`qbt_` + 28 alphanumeric chars).",
+        setup_hint: "Named instances use `clients.qbittorrent.<instance_id>.api_key`; legacy `qbit.api_key` remains supported as fallback.",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "qbit.api_key",
+        label: "qBittorrent WebUI API Key (Legacy)",
+        description: "Legacy fallback API key slot for the primary qBittorrent instance.",
+        setup_hint: "Prefer `clients.qbittorrent.api_key`; `qbit.api_key` remains supported for backwards compatibility.",
         verifies_live: true,
     },
     KnownSecretSpec {
@@ -296,15 +317,23 @@ impl SecretVault {
         }
     }
 
-    /// Generate an ephemeral in-memory vault key (fallback when persistent storage is unavailable).
-    pub fn ephemeral() -> Self {
+    /// Fallibly generate an ephemeral in-memory vault key using the system CSPRNG.
+    pub fn try_ephemeral() -> Result<Self> {
         let rng = SystemRandom::new();
         let mut raw = Zeroizing::new([0u8; 32]);
-        let _ = rng.fill(raw.as_mut());
-        Self {
+        rng.fill(raw.as_mut()).map_err(|_| {
+            MonarrError::Internal("system CSPRNG failure generating ephemeral vault key".into())
+        })?;
+        Ok(Self {
             master_key: raw,
             rng,
-        }
+        })
+    }
+
+    /// Generate an ephemeral in-memory vault key (panics rather than falling back to an
+    /// all-zero key if the OS CSPRNG fails).
+    pub fn ephemeral() -> Self {
+        Self::try_ephemeral().expect("system CSPRNG failure generating ephemeral vault key")
     }
 
     /// Load master 256-bit key from `MONARR_VAULT_KEY_FILE` (read-only secret file),
@@ -332,29 +361,101 @@ impl SecretVault {
         Self::load_or_init_at_path(&data_dir.join(VAULT_KEY_FILENAME))
     }
 
-    /// Load an existing master key from a read-only secret file without modifying its
+    /// Load an existing master key from a read-only regular file without modifying its
     /// filesystem permissions or creating missing parent directories.
+    /// Rejects symlinks (`O_NOFOLLOW`), non-regular files, and Unix group/other-accessible
+    /// modes (`mode & 0o077 != 0`) fail-closed.
     pub fn load_from_key_file(key_path: &Path) -> Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = fs::metadata(key_path) {
-                let mode = meta.permissions().mode() & 0o777;
-                if mode & 0o077 != 0 {
-                    tracing::warn!(
-                        path = %key_path.display(),
-                        mode = format_args!("{mode:03o}"),
-                        "vault key file is readable/writable by group or others; restrict permissions to 0400/0600"
-                    );
-                }
-            }
-        }
-        let raw_text = Zeroizing::new(fs::read_to_string(key_path).map_err(|e| {
+        let link_meta = fs::symlink_metadata(key_path).map_err(|e| {
             MonarrError::Config(format!(
-                "failed reading vault key file '{}': {e}",
+                "failed inspecting vault key file '{}': {e}",
                 key_path.display()
             ))
-        })?);
+        })?;
+        if link_meta.file_type().is_symlink() {
+            return Err(MonarrError::Config(format!(
+                "refusing symlink at vault key file '{}'",
+                key_path.display()
+            )));
+        }
+        if !link_meta.file_type().is_file() {
+            return Err(MonarrError::Config(format!(
+                "vault key file '{}' is not a regular file",
+                key_path.display()
+            )));
+        }
+        #[cfg(unix)]
+        let raw_text = {
+            use std::io::Read as _;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(key_path)
+                .map_err(|e| {
+                    MonarrError::Config(format!(
+                        "failed opening vault key file '{}': {e}",
+                        key_path.display()
+                    ))
+                })?;
+            let opened_meta = file.metadata().map_err(|e| {
+                MonarrError::Config(format!(
+                    "failed inspecting vault key file '{}': {e}",
+                    key_path.display()
+                ))
+            })?;
+            if !opened_meta.is_file() {
+                return Err(MonarrError::Config(format!(
+                    "vault key file '{}' is not a regular file",
+                    key_path.display()
+                )));
+            }
+            let mode = opened_meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(MonarrError::Config(format!(
+                    "vault key file '{}' has permissive mode {mode:03o}; restrict permissions to 0400 or 0600",
+                    key_path.display()
+                )));
+            }
+            let mut buf = Zeroizing::new(String::with_capacity(128));
+            file.read_to_string(&mut buf).map_err(|e| {
+                MonarrError::Config(format!(
+                    "failed reading vault key file '{}': {e}",
+                    key_path.display()
+                ))
+            })?;
+            buf
+        };
+        #[cfg(not(unix))]
+        let raw_text = {
+            use std::io::Read as _;
+            let mut file = fs::File::open(key_path).map_err(|e| {
+                MonarrError::Config(format!(
+                    "failed opening vault key file '{}': {e}",
+                    key_path.display()
+                ))
+            })?;
+            let opened_meta = file.metadata().map_err(|e| {
+                MonarrError::Config(format!(
+                    "failed inspecting vault key file '{}': {e}",
+                    key_path.display()
+                ))
+            })?;
+            if !opened_meta.is_file() {
+                return Err(MonarrError::Config(format!(
+                    "vault key file '{}' is not a regular file",
+                    key_path.display()
+                )));
+            }
+            let mut buf = Zeroizing::new(String::with_capacity(128));
+            file.read_to_string(&mut buf).map_err(|e| {
+                MonarrError::Config(format!(
+                    "failed reading vault key file '{}': {e}",
+                    key_path.display()
+                ))
+            })?;
+            buf
+        };
         let decoded = decode_master_key_material(raw_text.trim())?;
         Ok(Self::from_raw_key(*decoded))
     }
@@ -365,16 +466,95 @@ impl SecretVault {
             set_dir_owner_only(parent);
         }
 
-        if key_path.exists() {
-            let raw_text = fs::read_to_string(key_path).map_err(|e| {
-                MonarrError::Config(format!(
-                    "failed reading vault master key '{}': {e}",
+        match fs::symlink_metadata(key_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(MonarrError::Config(format!(
+                        "refusing symlink at vault master key '{}'",
+                        key_path.display()
+                    )));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(MonarrError::Config(format!(
+                        "vault master key '{}' is not a regular file",
+                        key_path.display()
+                    )));
+                }
+                #[cfg(unix)]
+                {
+                    use std::io::Read as _;
+                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                    let mut file = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                        .open(key_path)
+                        .map_err(|e| {
+                            MonarrError::Config(format!(
+                                "failed opening vault master key '{}': {e}",
+                                key_path.display()
+                            ))
+                        })?;
+                    let opened_meta = file.metadata().map_err(|e| {
+                        MonarrError::Config(format!(
+                            "failed inspecting vault master key '{}': {e}",
+                            key_path.display()
+                        ))
+                    })?;
+                    if !opened_meta.is_file() {
+                        return Err(MonarrError::Config(format!(
+                            "vault master key '{}' is not a regular file",
+                            key_path.display()
+                        )));
+                    }
+                    let mut raw_text = Zeroizing::new(String::with_capacity(128));
+                    file.read_to_string(&mut raw_text).map_err(|e| {
+                        MonarrError::Config(format!(
+                            "failed reading vault master key '{}': {e}",
+                            key_path.display()
+                        ))
+                    })?;
+                    let decoded = decode_master_key_material(raw_text.trim())?;
+                    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                    return Ok(Self::from_raw_key(*decoded));
+                }
+                #[cfg(not(unix))]
+                {
+                    let mut file = fs::File::open(key_path).map_err(|e| {
+                        MonarrError::Config(format!(
+                            "failed opening vault master key '{}': {e}",
+                            key_path.display()
+                        ))
+                    })?;
+                    let opened_meta = file.metadata().map_err(|e| {
+                        MonarrError::Config(format!(
+                            "failed inspecting vault master key '{}': {e}",
+                            key_path.display()
+                        ))
+                    })?;
+                    if !opened_meta.is_file() {
+                        return Err(MonarrError::Config(format!(
+                            "vault master key '{}' is not a regular file",
+                            key_path.display()
+                        )));
+                    }
+                    let mut raw_text = Zeroizing::new(String::with_capacity(128));
+                    std::io::Read::read_to_string(&mut file, &mut raw_text).map_err(|e| {
+                        MonarrError::Config(format!(
+                            "failed reading vault master key '{}': {e}",
+                            key_path.display()
+                        ))
+                    })?;
+                    let decoded = decode_master_key_material(raw_text.trim())?;
+                    return Ok(Self::from_raw_key(*decoded));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(MonarrError::Config(format!(
+                    "failed inspecting vault master key '{}': {e}",
                     key_path.display()
-                ))
-            })?;
-            let decoded = decode_master_key_material(raw_text.trim())?;
-            set_file_owner_only(key_path);
-            return Ok(Self::from_raw_key(*decoded));
+                )));
+            }
         }
 
         let rng = SystemRandom::new();
@@ -414,16 +594,16 @@ impl SecretVault {
             .map_err(|_| MonarrError::Internal("invalid AES-256-GCM master key".into()))?;
         let aead_key = LessSafeKey::new(unbound);
 
-        let mut in_out = plaintext.as_bytes().to_vec();
+        let mut in_out = Zeroizing::new(plaintext.as_bytes().to_vec());
         aead_key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce_bytes),
                 Aad::from(aad),
-                &mut in_out,
+                &mut *in_out,
             )
             .map_err(|_| MonarrError::Internal("AES-256-GCM seal failed".into()))?;
 
-        Ok((in_out, nonce_bytes))
+        Ok((std::mem::take(&mut *in_out), nonce_bytes))
     }
 
     /// Decrypt `ciphertext` (with appended GCM tag) under AES-256-GCM verifying AAD for `key_name`.
@@ -479,7 +659,7 @@ impl SecretVault {
 
     /// Deterministically derive a domain-separated 32-byte subkey from the vault master key
     /// via `HKDF-SHA256` with the supplied `info` label.
-    pub fn derive_subkey(&self, info: &[u8]) -> [u8; 32] {
+    pub fn derive_subkey(&self, info: &[u8]) -> Zeroizing<[u8; 32]> {
         struct Len32;
         impl ring::hkdf::KeyType for Len32 {
             fn len(&self) -> usize {
@@ -492,8 +672,8 @@ impl SecretVault {
         let okm = prk
             .expand(&info_slices, Len32)
             .expect("HKDF-SHA256 expand for 32 bytes is infallible");
-        let mut out = [0u8; 32];
-        okm.fill(&mut out)
+        let mut out = Zeroizing::new([0u8; 32]);
+        okm.fill(out.as_mut())
             .expect("HKDF-SHA256 fill for 32 bytes is infallible");
         out
     }
@@ -532,9 +712,15 @@ fn write_owner_only_file(path: &Path, data: &[u8]) -> Result<()> {
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(path)?;
         f.write_all(data)?;
         f.sync_all()?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
     #[cfg(not(unix))]
@@ -554,16 +740,6 @@ fn set_dir_owner_only(path: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-}
-
-fn set_file_owner_only(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -676,5 +852,73 @@ mod tests {
         assert_eq!(p1, p1_again);
         assert_ne!(p1, p1_other);
         assert_ne!(p1, p2);
+    }
+
+    #[test]
+    fn vault_load_or_init_rejects_symlink_and_derives_zeroizing_subkey() {
+        let dir = tempdir().unwrap();
+        let target_dir = tempdir().unwrap();
+        let real_key = target_dir.path().join("real.key");
+        let hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        fs::write(&real_key, hex_key).unwrap();
+
+        let subkey_holder = SecretVault::from_raw_key([0x55; 32]);
+        let derived: Zeroizing<[u8; 32]> = subkey_holder.derive_subkey(b"monarr-subkey-test-v1");
+        assert_eq!(derived.len(), 32);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let vault_symlink = dir.path().join(".vault.key");
+            symlink(&real_key, &vault_symlink).unwrap();
+            let err = SecretVault::load_or_init_at_path(&vault_symlink).unwrap_err();
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink rejection, got: {err}"
+            );
+
+            let dangling_dir = tempdir().unwrap();
+            let dangling_symlink = dangling_dir.path().join(".vault.key");
+            symlink(target_dir.path().join("does-not-exist"), &dangling_symlink).unwrap();
+            let err_dangling = SecretVault::load_or_init_at_path(&dangling_symlink).unwrap_err();
+            assert!(
+                err_dangling.to_string().contains("symlink"),
+                "expected dangling symlink rejection, got: {err_dangling}"
+            );
+
+            // load_from_key_file must fail closed on symlinks (O_NOFOLLOW) and on permissive
+            // group/other-readable modes (mode & 0o077 != 0).
+            let err_key_symlink = SecretVault::load_from_key_file(&vault_symlink).unwrap_err();
+            assert!(
+                err_key_symlink.to_string().contains("symlink"),
+                "expected symlink rejection from load_from_key_file, got: {err_key_symlink}"
+            );
+
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&real_key, fs::Permissions::from_mode(0o644)).unwrap();
+            let err_perm = SecretVault::load_from_key_file(&real_key).unwrap_err();
+            assert!(
+                err_perm.to_string().contains("permissive mode"),
+                "expected permissive mode rejection from load_from_key_file, got: {err_perm}"
+            );
+
+            fs::set_permissions(&real_key, fs::Permissions::from_mode(0o600)).unwrap();
+            let loaded = SecretVault::load_from_key_file(&real_key).unwrap();
+            let (ct, nonce) = loaded.seal("k8s.secret", "mounted").unwrap();
+            assert_eq!(
+                loaded
+                    .open("k8s.secret", &ct, &nonce)
+                    .unwrap()
+                    .expose_secret(),
+                "mounted"
+            );
+        }
+
+        let eph = SecretVault::try_ephemeral().unwrap();
+        let (ct, nonce) = eph.seal("eph.key", "ephemeral-secret").unwrap();
+        assert_eq!(
+            eph.open("eph.key", &ct, &nonce).unwrap().expose_secret(),
+            "ephemeral-secret"
+        );
     }
 }

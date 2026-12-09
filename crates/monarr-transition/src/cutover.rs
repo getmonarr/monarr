@@ -16,7 +16,7 @@ pub fn build_cutover_patch(discovery: &DiscoveryReport, req: &CutoverRequest) ->
 }
 
 /// Build a progressive, per-domain cutover patch aware of compiled binary feature flags
-/// (e.g. `nas-mediacenter` without `bt-native`).
+/// (e.g. `nas-mediacenter` without optional modules).
 pub fn build_cutover_patch_with_options(
     discovery: &DiscoveryReport,
     req: &CutoverRequest,
@@ -28,12 +28,7 @@ pub fn build_cutover_patch_with_options(
         req.domains.clone()
     };
 
-    let bt_native_compiled = opts.bt_native_compiled
-        && opts
-            .compiled_modules
-            .as_ref()
-            .is_none_or(|m| m.contains(&ModuleId::BtNative));
-    let default_backend = preferred_default_backend(discovery, bt_native_compiled);
+    let default_backend = preferred_default_backend(discovery);
 
     let mut patch = Map::new();
     let mut modules_obj = Map::new();
@@ -111,9 +106,7 @@ pub fn build_cutover_patch_with_options(
                 enable_modules.insert(ModuleId::Guardian);
                 modules_obj.insert(module_config_key(ModuleId::BtExternal).into(), json!(true));
                 modules_obj.insert(module_config_key(ModuleId::Guardian).into(), json!(true));
-                if !bt_native_compiled {
-                    clients_obj.insert("default_backend".into(), json!(default_backend));
-                }
+                clients_obj.insert("default_backend".into(), json!(default_backend));
                 let has_qbit_url = discovery
                     .apps
                     .iter()
@@ -178,12 +171,6 @@ pub fn build_cutover_patch_with_options(
                 if !routes.is_empty() {
                     clients_obj.insert("tracker_routes".into(), json!(routes));
                 }
-                if req.migrate_non_whitelist_transfers && !bt_native_compiled {
-                    warnings.push(
-                        "Non-whitelist transfer migration to native_bt skipped because 'bt-native' is not compiled in this build; external BitTorrent client remains active."
-                            .into(),
-                    );
-                }
             }
             CutoverDomain::CompatShims => {
                 if discovery
@@ -199,13 +186,6 @@ pub fn build_cutover_patch_with_options(
                     .any(|a| a.kind == UpstreamAppKind::Radarr)
                 {
                     web_obj.insert("enable_radarr_compat".into(), json!(true));
-                }
-                if discovery
-                    .apps
-                    .iter()
-                    .any(|a| a.kind == UpstreamAppKind::Qbittorrent)
-                {
-                    web_obj.insert("enable_qbit_compat".into(), json!(true));
                 }
             }
             CutoverDomain::Plex => {
@@ -241,9 +221,6 @@ pub fn build_cutover_patch_with_options(
                 false
             }
         });
-    } else if !bt_native_compiled && enable_modules.remove(&ModuleId::BtNative) {
-        modules_obj.remove(module_config_key(ModuleId::BtNative));
-        skipped_modules.push(ModuleId::BtNative);
     }
     if !skipped_modules.is_empty() {
         let names: Vec<&str> = skipped_modules.iter().map(ModuleId::as_str).collect();

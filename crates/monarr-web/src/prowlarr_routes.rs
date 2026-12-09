@@ -4,7 +4,7 @@
 use crate::{
     check_auth, err_status, json_control_result, json_err, monarr_err_response, WebAppState,
 };
-use axum::extract::{Extension, Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -13,6 +13,7 @@ use monarr_core::{redact_url_secrets, MediaKind, SearchQuery, SecretString};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 /// Lightweight in-memory store for Prowlarr v1 compat overlay resources
@@ -151,39 +152,7 @@ async fn api_indexers_reset_circuit(
 // Torznab XML Proxy
 // ---------------------------------------------------------------------------
 
-fn check_torznab_api_key(
-    st: &WebAppState,
-    headers: &HeaderMap,
-    query_apikey: Option<&str>,
-) -> bool {
-    let expected = st
-        .cfg
-        .torznab_api_key
-        .as_ref()
-        .filter(|s| !s.expose_secret().trim().is_empty())
-        .or_else(|| {
-            st.cfg
-                .auth_token
-                .as_ref()
-                .filter(|s| !s.expose_secret().trim().is_empty())
-        });
-    let Some(expected) = expected else {
-        return true;
-    };
-    if let Some(hdr) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-        if SecretString::new(hdr.trim().to_string()) == *expected {
-            return true;
-        }
-    }
-    if let Some(qk) = query_apikey {
-        if SecretString::new(qk.trim().to_string()) == *expected {
-            return true;
-        }
-    }
-    false
-}
-
-fn torznab_unauth_xml() -> Response {
+pub(crate) fn torznab_unauth_xml() -> Response {
     let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<error code=\"100\" description=\"Incorrect user credentials\"/>";
     (
         StatusCode::UNAUTHORIZED,
@@ -197,9 +166,20 @@ async fn torznab_dispatch(
     st: &WebAppState,
     indexer_id: Option<&str>,
     headers: &HeaderMap,
+    connect_info: Option<SocketAddr>,
+    gate_verified: bool,
     params: BTreeMap<String, String>,
 ) -> Response {
-    if !check_torznab_api_key(st, headers, params.get("apikey").map(String::as_str)) {
+    if !gate_verified
+        && !crate::validate_torznab_api_key(
+            &st.cfg,
+            &st.control,
+            headers,
+            params.get("apikey").map(String::as_str),
+            connect_info,
+        )
+        .await
+    {
         return torznab_unauth_xml();
     }
     match st.control.torznab_proxy_request(indexer_id, params).await {
@@ -252,19 +232,39 @@ async fn torznab_dispatch(
 
 async fn torznab_all_api(
     State(st): State<WebAppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    gate_verified: Option<Extension<crate::TorznabGateVerified>>,
     headers: HeaderMap,
     Query(params): Query<BTreeMap<String, String>>,
 ) -> Response {
-    torznab_dispatch(&st, Some("all"), &headers, params).await
+    torznab_dispatch(
+        &st,
+        Some("all"),
+        &headers,
+        connect_info.map(|Extension(ConnectInfo(sa))| sa),
+        gate_verified.is_some(),
+        params,
+    )
+    .await
 }
 
 async fn torznab_indexer_api(
     State(st): State<WebAppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    gate_verified: Option<Extension<crate::TorznabGateVerified>>,
     headers: HeaderMap,
     AxumPath(indexer_id): AxumPath<String>,
     Query(params): Query<BTreeMap<String, String>>,
 ) -> Response {
-    torznab_dispatch(&st, Some(&indexer_id), &headers, params).await
+    torznab_dispatch(
+        &st,
+        Some(&indexer_id),
+        &headers,
+        connect_info.map(|Extension(ConnectInfo(sa))| sa),
+        gate_verified.is_some(),
+        params,
+    )
+    .await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -275,11 +275,22 @@ struct TorznabDownloadQuery {
 
 async fn torznab_indexer_download(
     State(st): State<WebAppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    gate_verified: Option<Extension<crate::TorznabGateVerified>>,
     headers: HeaderMap,
     AxumPath(indexer_id): AxumPath<String>,
     Query(q): Query<TorznabDownloadQuery>,
 ) -> Response {
-    if !check_torznab_api_key(&st, &headers, q.apikey.as_deref()) {
+    if gate_verified.is_none()
+        && !crate::validate_torznab_api_key(
+            &st.cfg,
+            &st.control,
+            &headers,
+            q.apikey.as_deref(),
+            connect_info.map(|Extension(ConnectInfo(sa))| sa),
+        )
+        .await
+    {
         return torznab_unauth_xml();
     }
     let Some(token) = q.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {

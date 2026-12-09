@@ -226,10 +226,40 @@ pub struct CrossSeedEngine {
     btn_rpc: Arc<RwLock<Option<Arc<BtnJsonRpcClient>>>>,
     safety_eval: Arc<RwLock<Option<Arc<dyn TransferSafetyEvaluator>>>>,
     verify_sem: Arc<Semaphore>,
+    in_flight_hashes: Arc<std::sync::Mutex<HashSet<String>>>,
     pub(crate) rss_seen_lru: Arc<Mutex<BoundedDedupSet>>,
     status: Arc<RwLock<CrossSeedRuntimeStatus>>,
     search_trigger_tx: mpsc::Sender<CrossSeedSearchRequest>,
     search_trigger_rx: Arc<Mutex<mpsc::Receiver<CrossSeedSearchRequest>>>,
+}
+
+struct InFlightHashGuard {
+    in_flight: Arc<std::sync::Mutex<HashSet<String>>>,
+    hash: String,
+}
+
+impl InFlightHashGuard {
+    fn try_acquire(
+        in_flight: &Arc<std::sync::Mutex<HashSet<String>>>,
+        raw_hash: &str,
+    ) -> Option<Self> {
+        let hash = raw_hash.trim().to_ascii_lowercase();
+        let mut guard = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(hash.clone()) {
+            return None;
+        }
+        Some(Self {
+            in_flight: Arc::clone(in_flight),
+            hash,
+        })
+    }
+}
+
+impl Drop for InFlightHashGuard {
+    fn drop(&mut self) {
+        let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.hash);
+    }
 }
 
 impl CrossSeedEngine {
@@ -255,6 +285,7 @@ impl CrossSeedEngine {
             btn_rpc: Arc::new(RwLock::new(None)),
             safety_eval: Arc::new(RwLock::new(None)),
             verify_sem: Arc::new(Semaphore::new(permits)),
+            in_flight_hashes: Arc::new(std::sync::Mutex::new(HashSet::new())),
             rss_seen_lru: Arc::new(Mutex::new(BoundedDedupSet::default())),
             status: Arc::new(RwLock::new(CrossSeedRuntimeStatus::default())),
             search_trigger_tx: tx,
@@ -629,6 +660,31 @@ impl CrossSeedEngine {
         let total_files = meta.files.len();
         let is_strict_tracker = is_strict_whitelist_tracker_domain(&tracker);
 
+        let _in_flight_guard =
+            match InFlightHashGuard::try_acquire(&self.in_flight_hashes, &meta.info_hash_v1_hex) {
+                Some(guard) => guard,
+                None => {
+                    return Ok(CrossSeedMatchReport {
+                        candidate_info_hash: meta.info_hash_v1_hex,
+                        candidate_name: meta.name,
+                        tracker_domain: tracker,
+                        matched_files: 0,
+                        total_files,
+                        partial_match: false,
+                        missing_bytes: 0,
+                        matched_bytes: 0,
+                        skipped_files: 0,
+                        match_mode: cfg.match_mode,
+                        link_type: cfg.link_type,
+                        piece_verified: false,
+                        injected: false,
+                        link_root: None,
+                        reason: "skipping: infohash already in-flight from concurrent trigger"
+                            .into(),
+                    });
+                }
+            };
+
         // Guard against duplicate cross-seed injection / pre-2023 collision without separate client.
         let mut collision_separate_backend: Option<String> = None;
         if let Ok(Some(existing)) = self.transfers.get_transfer(&meta.info_hash_v1_hex).await {
@@ -962,6 +1018,78 @@ impl CrossSeedEngine {
             return Ok(rep);
         }
 
+        let preferred_backend_name =
+            collision_separate_backend.or_else(|| cfg.separate_client_backend_name.clone());
+
+        let remote_save_path = self
+            .transfers
+            .translate_local_to_remote_for_instance(preferred_backend_name.as_deref(), &link_root)
+            .await?;
+
+        // Pre-flight disk-space check when missing bytes would need to be downloaded (partial match):
+        // prefer qBittorrent `app/getFreeSpaceAtPath` (`>= 2.15.2`, v5.3.0+) for the target save path,
+        // falling back cleanly to cached `sync/maindata` `free_space_on_disk`.
+        let target_qbit = self
+            .transfers
+            .qbit_backend(preferred_backend_name.as_deref())
+            .await
+            .ok();
+        if plan.missing_bytes > 0 {
+            if let Some(ref qb) = target_qbit {
+                let remote_str = remote_save_path.to_string_lossy();
+                let probed_free = if qb
+                    .ensure_capabilities()
+                    .await
+                    .is_ok_and(|c| c.supports_get_free_space_at_path)
+                {
+                    qb.get_free_space_at_path(&remote_str).await.ok()
+                } else {
+                    None
+                };
+                let free_bytes = match probed_free {
+                    Some(b) => Some(b),
+                    None => {
+                        let freshness = qb.sync_freshness().await;
+                        if freshness.last_sync_at.is_some() {
+                            Some(qb.cached_server_state().await.free_space_on_disk)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(free) = free_bytes {
+                    if free < plan.missing_bytes {
+                        let reason = format!(
+                            "skipped: qBittorrent instance '{}' has {} bytes free at '{}', below {} missing bytes required",
+                            qb.instance_id(),
+                            free,
+                            remote_str,
+                            plan.missing_bytes
+                        );
+                        let rep = CrossSeedMatchReport {
+                            candidate_info_hash: meta.info_hash_v1_hex,
+                            candidate_name: meta.name,
+                            tracker_domain: tracker,
+                            matched_files: plan.matched_files,
+                            total_files,
+                            partial_match: is_partial,
+                            missing_bytes: plan.missing_bytes,
+                            matched_bytes: plan.matched_bytes,
+                            skipped_files: plan.skipped_indices.len(),
+                            match_mode: cfg.match_mode,
+                            link_type: cfg.link_type,
+                            piece_verified,
+                            injected: false,
+                            link_root: Some(link_root),
+                            reason,
+                        };
+                        self.record_outcome(&rep, trigger_source).await;
+                        return Ok(rep);
+                    }
+                }
+            }
+        }
+
         // Strict fail-closed link inside spawn_blocking (zero silent copy, atomic rollback on error).
         let target_paths = meta.resolved_file_paths(&link_root);
         let link_root_c = link_root.clone();
@@ -1005,29 +1133,42 @@ impl CrossSeedEngine {
         } else {
             None
         };
-        let preferred_backend_name =
-            collision_separate_backend.or_else(|| cfg.separate_client_backend_name.clone());
 
-        if let Err(err) = self
-            .transfers
-            .add_transfer(AddTransferRequest {
-                source: TransferSource::TorrentBytes(torrent_bytes.to_vec()),
-                save_path: Some(link_root.clone()),
-                category: Some(category),
-                tags,
-                paused: inject_paused,
-                skip_hash_check,
-                preferred_backend: None,
-                tracker_hint: Some(tracker.clone()),
-                auto_tmm: Some(false),
-                content_layout: Some(TransferContentLayout::Original),
-                preferred_backend_name,
-                initial_file_priorities,
-                ratio_limit: None,
-                seeding_time_limit_mins: None,
-            })
-            .await
-        {
+        let mut add_req =
+            AddTransferRequest::from_source(TransferSource::TorrentBytes(torrent_bytes.to_vec()));
+        add_req.save_path = Some(remote_save_path);
+        add_req.category = Some(category);
+        add_req.tags = tags;
+        add_req.paused = inject_paused;
+        add_req.skip_hash_check = skip_hash_check;
+        add_req.tracker_hint = Some(tracker.clone());
+        add_req.auto_tmm = Some(false);
+        add_req.content_layout = Some(TransferContentLayout::Original);
+        add_req.instance_id = preferred_backend_name.clone();
+        add_req.preferred_backend_name = preferred_backend_name;
+        add_req.initial_file_priorities = initial_file_priorities;
+
+        let add_res = if let Some(ref qb) = target_qbit {
+            if qb
+                .ensure_capabilities()
+                .await
+                .is_ok_and(|c| c.requires_share_limits_mode)
+            {
+                qb.add_transfer_with_options(
+                    add_req,
+                    monarr_core::QbitAddOptions {
+                        share_limits_mode: Some("Default".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+            } else {
+                self.transfers.add_transfer(add_req).await
+            }
+        } else {
+            self.transfers.add_transfer(add_req).await
+        };
+        if let Err(err) = add_res {
             for p in created_links.iter().rev() {
                 let _ = std::fs::remove_file(p);
             }
@@ -1159,6 +1300,7 @@ impl CrossSeedEngine {
             reason,
         };
         self.record_outcome(&rep, trigger_source).await;
+        drop(_in_flight_guard);
         Ok(rep)
     }
 
@@ -1221,8 +1363,24 @@ impl Module for CrossSeedEngine {
                         Ok(MonarrEvent::TransferCompleted { info_hash, name, save_path, .. }) => {
                             let cfg = self.config_snapshot().await;
                             if cfg.enabled_on_complete {
-                                debug!(hash = %info_hash, path = %save_path.display(), "indexing completed transfer for cross-seed");
-                                let _ = self.storage.scan_root(&save_path, true).await;
+                                let instance_id = self
+                                    .transfers
+                                    .get_transfer(&info_hash)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .map(|t| t.instance_id)
+                                    .filter(|s| !s.is_empty());
+                                let local_save_path = self
+                                    .transfers
+                                    .translate_remote_to_local_for_instance(
+                                        instance_id.as_deref(),
+                                        &save_path,
+                                    )
+                                    .await
+                                    .unwrap_or_else(|_| save_path.clone());
+                                debug!(hash = %info_hash, path = %local_save_path.display(), "indexing completed transfer for cross-seed");
+                                let _ = self.storage.scan_root(&local_save_path, true).await;
                                 let ih = info_hash.trim().to_ascii_lowercase();
                                 if !ih.is_empty() {
                                     let _ = store::upsert_crossseed_search_state(
@@ -1231,7 +1389,7 @@ impl Module for CrossSeedEngine {
                                             subject_key: format!("tx:{ih}"),
                                             subject_kind: "transfer".into(),
                                             display_name: name,
-                                            source_path: save_path.to_string_lossy().to_string(),
+                                            source_path: local_save_path.to_string_lossy().to_string(),
                                             source_tracker: None,
                                             size_bytes: 0,
                                             first_seen_at: Utc::now(),
@@ -1427,8 +1585,7 @@ fn verify_v2_piece_layers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use monarr_bt::NativeBtEngine;
-    use monarr_core::config::{BtNativeConfig, ExternalClientsConfig};
+    use monarr_core::config::ExternalClientsConfig;
     use monarr_core::irc_locator::ResolvedDownloadSpec;
     use monarr_core::{
         DeletePolicy, IndexerSearchIntent, ReleaseCandidate, ResolvedTorrentBytes, SearchQuery,
@@ -1441,6 +1598,117 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
+
+    #[derive(Default)]
+    struct InMemoryQbitBackend {
+        transfers: Mutex<Vec<TransferInfo>>,
+    }
+
+    impl InMemoryQbitBackend {
+        fn new() -> Self {
+            Self::default()
+        }
+    }
+
+    #[async_trait]
+    impl TransferBackend for InMemoryQbitBackend {
+        fn kind(&self) -> TransferBackendKind {
+            TransferBackendKind::Qbittorrent
+        }
+
+        fn name(&self) -> &str {
+            "in_memory_qbit"
+        }
+
+        async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+            Ok(self.transfers.lock().await.clone())
+        }
+
+        async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+            let needle = info_hash.trim().to_ascii_lowercase();
+            Ok(self
+                .transfers
+                .lock()
+                .await
+                .iter()
+                .find(|t| t.info_hash.eq_ignore_ascii_case(&needle))
+                .cloned())
+        }
+
+        async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
+            let (hash, name, total_bytes, is_private) = match &req.source {
+                TransferSource::TorrentBytes(raw) => {
+                    let meta = TorrentMetainfo::from_bytes(raw)?;
+                    let total: u64 = meta.files.iter().map(|f| f.length).sum();
+                    (meta.info_hash_v1_hex, meta.name, total, meta.is_private)
+                }
+                TransferSource::Magnet(uri) => (uri.clone(), uri.clone(), 0, false),
+                _ => ("0".repeat(40), "transfer".into(), 0, false),
+            };
+            let state = if req.paused {
+                TransferState::Paused
+            } else {
+                TransferState::Seeding
+            };
+            let info = TransferInfo {
+                id: hash.clone(),
+                info_hash: hash,
+                name,
+                backend: TransferBackendKind::Qbittorrent,
+                state,
+                is_private,
+                tracker_domain: req.tracker_hint,
+                category: req.category,
+                tags: req.tags,
+                save_path: req.save_path.unwrap_or_default(),
+                total_bytes,
+                downloaded_bytes: total_bytes,
+                progress: 1.0,
+                added_at: Utc::now(),
+                ..TransferInfo::default()
+            };
+            let mut guard = self.transfers.lock().await;
+            guard.retain(|t| !t.info_hash.eq_ignore_ascii_case(&info.info_hash));
+            guard.push(info.clone());
+            Ok(info)
+        }
+
+        async fn control_transfer(
+            &self,
+            info_hash: &str,
+            action: TransferAction,
+            _delete_policy: DeletePolicy,
+        ) -> Result<()> {
+            let mut guard = self.transfers.lock().await;
+            match action {
+                TransferAction::Remove => {
+                    guard.retain(|t| !t.info_hash.eq_ignore_ascii_case(info_hash));
+                }
+                TransferAction::Pause => {
+                    if let Some(t) = guard
+                        .iter_mut()
+                        .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                    {
+                        t.state = TransferState::Paused;
+                    }
+                }
+                TransferAction::Resume => {
+                    if let Some(t) = guard
+                        .iter_mut()
+                        .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                    {
+                        t.state = TransferState::Seeding;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        async fn health_check(&self) -> Result<()> {
+            Ok(())
+        }
+    }
 
     fn make_single_file_torrent(
         name: &str,
@@ -1561,21 +1829,10 @@ mod tests {
         root.insert(b"info".to_vec(), BencodeValue::Dict(info));
         let candidate_bytes = BencodeValue::Dict(root).encode();
 
-        let bt = NativeBtEngine::new(
-            BtNativeConfig {
-                download_dir: dir.path().join("bt-dl"),
-                resume_dir: dir.path().join("bt-resume"),
-                announce_timeout_secs: 1,
-                ..Default::default()
-            },
-            db.clone(),
-            storage.clone(),
-            events.clone(),
-        )
-        .unwrap();
-
         let router = TransferRouter::new(ExternalClientsConfig::default());
-        router.register_backend(Arc::new(bt)).await;
+        router
+            .register_backend(Arc::new(InMemoryQbitBackend::new()))
+            .await;
 
         let xseed = CrossSeedEngine::new(
             CrossSeedConfig {
@@ -1635,21 +1892,10 @@ mod tests {
             "http://127.0.0.1:9/announce",
         );
 
-        let bt = NativeBtEngine::new(
-            BtNativeConfig {
-                download_dir: dir.path().join("bt-dl"),
-                resume_dir: dir.path().join("bt-resume"),
-                announce_timeout_secs: 1,
-                ..Default::default()
-            },
-            db.clone(),
-            storage.clone(),
-            events.clone(),
-        )
-        .unwrap();
-
         let router = TransferRouter::new(ExternalClientsConfig::default());
-        router.register_backend(Arc::new(bt)).await;
+        router
+            .register_backend(Arc::new(InMemoryQbitBackend::new()))
+            .await;
 
         let strict = CrossSeedEngine::new(
             CrossSeedConfig {
@@ -1735,20 +1981,10 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let bt = NativeBtEngine::new(
-            BtNativeConfig {
-                download_dir: dir.path().join("bt-dl"),
-                resume_dir: dir.path().join("bt-resume"),
-                announce_timeout_secs: 1,
-                ..Default::default()
-            },
-            db.clone(),
-            storage.clone(),
-            events.clone(),
-        )
-        .unwrap();
         let router = TransferRouter::new(ExternalClientsConfig::default());
-        router.register_backend(Arc::new(bt)).await;
+        router
+            .register_backend(Arc::new(InMemoryQbitBackend::new()))
+            .await;
 
         let xseed = CrossSeedEngine::new(
             CrossSeedConfig {
@@ -1886,6 +2122,7 @@ mod tests {
             seeding_time_limit_mins: None,
             inactive_seeding_time_limit_mins: None,
             client_state: None,
+            ..TransferInfo::default()
         };
         let mut hnr_ep = satisfied_ep.clone();
         hnr_ep.info_hash = "ep2".into();
@@ -2078,6 +2315,7 @@ mod tests {
             seeding_time_limit_mins: None,
             inactive_seeding_time_limit_mins: None,
             client_state: None,
+            ..TransferInfo::default()
         };
         let router = TransferRouter::new(ExternalClientsConfig::default());
         router
@@ -2306,20 +2544,10 @@ mod tests {
             "http://127.0.0.1:9/announce",
         );
 
-        let bt = NativeBtEngine::new(
-            BtNativeConfig {
-                download_dir: dir.path().join("bt-dl"),
-                resume_dir: dir.path().join("bt-resume"),
-                announce_timeout_secs: 1,
-                ..Default::default()
-            },
-            db.clone(),
-            storage.clone(),
-            events.clone(),
-        )
-        .unwrap();
         let router = TransferRouter::new(ExternalClientsConfig::default());
-        router.register_backend(Arc::new(bt)).await;
+        router
+            .register_backend(Arc::new(InMemoryQbitBackend::new()))
+            .await;
 
         let xseed = CrossSeedEngine::new(
             CrossSeedConfig {
@@ -2415,6 +2643,7 @@ mod tests {
                     seeding_time_limit_mins: None,
                     inactive_seeding_time_limit_mins: None,
                     client_state: None,
+                    ..TransferInfo::default()
                 })
             }
             async fn control_transfer(
@@ -2726,24 +2955,13 @@ mod tests {
             }
         }
 
-        let bt = NativeBtEngine::new(
-            BtNativeConfig {
-                download_dir: dir.path().join("bt-dl"),
-                resume_dir: dir.path().join("bt-resume"),
-                announce_timeout_secs: 1,
-                ..Default::default()
-            },
-            db.clone(),
-            storage.clone(),
-            events.clone(),
-        )
-        .unwrap();
         let router = TransferRouter::new(ExternalClientsConfig {
-            default_backend: TransferBackendKind::NativeBt,
+            default_backend: TransferBackendKind::Qbittorrent,
             ..Default::default()
         });
-        router.set_approved_native_trackers(vec!["landof.tv".into()]);
-        router.register_backend(Arc::new(bt)).await;
+        router
+            .register_backend(Arc::new(InMemoryQbitBackend::new()))
+            .await;
 
         let calls = Arc::new(AtomicUsize::new(0));
         let engine = CrossSeedEngine::new(
@@ -2881,6 +3099,7 @@ mod tests {
             seeding_time_limit_mins: None,
             inactive_seeding_time_limit_mins: None,
             client_state: None,
+            ..TransferInfo::default()
         };
         let mut ep2 = ep1.clone();
         ep2.id = "ep2_hash".into();
@@ -3082,20 +3301,10 @@ mod tests {
         }
 
         // Register a completed transfer from tracker-a.example.
-        let bt = NativeBtEngine::new(
-            BtNativeConfig {
-                download_dir: dir.path().join("bt-dl"),
-                resume_dir: dir.path().join("bt-resume"),
-                announce_timeout_secs: 1,
-                ..Default::default()
-            },
-            db.clone(),
-            storage.clone(),
-            events.clone(),
-        )
-        .unwrap();
         let router = TransferRouter::new(ExternalClientsConfig::default());
-        router.register_backend(Arc::new(bt)).await;
+        router
+            .register_backend(Arc::new(InMemoryQbitBackend::new()))
+            .await;
 
         // Seed search_state directly with a tracker-a transfer target + stale/recent targets.
         let now = Utc::now();
@@ -3528,5 +3737,166 @@ mod tests {
         .unwrap();
         assert!(!ann_rep.injected);
         assert!(ann_rep.reason.contains("pre-fetch skip"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_announce_and_rss_same_infohash_dedupes_in_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct BlockingBackend {
+            add_calls: Arc<AtomicUsize>,
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl TransferBackend for BlockingBackend {
+            fn kind(&self) -> monarr_core::TransferBackendKind {
+                monarr_core::TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "blocking-qbit"
+            }
+            async fn list_transfers(&self) -> Result<Vec<monarr_core::TransferInfo>> {
+                Ok(Vec::new())
+            }
+            async fn get_transfer(
+                &self,
+                _info_hash: &str,
+            ) -> Result<Option<monarr_core::TransferInfo>> {
+                Ok(None)
+            }
+            async fn add_transfer(
+                &self,
+                req: AddTransferRequest,
+            ) -> Result<monarr_core::TransferInfo> {
+                self.add_calls.fetch_add(1, Ordering::SeqCst);
+                self.started.notify_one();
+                self.release.notified().await;
+                let hash = match req.source {
+                    TransferSource::TorrentBytes(raw) => {
+                        TorrentMetainfo::from_bytes(&raw)?.info_hash_v1_hex
+                    }
+                    _ => "0000".into(),
+                };
+                Ok(monarr_core::TransferInfo {
+                    id: hash.clone(),
+                    info_hash: hash,
+                    name: "InFlight.Movie.2025".into(),
+                    backend: monarr_core::TransferBackendKind::Qbittorrent,
+                    state: monarr_core::TransferState::Paused,
+                    is_private: true,
+                    tracker_domain: req.tracker_hint,
+                    tracker_status: None,
+                    category: req.category,
+                    tags: req.tags,
+                    save_path: req.save_path.unwrap_or_default(),
+                    total_bytes: 0,
+                    downloaded_bytes: 0,
+                    uploaded_bytes: 0,
+                    download_rate_bps: 0,
+                    upload_rate_bps: 0,
+                    progress: 0.0,
+                    ratio: 0.0,
+                    seed_time_secs: 0,
+                    added_at: Utc::now(),
+                    completed_at: None,
+                    files: vec![],
+                    last_activity_at: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
+                    inactive_seeding_time_limit_mins: None,
+                    client_state: None,
+                    ..monarr_core::TransferInfo::default()
+                })
+            }
+            async fn control_transfer(
+                &self,
+                _info_hash: &str,
+                _action: monarr_core::TransferAction,
+                _delete_policy: monarr_core::DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let payload = vec![0x5Au8; 32_768];
+        let movie_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&movie_dir).unwrap();
+        std::fs::write(movie_dir.join("Concurrent.Movie.2025.mkv"), &payload).unwrap();
+        storage.scan_root(&movie_dir, true).await.unwrap();
+
+        let torrent_bytes = make_single_file_torrent(
+            "Concurrent.Movie.2025.mkv",
+            &payload,
+            16_384,
+            "https://tracker-x.example/announce",
+        );
+
+        let add_calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let router = TransferRouter::new(monarr_core::config::ExternalClientsConfig {
+            default_backend: monarr_core::TransferBackendKind::Qbittorrent,
+            ..Default::default()
+        });
+        router
+            .register_backend(Arc::new(BlockingBackend {
+                add_calls: Arc::clone(&add_calls),
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }))
+            .await;
+
+        let engine = CrossSeedEngine::new(
+            CrossSeedConfig {
+                link_dir: dir.path().join("xseed"),
+                dry_run: false,
+                ..Default::default()
+            },
+            db,
+            storage,
+            router,
+            events,
+        );
+
+        let bytes_a = torrent_bytes.clone();
+        let bytes_b = torrent_bytes.clone();
+        let eng_a = &engine;
+        let eng_b = &engine;
+
+        let (res_a, res_b) = tokio::join!(
+            eng_a.try_match_and_inject_with_source(&bytes_a, false, TriggerSource::Announce),
+            async {
+                started.notified().await;
+                let r = eng_b
+                    .try_match_and_inject_with_source(&bytes_b, false, TriggerSource::Rss)
+                    .await;
+                release.notify_waiters();
+                r
+            }
+        );
+
+        let rep_a = res_a.unwrap();
+        let rep_b = res_b.unwrap();
+        assert!(rep_a.injected, "first trigger should inject: {rep_a:?}");
+        assert!(!rep_b.injected, "concurrent duplicate must not inject");
+        assert!(
+            rep_b.reason.contains("in-flight"),
+            "unexpected reason: {rep_b:?}"
+        );
+        assert_eq!(add_calls.load(Ordering::SeqCst), 1);
+
+        // RAII guard must have removed the hash upon completion.
+        assert!(engine.in_flight_hashes.lock().unwrap().is_empty());
     }
 }

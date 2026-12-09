@@ -165,6 +165,8 @@ pub struct MediaManager {
     /// `[storage].media_roots`: library roots the operator configured outside
     /// `[media]`. They bound compat writes and deletes but are not boot-scanned.
     storage_media_roots: Arc<std::sync::RwLock<Vec<PathBuf>>>,
+    /// `[storage].download_roots`: configured download roots permitted as atomic import sources.
+    storage_download_roots: Arc<std::sync::RwLock<Vec<PathBuf>>>,
     arr_sources: Arc<std::sync::RwLock<Vec<ArrSourceConfig>>>,
     boot_discovered: Arc<AtomicBool>,
     shared_runtime: Arc<tokio::sync::Mutex<MediaSharedRuntime>>,
@@ -222,12 +224,9 @@ impl MediaManager {
         transfers: TransferRouter,
         events: EventBus,
     ) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20))
-            .user_agent("Monarr/0.1.0")
-            .build()
-            .unwrap_or_default();
+        let http = monarr_kernel::HttpClientPool::shared()
+            .no_redirect_ssrf()
+            .clone();
         let tmdb_init = cfg.tmdb_api_key.clone();
         Self {
             cfg: Arc::new(std::sync::RwLock::new(cfg)),
@@ -235,6 +234,7 @@ impl MediaManager {
             import_mode,
             discovery_roots,
             storage_media_roots: Arc::new(std::sync::RwLock::new(Vec::new())),
+            storage_download_roots: Arc::new(std::sync::RwLock::new(Vec::new())),
             arr_sources: Arc::new(std::sync::RwLock::new(arr_sources)),
             boot_discovered: Arc::new(AtomicBool::new(false)),
             shared_runtime: Arc::new(tokio::sync::Mutex::new(MediaSharedRuntime::default())),
@@ -321,14 +321,134 @@ impl MediaManager {
         *self
             .storage_media_roots
             .write()
-            .expect("storage_media_roots write") = roots;
+            .unwrap_or_else(|e| e.into_inner()) = roots;
     }
 
     pub(crate) fn storage_media_roots(&self) -> Vec<PathBuf> {
         self.storage_media_roots
             .read()
-            .expect("storage_media_roots read")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn set_storage_download_roots(&self, roots: Vec<PathBuf>) {
+        *self
+            .storage_download_roots
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = roots;
+    }
+
+    pub(crate) fn storage_download_roots(&self) -> Vec<PathBuf> {
+        self.storage_download_roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn admission_controller(&self) -> Option<SharedAdmissionController> {
+        self.admission
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Probe MediaInfo using `MediaManager`'s configured `SharedAdmissionController`.
+    pub(crate) async fn probe_mediainfo_with_manager_admission(
+        &self,
+        source_path: &Path,
+    ) -> Result<MediaInfoSummary> {
+        let ffprobe_bin = self.media_cfg().ffprobe_bin;
+        let admission = self.admission_controller();
+        crate::tv_automation::probe_mediainfo_file(source_path, &ffprobe_bin, admission.as_ref())
+            .await
+    }
+
+    /// Execute an atomic storage import, strictly confining source and destination paths
+    /// via `StorageEngine::import_file_under_roots` whenever download roots are configured,
+    /// while preserving clean fallback when unit tests omit root configuration.
+    pub(crate) fn tmdb_http_client_for(&self, base_url: Option<&str>) -> reqwest::Client {
+        let trimmed = base_url.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(u) = trimmed {
+            if monarr_kernel::validate_http_url_with_policy(
+                u,
+                monarr_core::IpScopePolicy::PublicOnly,
+            )
+            .is_err()
+                && monarr_kernel::validate_http_url_with_policy(
+                    u,
+                    monarr_core::IpScopePolicy::AllowPrivateButBlockMetadata,
+                )
+                .is_ok()
+            {
+                return monarr_kernel::HttpClientPool::shared()
+                    .no_redirect_lan_safe()
+                    .clone();
+            }
+        }
+        self.http.clone()
+    }
+
+    pub(crate) async fn insert_media_file_or_rollback(
+        &self,
+        entry: &MediaFileEntry,
+        dest_existed_before: bool,
+    ) -> Result<String> {
+        match self.db.insert_media_file(entry).await {
+            Ok(id) => Ok(id),
+            Err(err) => {
+                if !dest_existed_before {
+                    if let Err(rm_err) = tokio::fs::remove_file(&entry.path).await {
+                        if rm_err.kind() != std::io::ErrorKind::NotFound {
+                            warn!(
+                                path = %entry.path.display(),
+                                db_error = %err,
+                                unlink_error = %rm_err,
+                                "failed to unlink newly imported file after DB insert failure"
+                            );
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) async fn import_file_confined(
+        &self,
+        kind: MediaKind,
+        source_path: &Path,
+        dest_path: &Path,
+        source_info_hash: Option<String>,
+    ) -> Result<monarr_storage::ImportOutcome> {
+        let download_roots = self.storage_download_roots();
+        let media_roots = self.configured_media_roots(kind);
+        if !download_roots.is_empty() && !media_roots.is_empty() {
+            return self
+                .storage
+                .import_file_under_roots(
+                    source_path,
+                    dest_path,
+                    self.import_mode,
+                    source_info_hash,
+                    monarr_storage::ImportRootPolicy {
+                        allowed_source_roots: &download_roots,
+                        allowed_dest_roots: &media_roots,
+                        sync_parent_dir: true,
+                    },
+                )
+                .await;
+        }
+        if !self.storage_media_roots().is_empty() {
+            let dst = dest_path.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                ensure_path_within_roots_sync(&dst, &media_roots, "dest")
+            })
+            .await
+            .map_err(|e| MonarrError::Internal(format!("dest validation task failed: {e}")))??;
+        }
+        self.storage
+            .import_file(source_path, dest_path, self.import_mode, source_info_hash)
+            .await
     }
 
     pub fn set_arr_sources(&self, sources: Vec<ArrSourceConfig>) {
@@ -375,25 +495,8 @@ impl MediaManager {
         let item_cand = item_path.to_path_buf();
 
         tokio::task::spawn_blocking(move || {
-            let norm_roots: Vec<PathBuf> = configured_roots
-                .iter()
-                .map(|r| resolve_path_for_containment(r))
-                .collect();
-            let norm_root_cand = resolve_path_for_containment(&root_cand);
-            let norm_item_cand = resolve_path_for_containment(&item_cand);
-
-            if !norm_roots.iter().any(|r| norm_root_cand.starts_with(r)) {
-                return Err(MonarrError::Policy(format!(
-                    "rootFolderPath '{}' is outside configured media roots",
-                    root_cand.display()
-                )));
-            }
-            if !norm_roots.iter().any(|r| norm_item_cand.starts_with(r)) {
-                return Err(MonarrError::Policy(format!(
-                    "path '{}' is outside configured media roots",
-                    item_cand.display()
-                )));
-            }
+            ensure_path_within_roots_sync(&root_cand, &configured_roots, "rootFolderPath")?;
+            ensure_path_within_roots_sync(&item_cand, &configured_roots, "path")?;
             Ok(())
         })
         .await
@@ -696,25 +799,11 @@ impl MediaManager {
             }
         };
 
-        let info = self
-            .transfers
-            .add_transfer(AddTransferRequest {
-                source,
-                save_path: None,
-                category,
-                tags: vec![effective_indexer_id.clone()],
-                paused: false,
-                skip_hash_check: false,
-                preferred_backend: None,
-                tracker_hint,
-                auto_tmm: None,
-                content_layout: None,
-                preferred_backend_name: None,
-                initial_file_priorities: None,
-                ratio_limit: None,
-                seeding_time_limit_mins: None,
-            })
-            .await?;
+        let mut add_req = AddTransferRequest::from_source(source);
+        add_req.category = category;
+        add_req.tags = vec![effective_indexer_id.clone()];
+        add_req.tracker_hint = tracker_hint;
+        let info = self.transfers.add_transfer(add_req).await?;
 
         if !effective_indexer_id.trim().is_empty() {
             let _ = self.indexers.record_grab(&effective_indexer_id).await;
@@ -805,12 +894,10 @@ impl MediaManager {
 
         let mediainfo = match mediainfo_override {
             Some(mi) => Some(mi),
-            None if matches!(item.kind, MediaKind::Tv | MediaKind::Movie) => {
-                let ffprobe_bin = self.media_cfg().ffprobe_bin;
-                crate::tv_automation::probe_mediainfo_file(source_path, &ffprobe_bin, None)
-                    .await
-                    .ok()
-            }
+            None if matches!(item.kind, MediaKind::Tv | MediaKind::Movie) => self
+                .probe_mediainfo_with_manager_admission(source_path)
+                .await
+                .ok(),
             None => None,
         };
         let mi_tokens = mediainfo.as_ref().map(MediaInfoTokens::from_summary);
@@ -988,31 +1075,26 @@ impl MediaManager {
             }
         };
 
+        let dest_existed_before = tokio::fs::try_exists(&dest_path).await.unwrap_or(true);
         let outcome = self
-            .storage
-            .import_file(
-                source_path,
-                &dest_path,
-                self.import_mode,
-                source_info_hash.clone(),
-            )
+            .import_file_confined(item.kind, source_path, &dest_path, source_info_hash.clone())
             .await?;
 
         let now = Utc::now();
+        let mf_entry = MediaFileEntry {
+            id: Uuid::new_v4().to_string(),
+            catalog_item_id: item.id.clone(),
+            path: dest_path.clone(),
+            size_bytes: outcome.identity.size_bytes,
+            dev: outcome.identity.dev,
+            ino: outcome.identity.ino,
+            quality_label: eval.parsed.quality_label.clone(),
+            score: eval.total_score,
+            source_info_hash,
+            imported_at: now,
+        };
         let mf_id = self
-            .db
-            .insert_media_file(&MediaFileEntry {
-                id: Uuid::new_v4().to_string(),
-                catalog_item_id: item.id.clone(),
-                path: dest_path.clone(),
-                size_bytes: outcome.identity.size_bytes,
-                dev: outcome.identity.dev,
-                ino: outcome.identity.ino,
-                quality_label: eval.parsed.quality_label.clone(),
-                score: eval.total_score,
-                source_info_hash,
-                imported_at: now,
-            })
+            .insert_media_file_or_rollback(&mf_entry, dest_existed_before)
             .await?;
 
         if let Some(ref mi) = mediainfo {
@@ -1880,12 +1962,42 @@ impl MediaManager {
             return Ok(Vec::new());
         }
 
-        let candidates = collect_importable_media_files(save_path);
+        let mut live_detail = self.transfers.inspect_transfer(info_hash).await.ok();
+        let instance_id = live_detail
+            .as_ref()
+            .map(|d| d.info.instance_id.as_str())
+            .filter(|s| !s.is_empty());
+        let local_save_path = self
+            .transfers
+            .translate_remote_to_local_for_instance(instance_id, save_path)
+            .await
+            .unwrap_or_else(|_| save_path.to_path_buf());
+        if let Some(ref mut det) = live_detail {
+            let det_instance = det.info.instance_id.clone();
+            let det_inst_opt = (!det_instance.is_empty()).then_some(det_instance.as_str());
+            if let Ok(local_root) = self
+                .transfers
+                .translate_remote_to_local_for_instance(det_inst_opt, &det.info.save_path)
+                .await
+            {
+                det.info.save_path = local_root;
+            }
+            for f in &mut det.info.files {
+                if let Ok(local_file) = self
+                    .transfers
+                    .translate_remote_to_local_for_instance(det_inst_opt, &f.path)
+                    .await
+                {
+                    f.path = local_file;
+                }
+            }
+        }
+
+        let candidates = collect_importable_media_files(&local_save_path);
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
 
-        let live_detail = self.transfers.inspect_transfer(info_hash).await.ok();
         let mut results = Vec::new();
         for mut binding in bindings {
             if binding.blocklisted {
@@ -2517,34 +2629,53 @@ impl MediaManager {
             "https://api.tvmaze.com/search/shows?q={}",
             urlencoding_simple(query)
         );
-        self.http
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| MonarrError::Network(e.to_string()))?
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(e.to_string()))
-    }
-
-    async fn arr_get_json(&self, url: &str, api_key: &str) -> Result<Value> {
         let resp = self
             .http
             .get(url)
+            .send()
+            .await
+            .map_err(|e| MonarrError::Network(monarr_kernel::redact_error(&e)))?;
+        if !resp.status().is_success() {
+            return Err(MonarrError::Network(format!(
+                "TVMaze search HTTP {}",
+                resp.status()
+            )));
+        }
+        monarr_kernel::read_bounded_json(resp, 8 * 1024 * 1024).await
+    }
+
+    async fn arr_get_json(&self, url: &str, api_key: &str) -> Result<Value> {
+        let validated = monarr_kernel::validate_http_url_with_policy(
+            url,
+            monarr_core::IpScopePolicy::AllowPrivateButBlockMetadata,
+        )?;
+        let safe_url = monarr_kernel::redact_url(validated.as_str());
+        let resp = monarr_kernel::HttpClientPool::shared()
+            .no_redirect_lan_safe()
+            .get(validated)
             .header("X-Api-Key", api_key)
             .timeout(Duration::from_secs(10))
             .send()
             .await
-            .map_err(|e| MonarrError::Network(format!("GET '{url}': {e}")))?;
-        if !resp.status().is_success() {
-            return Err(MonarrError::Network(format!(
-                "GET '{url}' HTTP {}",
+            .map_err(|e| {
+                MonarrError::Network(format!(
+                    "GET '{safe_url}': {}",
+                    monarr_kernel::redact_error(&e)
+                ))
+            })?;
+        if resp.status().is_redirection() {
+            return Err(MonarrError::Policy(format!(
+                "GET '{safe_url}' refused HTTP redirect {} (redirect following disabled to protect X-Api-Key)",
                 resp.status()
             )));
         }
-        resp.json::<Value>()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("invalid JSON from '{url}': {e}")))
+        if !resp.status().is_success() {
+            return Err(MonarrError::Network(format!(
+                "GET '{safe_url}' HTTP {}",
+                resp.status()
+            )));
+        }
+        monarr_kernel::read_bounded_json(resp, 16 * 1024 * 1024).await
     }
 
     async fn arr_get_optional_array(&self, url: &str, api_key: &str) -> Value {
@@ -3408,6 +3539,27 @@ fn resolve_search_roots(
 
 fn has_parent_dir_component(path: &Path) -> bool {
     path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn ensure_path_within_roots_sync(path: &Path, roots: &[PathBuf], label: &str) -> Result<()> {
+    if has_parent_dir_component(path) {
+        return Err(MonarrError::Policy(format!(
+            "{label} '{}' cannot contain parent traversal ('..')",
+            path.display()
+        )));
+    }
+    let norm_roots: Vec<PathBuf> = roots
+        .iter()
+        .map(|r| resolve_path_for_containment(r))
+        .collect();
+    let norm_cand = resolve_path_for_containment(path);
+    if !norm_roots.iter().any(|r| norm_cand.starts_with(r)) {
+        return Err(MonarrError::Policy(format!(
+            "{label} '{}' is outside configured media roots",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn resolve_path_for_containment(path: &Path) -> PathBuf {
@@ -4964,7 +5116,7 @@ mod tests {
         #[async_trait]
         impl TransferBackend for MockBackend {
             fn kind(&self) -> TransferBackendKind {
-                TransferBackendKind::NativeBt
+                TransferBackendKind::Qbittorrent
             }
             fn name(&self) -> &str {
                 "mock-bt"
@@ -4986,7 +5138,7 @@ mod tests {
                     id: "tr-1".into(),
                     info_hash: "cafe1234deadbeef".into(),
                     name: "Arrival.2016.2160p.UHD.BluRay.REMUX-GRP".into(),
-                    backend: TransferBackendKind::NativeBt,
+                    backend: TransferBackendKind::Qbittorrent,
                     state: TransferState::Downloading,
                     is_private: true,
                     tracker_domain: req.tracker_hint,
@@ -5010,6 +5162,7 @@ mod tests {
                     seeding_time_limit_mins: None,
                     inactive_seeding_time_limit_mins: None,
                     client_state: None,
+                    ..TransferInfo::default()
                 };
                 self.transfers.lock().unwrap().push(info.clone());
                 Ok(info)
@@ -5503,7 +5656,7 @@ mod tests {
                 id: "hash1111".into(),
                 info_hash: "hash1111".into(),
                 name: "Severance.S02.1080p".into(),
-                backend: monarr_core::TransferBackendKind::NativeBt,
+                backend: monarr_core::TransferBackendKind::Qbittorrent,
                 state: monarr_core::TransferState::Downloading,
                 is_private: true,
                 tracker_domain: Some("btn.test".into()),
@@ -5544,6 +5697,7 @@ mod tests {
                 seeding_time_limit_mins: None,
                 inactive_seeding_time_limit_mins: None,
                 client_state: None,
+                ..TransferInfo::default()
             },
             trackers: vec![],
             peers: vec![],
@@ -5562,6 +5716,7 @@ mod tests {
             queue_position: None,
             content_path: None,
             info_hash_v2: None,
+            ..TransferDetailView::default()
         };
 
         let synced = mgr
@@ -5665,7 +5820,7 @@ mod tests {
         #[async_trait]
         impl TransferBackend for MockBt {
             fn kind(&self) -> TransferBackendKind {
-                TransferBackendKind::NativeBt
+                TransferBackendKind::Qbittorrent
             }
             fn name(&self) -> &str {
                 "mock-bt"
@@ -5684,7 +5839,7 @@ mod tests {
                     id: "tr-irc-1".into(),
                     info_hash: "0011223344556677".into(),
                     name: "Staged.Movie.2026.1080p".into(),
-                    backend: TransferBackendKind::NativeBt,
+                    backend: TransferBackendKind::Qbittorrent,
                     state: TransferState::Downloading,
                     is_private: true,
                     tracker_domain: hint,
@@ -5708,6 +5863,7 @@ mod tests {
                     seeding_time_limit_mins: None,
                     inactive_seeding_time_limit_mins: None,
                     client_state: None,
+                    ..TransferInfo::default()
                 })
             }
             async fn control_transfer(
@@ -5936,7 +6092,7 @@ mod tests {
 
         // Movie TransferCompleted -> handled.
         events.publish(MonarrEvent::TransferCompleted {
-            backend: TransferBackendKind::NativeBt,
+            backend: TransferBackendKind::Qbittorrent,
             info_hash: "aaaa1111".into(),
             name: "Signal.Film.2025.1080p.WEB-DL".into(),
             save_path: m1_dir,
@@ -5956,14 +6112,14 @@ mod tests {
 
         // Publish TV TransferCompleted (must be ignored) AND Movie TransferCompleted (must be handled).
         events.publish(MonarrEvent::TransferCompleted {
-            backend: TransferBackendKind::NativeBt,
+            backend: TransferBackendKind::Qbittorrent,
             info_hash: "bbbb2222".into(),
             name: "Signal.Show.S01E01.1080p.WEB-DL".into(),
             save_path: t1_dir,
             at: Utc::now(),
         });
         events.publish(MonarrEvent::TransferCompleted {
-            backend: TransferBackendKind::NativeBt,
+            backend: TransferBackendKind::Qbittorrent,
             info_hash: "cccc3333".into(),
             name: "Signal.Film.2025.2160p.REMUX".into(),
             save_path: m2_dir,
@@ -6004,7 +6160,7 @@ mod tests {
         assert_eq!(mgr.active_shared_loop_count(), 1);
 
         events.publish(MonarrEvent::TransferCompleted {
-            backend: TransferBackendKind::NativeBt,
+            backend: TransferBackendKind::Qbittorrent,
             info_hash: "dddd4444".into(),
             name: "Signal.Show.S01E02.1080p.WEB-DL".into(),
             save_path: t2_dir,
@@ -6119,6 +6275,361 @@ mod tests {
         assert_eq!(
             enriched.metadata_json["is_youtube"],
             serde_json::json!(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn import_time_probe_uses_manager_admission() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+
+        let media_cfg = MediaConfig {
+            tv_root: dir.path().join("tv"),
+            movie_root: dir.path().join("movies"),
+            ffprobe_bin: "monarr-nonexistent-ffprobe".into(),
+            ..Default::default()
+        };
+        let mgr = MediaManager::new(
+            media_cfg,
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+        let budget =
+            monarr_kernel::ContainerMemoryBudget::from_cgroup_limit(Some(256 * monarr_kernel::MIB));
+        let admission = SharedAdmissionController::new(&budget);
+        mgr.set_admission(admission.clone());
+
+        let movie_item = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Admission Film".into(),
+                year: Some(2024),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        let tv_item = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Tv,
+                title: "Admission Show".into(),
+                year: Some(2024),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        let ep = CatalogNode {
+            id: format!("{}:s01e01", tv_item.id),
+            catalog_item_id: tv_item.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "Pilot".into(),
+            monitored: true,
+            air_or_release_at: None,
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: serde_json::json!({}),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        mgr.add_node(ep.clone()).await.unwrap();
+
+        let dl_dir = dir.path().join("dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let mv_src = dl_dir.join("Admission.Film.2024.1080p.WEB-DL.mkv");
+        let tv_src = dl_dir.join("Admission.Show.S01E01.1080p.WEB-DL.mkv");
+        std::fs::write(&mv_src, b"movie-payload").unwrap();
+        std::fs::write(&tv_src, b"tv-payload").unwrap();
+
+        // Exhaust the single DiskProbe/medium permit on the manager's SharedAdmissionController.
+        let held_movie_permit = admission
+            .acquire(monarr_kernel::AdmissionKind::DiskProbe)
+            .await
+            .unwrap();
+        let mgr_c = mgr.clone();
+        let mv_id = movie_item.id.clone();
+        let mv_src_c = mv_src.clone();
+        let mut mv_task = tokio::spawn(async move {
+            mgr_c
+                .import_file_for_item(&mv_id, &mv_src_c, "Admission.Film.2024.1080p.WEB-DL", None)
+                .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut mv_task)
+                .await
+                .is_err(),
+            "import_file_core probe must block on MediaManager's SharedAdmissionController"
+        );
+        drop(held_movie_permit);
+        mv_task.await.unwrap().unwrap();
+
+        let held_tv_permit = admission
+            .acquire(monarr_kernel::AdmissionKind::DiskProbe)
+            .await
+            .unwrap();
+        let mgr_c2 = mgr.clone();
+        let tv_id = tv_item.id.clone();
+        let tv_src_c = tv_src.clone();
+        let ep_id = ep.id.clone();
+        let mut tv_task = tokio::spawn(async move {
+            mgr_c2
+                .import_file_with_nodes_and_safety(
+                    &tv_id,
+                    &tv_src_c,
+                    "Admission.Show.S01E01.1080p.WEB-DL",
+                    None,
+                    &[ep_id],
+                )
+                .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut tv_task)
+                .await
+                .is_err(),
+            "import_file_with_nodes_and_safety probe must block on MediaManager's SharedAdmissionController"
+        );
+        drop(held_tv_permit);
+        tv_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn root_confined_import_blocks_escape_and_symlink_and_preserves_unconfigured_fallback() {
+        let dir = tempdir().unwrap();
+        let dl_root = dir.path().join("downloads");
+        let media_root = dir.path().join("media");
+        let tv_root = media_root.join("tv");
+        let movie_root = media_root.join("movies");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&dl_root).unwrap();
+        std::fs::create_dir_all(&tv_root).unwrap();
+        std::fs::create_dir_all(&movie_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let outside_src = outside.join("Secret.Movie.2024.mkv");
+        let valid_mv_src = dl_root.join("Allowed.Movie.2024.1080p.WEB-DL.mkv");
+        let valid_tv_src = dl_root.join("Allowed.Show.S01E01.1080p.WEB-DL.mkv");
+        std::fs::write(&outside_src, b"outside-secret").unwrap();
+        std::fs::write(&valid_mv_src, b"valid-movie").unwrap();
+        std::fs::write(&valid_tv_src, b"valid-tv").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = MediaManager::new(
+            MediaConfig {
+                tv_root: tv_root.clone(),
+                movie_root: movie_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        let mv_item = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Allowed Movie".into(),
+                year: Some(2024),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        let tv_item = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Tv,
+                title: "Allowed Show".into(),
+                year: Some(2024),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        let outside_mv_item = CatalogItem {
+            id: "escaped-movie".into(),
+            kind: MediaKind::Movie,
+            title: "Escaped Movie".into(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: outside.join("Escaped Movie (2024)"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        db.upsert_catalog_item(&outside_mv_item).await.unwrap();
+
+        // 1. Before configuring download_roots, fallback works even for unconfigured paths.
+        let unconf = mgr
+            .import_file_for_item(
+                &mv_item.id,
+                &outside_src,
+                "Secret.Movie.2024.1080p.WEB-DL",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(unconf.dest_path.exists());
+
+        // 2. Configure download/media roots -> confinement enforced on both paths.
+        mgr.set_storage_download_roots(vec![dl_root.clone()]);
+        mgr.set_storage_media_roots(vec![media_root.clone()]);
+
+        // Source outside download_roots blocked before disk mutation.
+        let err_src = mgr
+            .import_movie_file_canonical(
+                &mv_item.id,
+                &outside_src,
+                "Allowed.Movie.2024.1080p.WEB-DL",
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_src, MonarrError::Storage(_)));
+
+        // Destination outside media_roots blocked BEFORE creating destination parent dir!
+        let err_dst = mgr
+            .import_movie_file_canonical(
+                &outside_mv_item.id,
+                &valid_mv_src,
+                "Escaped.Movie.2024.1080p.WEB-DL",
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_dst, MonarrError::Storage(_)));
+        assert!(
+            !outside_mv_item.root_path.exists(),
+            "destination folder outside roots must not be created on escape rejection"
+        );
+
+        #[cfg(unix)]
+        {
+            let sym_src = dl_root.join("symlink_secret.mkv");
+            std::os::unix::fs::symlink(&outside_src, &sym_src).unwrap();
+            let err_sym = mgr
+                .import_file_for_item(
+                    &tv_item.id,
+                    &sym_src,
+                    "Allowed.Show.S01E01.1080p.WEB-DL",
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err_sym.to_string().contains("symlink escape blocked"),
+                "expected symlink escape error, got {err_sym}"
+            );
+        }
+
+        // Valid imports under configured roots succeed.
+        let ok_mv = mgr
+            .import_movie_file_canonical(
+                &mv_item.id,
+                &valid_mv_src,
+                "Allowed.Movie.2024.1080p.WEB-DL",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(ok_mv.dest_path.exists());
+        let ok_tv = mgr
+            .import_file_for_item(
+                &tv_item.id,
+                &valid_tv_src,
+                "Allowed.Show.S01E01.1080p.WEB-DL",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(ok_tv.dest_path.exists());
+    }
+
+    #[tokio::test]
+    async fn insert_media_file_or_rollback_unlinks_new_file_and_preserves_preexisting() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::new(16);
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(monarr_core::config::ExternalClientsConfig::default());
+        let mgr = MediaManager::new(
+            MediaConfig::default(),
+            ImportMode::HardlinkOrCopy,
+            db,
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        let newly_created = dir.path().join("orphan.mkv");
+        std::fs::write(&newly_created, b"new").unwrap();
+        let bad_entry = MediaFileEntry {
+            id: "mf-orphan".into(),
+            catalog_item_id: "nonexistent-catalog-item-fk".into(),
+            path: newly_created.clone(),
+            size_bytes: 3,
+            dev: 1,
+            ino: 1,
+            quality_label: "1080p".into(),
+            score: 100,
+            source_info_hash: None,
+            imported_at: Utc::now(),
+        };
+        assert!(mgr
+            .insert_media_file_or_rollback(&bad_entry, false)
+            .await
+            .is_err());
+        assert!(
+            !newly_created.exists(),
+            "newly imported dest file must be unlinked on DB insert failure"
+        );
+
+        let preexisting = dir.path().join("existing.mkv");
+        std::fs::write(&preexisting, b"keep").unwrap();
+        let bad_entry_existing = MediaFileEntry {
+            id: "mf-keep".into(),
+            path: preexisting.clone(),
+            ..bad_entry
+        };
+        assert!(mgr
+            .insert_media_file_or_rollback(&bad_entry_existing, true)
+            .await
+            .is_err());
+        assert!(
+            preexisting.exists(),
+            "pre-existing dest file must NOT be unlinked on DB insert failure"
         );
     }
 }

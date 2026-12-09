@@ -1,5 +1,5 @@
 use monarr_core::config::HwAccelMode;
-use monarr_core::{redact_url_secrets, MonarrError, Result};
+use monarr_core::{redact_embedded_urls, redact_url_secrets, MonarrError, Result};
 use std::path::Path;
 
 /// Validate that an HLS playlist or segment filename is strictly a safe single filename
@@ -99,7 +99,271 @@ pub fn normalize_audio_codec(codec: &str) -> &'static str {
     }
 }
 
-/// Build `ffmpeg` arguments for lossless live MPEG-TS remuxing to stdout (`pipe:1`).
+/// Allowed FFmpeg input protocols for live network ingestion (explicitly excluding
+/// `file`, `concat`, `subfile`, and other local-filesystem protocols).
+pub const LIVE_NETWORK_PROTOCOL_WHITELIST: &str = "http,https,tcp,tls,crypto";
+
+const FORBIDDEN_FFMPEG_VALUE_FLAGS: &[&str] = &[
+    "-i",
+    "-protocol_whitelist",
+    "-protocol_blacklist",
+    "-f",
+    "-filter_complex_script",
+    "-filter_script",
+    "-progress",
+    "-passlogfile",
+    "-vstats_file",
+    "-sdp_file",
+    "-dump_attachment",
+    "-attach",
+    "-fpre",
+    "-vpre",
+    "-apre",
+    "-spre",
+    "-safe",
+    "-allowed_extensions",
+    "-allowed_segment_extensions",
+    "-headers",
+    "-cookies",
+    "-user_agent",
+    "-http_proxy",
+    "-referer",
+    "-ca_file",
+    "-cert_file",
+    "-key_file",
+    "-decryption_key",
+    "-hls_segment_filename",
+    "-hls_key_info_file",
+    "-hls_enc_key",
+    "-hls_base_url",
+    "-var_stream_map",
+    "-master_pl_name",
+    "-tee",
+    "-init_hw_device",
+    "-vaapi_device",
+];
+
+const FORBIDDEN_FFMPEG_STANDALONE_FLAGS: &[&str] = &["-y", "-n", "-report", "-stdin"];
+
+const FORBIDDEN_FFMPEG_SCHEMES: &[&str] = &[
+    "file:", "concat:", "concatf:", "subfile:", "pipe:", "fd:", "cache:", "tee:", "data:", "ftp:",
+    "sftp:", "gopher:", "smb:", "mmsh:",
+];
+
+const FORBIDDEN_FILTER_TOKENS: &[&str] = &[
+    "movie=",
+    "amovie=",
+    "sendcmd=",
+    "asendcmd=",
+    "textfile=",
+    "fontfile=",
+    "filename=",
+    "subtitles=",
+    "ass=",
+    "lut3d=",
+];
+
+const REDACTED_FFMPEG_VALUE_FLAGS: &[&str] = &[
+    "-headers",
+    "-cookies",
+    "-http_proxy",
+    "-decryption_key",
+    "-hls_enc_key",
+];
+
+fn normalize_ffmpeg_flag_base(flag: &str) -> (&str, bool) {
+    let (lhs, has_eq) = match flag.split_once('=') {
+        Some((k, _)) => (k, true),
+        None => (flag, false),
+    };
+    let base = lhs.split_once(':').map_or(lhs, |(b, _)| b);
+    (base, has_eq)
+}
+
+fn is_forbidden_ffmpeg_value_flag(lower_flag: &str) -> (bool, bool) {
+    if lower_flag.starts_with("-/") {
+        return (true, !lower_flag.contains('='));
+    }
+    let (base, has_eq) = normalize_ffmpeg_flag_base(lower_flag);
+    let matched = FORBIDDEN_FFMPEG_VALUE_FLAGS.contains(&base);
+    (matched, matched && !has_eq)
+}
+
+fn has_forbidden_ffmpeg_value_content(arg: &str) -> bool {
+    if arg.is_empty() || arg.contains('\0') || arg.contains('\r') || arg.contains('\n') {
+        return true;
+    }
+    let lower = arg.to_ascii_lowercase();
+    if FORBIDDEN_FFMPEG_SCHEMES.iter().any(|s| lower.contains(s)) {
+        return true;
+    }
+    if FORBIDDEN_FILTER_TOKENS.iter().any(|t| lower.contains(t)) {
+        return true;
+    }
+    false
+}
+
+fn looks_like_filesystem_path(arg: &str) -> bool {
+    arg.starts_with('/')
+        || arg.starts_with("./")
+        || arg.starts_with("../")
+        || arg.starts_with('~')
+        || arg.contains("..")
+        || arg.contains('\\')
+}
+
+/// Validate caller-supplied `extra_args` appended to live FFmpeg command templates.
+/// Rejects flags that inject additional inputs/outputs, override protocol whitelists or muxer
+/// formats, load scripts/options from disk (`-/...`, `-filter_complex_script`, etc.), pass
+/// unsafe URL schemes (`file:`, `concat:`, `subfile:`, `pipe:`), or supply filesystem paths.
+pub fn validate_ffmpeg_extra_args(extra_args: &[String]) -> Result<()> {
+    let mut expecting_value = false;
+    for raw in extra_args {
+        if has_forbidden_ffmpeg_value_content(raw) {
+            return Err(MonarrError::Policy(
+                "forbidden control character, protocol, or filter file token in ffmpeg extra_args"
+                    .into(),
+            ));
+        }
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with('-') && lower.len() > 1 && !lower.as_bytes()[1].is_ascii_digit() {
+            let (is_forb_val, _) = is_forbidden_ffmpeg_value_flag(&lower);
+            let (base, _) = normalize_ffmpeg_flag_base(&lower);
+            if is_forb_val || FORBIDDEN_FFMPEG_STANDALONE_FLAGS.contains(&base) {
+                return Err(MonarrError::Policy(format!(
+                    "forbidden ffmpeg flag '{base}' in extra_args"
+                )));
+            }
+            if let Some((_, rhs)) = raw.split_once('=') {
+                if looks_like_filesystem_path(rhs) {
+                    return Err(MonarrError::Policy(
+                        "filesystem path value forbidden in ffmpeg extra_args".into(),
+                    ));
+                }
+                expecting_value = false;
+            } else {
+                expecting_value = true;
+            }
+        } else {
+            if !expecting_value {
+                return Err(MonarrError::Policy(
+                    "unexpected positional argument in ffmpeg extra_args".into(),
+                ));
+            }
+            if looks_like_filesystem_path(raw) {
+                return Err(MonarrError::Policy(
+                    "filesystem path value forbidden in ffmpeg extra_args".into(),
+                ));
+            }
+            expecting_value = false;
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_ffmpeg_extra_args(extra_args: &[String]) -> Vec<String> {
+    let mut safe = Vec::with_capacity(extra_args.len());
+    let mut skip_next = false;
+    let mut prev_was_flag = false;
+    for raw in extra_args {
+        if skip_next {
+            skip_next = false;
+            prev_was_flag = false;
+            continue;
+        }
+        if has_forbidden_ffmpeg_value_content(raw) {
+            tracing::warn!("dropped unsafe ffmpeg extra_arg token (protocol/filter/control)");
+            prev_was_flag = false;
+            continue;
+        }
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with('-') && lower.len() > 1 && !lower.as_bytes()[1].is_ascii_digit() {
+            let (is_forb_val, takes_next) = is_forbidden_ffmpeg_value_flag(&lower);
+            let (base, _) = normalize_ffmpeg_flag_base(&lower);
+            if is_forb_val {
+                tracing::warn!(flag = base, "dropped forbidden ffmpeg flag in extra_args");
+                skip_next = takes_next;
+                prev_was_flag = false;
+                continue;
+            }
+            if FORBIDDEN_FFMPEG_STANDALONE_FLAGS.contains(&base) {
+                tracing::warn!(flag = base, "dropped forbidden ffmpeg flag in extra_args");
+                prev_was_flag = false;
+                continue;
+            }
+            if let Some((_, rhs)) = raw.split_once('=') {
+                if looks_like_filesystem_path(rhs) {
+                    tracing::warn!(flag = base, "dropped ffmpeg extra_arg with filesystem path");
+                    prev_was_flag = false;
+                    continue;
+                }
+                safe.push(raw.clone());
+                prev_was_flag = false;
+            } else {
+                safe.push(raw.clone());
+                prev_was_flag = true;
+            }
+        } else if prev_was_flag && !looks_like_filesystem_path(raw) {
+            safe.push(raw.clone());
+            prev_was_flag = false;
+        } else {
+            if prev_was_flag {
+                // Pop the orphaned flag whose path-like value was dropped.
+                safe.pop();
+            }
+            tracing::warn!("dropped positional or path-like token in ffmpeg extra_args");
+            prev_was_flag = false;
+        }
+    }
+    safe
+}
+
+fn is_pipe_input(input: &str) -> bool {
+    let lower = input.trim().to_ascii_lowercase();
+    lower == "-" || lower.starts_with("pipe:")
+}
+
+fn push_live_input_args(
+    args: &mut Vec<String>,
+    input: &str,
+    user_agent: Option<&str>,
+    with_reconnect: bool,
+) {
+    if !is_pipe_input(input) {
+        args.extend([
+            "-protocol_whitelist".into(),
+            LIVE_NETWORK_PROTOCOL_WHITELIST.into(),
+        ]);
+        if let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) {
+            args.extend(["-user_agent".into(), ua.to_string()]);
+        }
+        if with_reconnect {
+            args.extend([
+                "-reconnect".into(),
+                "1".into(),
+                "-reconnect_streamed".into(),
+                "1".into(),
+                "-reconnect_delay_max".into(),
+                "2".into(),
+            ]);
+        }
+    }
+    args.extend(["-i".into(), input.to_string()]);
+}
+
+/// Fallibly build `ffmpeg` arguments for lossless live MPEG-TS remuxing to stdout (`pipe:1`),
+/// failing closed when `extra_args` contains any forbidden flag or file/protocol injection.
+pub fn try_build_live_remux_args(
+    input: &str,
+    user_agent: Option<&str>,
+    extra_args: &[String],
+) -> Result<Vec<String>> {
+    validate_ffmpeg_extra_args(extra_args)?;
+    Ok(build_live_remux_args(input, user_agent, extra_args))
+}
+
+/// Build `ffmpeg` arguments for lossless live MPEG-TS remuxing to stdout (`pipe:1`),
+/// stripping any forbidden flags from `extra_args` defensively.
 pub fn build_live_remux_args(
     input: &str,
     user_agent: Option<&str>,
@@ -111,24 +375,29 @@ pub fn build_live_remux_args(
         "warning".into(),
         "-nostdin".into(),
     ];
-    if let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) {
-        args.extend(["-user_agent".into(), ua.to_string()]);
-    }
-    args.extend([
-        "-reconnect".into(),
-        "1".into(),
-        "-reconnect_streamed".into(),
-        "1".into(),
-        "-reconnect_delay_max".into(),
-        "2".into(),
-        "-i".into(),
-        input.to_string(),
-        "-c".into(),
-        "copy".into(),
-    ]);
-    args.extend(extra_args.iter().cloned());
+    push_live_input_args(&mut args, input, user_agent, true);
+    args.extend(["-c".into(), "copy".into()]);
+    args.extend(sanitize_ffmpeg_extra_args(extra_args));
     args.extend(["-f".into(), "mpegts".into(), "pipe:1".into()]);
     args
+}
+
+/// Fallibly build `ffmpeg` arguments for live H.264 MPEG-TS transcoding to stdout (`pipe:1`).
+pub fn try_build_live_transcode_ts_args(
+    input: &str,
+    hw_accel: HwAccelMode,
+    audio_codec: &str,
+    user_agent: Option<&str>,
+    extra_args: &[String],
+) -> Result<Vec<String>> {
+    validate_ffmpeg_extra_args(extra_args)?;
+    Ok(build_live_transcode_ts_args(
+        input,
+        hw_accel,
+        audio_codec,
+        user_agent,
+        extra_args,
+    ))
 }
 
 /// Build `ffmpeg` arguments for live H.264 MPEG-TS transcoding to stdout (`pipe:1`),
@@ -147,12 +416,8 @@ pub fn build_live_transcode_ts_args(
         "-nostdin".into(),
     ];
     args.extend(hwaccel_input_args(hw_accel));
-    if let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) {
-        args.extend(["-user_agent".into(), ua.to_string()]);
-    }
+    push_live_input_args(&mut args, input, user_agent, false);
     args.extend([
-        "-i".into(),
-        input.to_string(),
         "-threads".into(),
         "2".into(),
         "-c:v".into(),
@@ -166,9 +431,29 @@ pub fn build_live_transcode_ts_args(
     if acodec != "copy" {
         args.extend(["-b:a".into(), "128k".into()]);
     }
-    args.extend(extra_args.iter().cloned());
+    args.extend(sanitize_ffmpeg_extra_args(extra_args));
     args.extend(["-f".into(), "mpegts".into(), "pipe:1".into()]);
     args
+}
+
+/// Fallibly build `ffmpeg` arguments for live sliding-window HLS transcoding into `output_m3u8`.
+pub fn try_build_live_transcode_hls_args(
+    input: &str,
+    output_m3u8: &Path,
+    hw_accel: HwAccelMode,
+    audio_codec: &str,
+    user_agent: Option<&str>,
+    extra_args: &[String],
+) -> Result<Vec<String>> {
+    validate_ffmpeg_extra_args(extra_args)?;
+    Ok(build_live_transcode_hls_args(
+        input,
+        output_m3u8,
+        hw_accel,
+        audio_codec,
+        user_agent,
+        extra_args,
+    ))
 }
 
 /// Build `ffmpeg` arguments for live sliding-window HLS transcoding into `output_m3u8`
@@ -189,12 +474,8 @@ pub fn build_live_transcode_hls_args(
         "-y".into(),
     ];
     args.extend(hwaccel_input_args(hw_accel));
-    if let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) {
-        args.extend(["-user_agent".into(), ua.to_string()]);
-    }
+    push_live_input_args(&mut args, input, user_agent, false);
     args.extend([
-        "-i".into(),
-        input.to_string(),
         "-threads".into(),
         "2".into(),
         "-c:v".into(),
@@ -208,7 +489,7 @@ pub fn build_live_transcode_hls_args(
     if acodec != "copy" {
         args.extend(["-b:a".into(), "128k".into()]);
     }
-    args.extend(extra_args.iter().cloned());
+    args.extend(sanitize_ffmpeg_extra_args(extra_args));
     args.extend([
         "-f".into(),
         "hls".into(),
@@ -223,18 +504,49 @@ pub fn build_live_transcode_hls_args(
     args
 }
 
-/// Redact any credential-bearing URLs inside an `ffmpeg` argument list before logging.
+/// Redact credential-bearing URLs (`http(s)://`, `rtsp(s)://`, `rtmp(s)://`, `udp://`,
+/// `socks5(h)://`) and sensitive option values (`-headers`, `-cookies`, `-http_proxy`,
+/// `-decryption_key`, `-hls_enc_key`) inside an `ffmpeg` argument list before logging.
 pub fn redact_ffmpeg_argv(args: &[String]) -> Vec<String> {
-    args.iter()
-        .map(|arg| {
-            let lower = arg.to_ascii_lowercase();
-            if lower.starts_with("http://") || lower.starts_with("https://") {
-                redact_url_secrets(arg)
-            } else {
-                arg.clone()
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next {
+            out.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        let lower = arg.to_ascii_lowercase();
+        if let Some((flag, _)) = arg.split_once('=') {
+            let flag_lower = flag.to_ascii_lowercase();
+            if REDACTED_FFMPEG_VALUE_FLAGS.contains(&flag_lower.as_str()) {
+                out.push(format!("{flag}=[REDACTED]"));
+                continue;
             }
-        })
-        .collect()
+        }
+        if REDACTED_FFMPEG_VALUE_FLAGS.contains(&lower.as_str()) {
+            out.push(arg.clone());
+            redact_next = true;
+            continue;
+        }
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("rtsp://")
+            || lower.starts_with("rtsps://")
+            || lower.starts_with("rtmp://")
+            || lower.starts_with("rtmps://")
+            || lower.starts_with("udp://")
+            || lower.starts_with("socks5://")
+            || lower.starts_with("socks5h://")
+        {
+            out.push(redact_url_secrets(arg));
+        } else if arg.contains("://") {
+            out.push(redact_embedded_urls(arg));
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -280,5 +592,130 @@ mod tests {
         assert!(!joined.contains("alice"));
         assert!(!joined.contains("s3cr3t"));
         assert!(joined.contains("REDACTED/REDACTED"));
+    }
+
+    #[test]
+    fn live_ffmpeg_args_enforce_network_protocol_whitelist() {
+        let out_m3u8 = Path::new("/tmp/live/master.m3u8");
+        let remux = build_live_remux_args("https://iptv.example/live/stream.ts", None, &[]);
+        let ts = build_live_transcode_ts_args(
+            "http://iptv.example/live/stream.m3u8",
+            HwAccelMode::None,
+            "aac",
+            None,
+            &[],
+        );
+        let hls = build_live_transcode_hls_args(
+            "https://iptv.example/live/stream.m3u8",
+            out_m3u8,
+            HwAccelMode::None,
+            "copy",
+            None,
+            &[],
+        );
+
+        for args in [&remux, &ts, &hls] {
+            let wl_pos = args
+                .iter()
+                .position(|a| a == "-protocol_whitelist")
+                .expect("missing -protocol_whitelist");
+            let input_pos = args.iter().position(|a| a == "-i").expect("missing -i");
+            assert!(
+                wl_pos < input_pos,
+                "-protocol_whitelist must precede -i: {args:?}"
+            );
+            let wl = args[wl_pos + 1].as_str();
+            assert_eq!(wl, LIVE_NETWORK_PROTOCOL_WHITELIST);
+            for forbidden in ["file", "concat", "subfile"] {
+                assert!(
+                    !wl.split(',').any(|p| p == forbidden),
+                    "protocol whitelist must exclude {forbidden}: {wl}"
+                );
+            }
+        }
+
+        // Local stdin pipe input omits network protocol whitelist and HTTP reconnect options.
+        let pipe_remux = build_live_remux_args("pipe:0", Some("Agent/1.0"), &[]);
+        assert!(!pipe_remux.iter().any(|a| a == "-protocol_whitelist"));
+        assert!(!pipe_remux.iter().any(|a| a == "-reconnect"));
+    }
+
+    #[test]
+    fn ffmpeg_extra_args_blocks_injection_and_argv_redacts_headers_and_stream_urls() {
+        // Benign encoding flags pass validation and are preserved.
+        let good = vec![
+            "-b:v".into(),
+            "4000k".into(),
+            "-maxrate".into(),
+            "5000k".into(),
+            "-vf".into(),
+            "scale=1280:-2".into(),
+            "-an".into(),
+        ];
+        assert!(validate_ffmpeg_extra_args(&good).is_ok());
+        let built =
+            try_build_live_transcode_ts_args("pipe:0", HwAccelMode::None, "copy", None, &good)
+                .unwrap();
+        assert!(built.windows(2).any(|w| w == ["-b:v", "4000k"]));
+        assert!(built.windows(2).any(|w| w == ["-vf", "scale=1280:-2"]));
+
+        // Dangerous injection payloads fail validate_ffmpeg_extra_args and are stripped by build_live_*.
+        for bad in [
+            vec!["-protocol_whitelist".into(), "file,http".into()],
+            vec!["-i".into(), "/etc/passwd".into()],
+            vec!["-f".into(), "rawvideo".into()],
+            vec!["-filter_complex_script".into(), "evil.txt".into()],
+            vec!["-filter_script:v".into(), "evil.txt".into()],
+            vec!["-/vf".into(), "evil.txt".into()],
+            vec!["-vf".into(), "movie=/etc/passwd".into()],
+            vec!["-headers".into(), "Authorization: Bearer tok".into()],
+            vec!["-safe".into(), "0".into()],
+            vec!["/tmp/overwrite.ts".into()],
+            vec!["-metadata".into(), "title=file:/etc/passwd".into()],
+        ] {
+            assert!(
+                validate_ffmpeg_extra_args(&bad).is_err(),
+                "expected forbidden extra_args rejection for {bad:?}"
+            );
+            let sanitized = build_live_remux_args("pipe:0", None, &bad);
+            assert!(
+                !sanitized.iter().any(|a| a.contains("passwd")
+                    || a.contains("evil.txt")
+                    || a.contains("overwrite.ts")
+                    || a == "-protocol_whitelist"
+                    || a == "-filter_complex_script"
+                    || a == "-headers"
+                    || a == "-safe"),
+                "unsafe token leaked into sanitized argv for {bad:?}: {sanitized:?}"
+            );
+        }
+
+        // redact_ffmpeg_argv scrubs -headers, -cookies, rtsp://, rtmp://, http(s):// creds.
+        let sensitive = vec![
+            "-headers".into(),
+            "Authorization: Bearer super_secret_jwt\r\n".into(),
+            "-cookies=session=deadbeef".into(),
+            "-i".into(),
+            "rtsp://camuser:campass@10.0.0.5:554/stream1".into(),
+            "rtmp://pub:streamkey99@ingest.example/live/1".into(),
+            "https://iptv.example/stream.ts?token=tok_secret_1".into(),
+        ];
+        let redacted = redact_ffmpeg_argv(&sensitive).join(" ");
+        for leak in [
+            "super_secret_jwt",
+            "deadbeef",
+            "camuser",
+            "campass",
+            "pub",
+            "streamkey99",
+            "tok_secret_1",
+        ] {
+            assert!(
+                !redacted.contains(leak),
+                "expected '{leak}' to be redacted in: {redacted}"
+            );
+        }
+        assert!(redacted.contains("-headers [REDACTED]"));
+        assert!(redacted.contains("-cookies=[REDACTED]"));
     }
 }

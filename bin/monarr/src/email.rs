@@ -717,10 +717,84 @@ fn resolve_muddlemail_mcp_url(base_or_mcp: &str) -> Result<String> {
     if trimmed.is_empty() {
         return Err(MonarrError::Parse("empty muddlemail URL".into()));
     }
-    if trimmed.ends_with("/mcp") {
-        return Ok(trimmed.to_string());
+    let candidate = if trimmed.ends_with("/mcp") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/mcp")
+    };
+    let validated = monarr_kernel::validate_http_url_with_policy(
+        &candidate,
+        monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
+    )?;
+    Ok(validated.to_string())
+}
+
+async fn resolve_safe_mail_addrs(
+    proto: &str,
+    host: &str,
+    port: u16,
+) -> Result<Vec<std::net::SocketAddr>> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || port == 0 {
+        return Err(MonarrError::Parse(format!(
+            "{proto} host/port not configured"
+        )));
     }
-    Ok(format!("{trimmed}/mcp"))
+    if monarr_core::net::is_restricted_hostname(
+        trimmed,
+        monarr_core::net::IpScopePolicy::AllowPrivateButBlockMetadata,
+    ) {
+        return Err(MonarrError::Policy(format!(
+            "{proto} target host '{trimmed}' is blocked by SSRF metadata policy"
+        )));
+    }
+    if let Ok(ip) = trimmed
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+    {
+        if monarr_core::net::is_link_local_or_metadata_ip(ip) {
+            return Err(MonarrError::Policy(format!(
+                "{proto} target IP '{ip}' is blocked by SSRF link-local/metadata policy"
+            )));
+        }
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let resolved: Vec<std::net::SocketAddr> =
+        timeout(IO_TIMEOUT, tokio::net::lookup_host((trimmed, port)))
+            .await
+            .map_err(|_| {
+                MonarrError::Network(format!("{proto} DNS lookup timed out for {trimmed}:{port}"))
+            })?
+            .map_err(|e| {
+                MonarrError::Network(format!(
+                    "{proto} DNS lookup failed for {trimmed}:{port}: {e}"
+                ))
+            })?
+            .collect();
+    if resolved.is_empty() {
+        return Err(MonarrError::Network(format!(
+            "{proto} DNS lookup returned no addresses for {trimmed}:{port}"
+        )));
+    }
+    if let Some(blocked) = resolved
+        .iter()
+        .find(|sa| monarr_core::net::is_link_local_or_metadata_ip(sa.ip()))
+    {
+        return Err(MonarrError::Policy(format!(
+            "{proto} host '{trimmed}' resolved to blocked link-local/metadata IP {}",
+            blocked.ip()
+        )));
+    }
+    Ok(resolved)
+}
+
+async fn connect_mail_tcp(proto: &str, host: &str, port: u16) -> Result<TcpStream> {
+    let addrs = resolve_safe_mail_addrs(proto, host, port).await?;
+    timeout(IO_TIMEOUT, TcpStream::connect(addrs.as_slice()))
+        .await
+        .map_err(|_| MonarrError::Network(format!("{proto} connect timed out for {host}:{port}")))?
+        .map_err(|e| MonarrError::Network(format!("{proto} connect failed: {e}")))
 }
 
 pub fn parse_mcp_tool_response(raw: &str) -> Result<Value> {
@@ -878,7 +952,14 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
         .filter(|s| !s.is_empty())
         .map(resolve_muddlemail_mcp_url)
         .transpose()?
-        .or_else(|| prev.muddlemail_mcp_url.clone())
+        .or_else(|| {
+            prev.muddlemail_mcp_url
+                .as_deref()
+                .map(resolve_muddlemail_mcp_url)
+                .transpose()
+                .ok()
+                .flatten()
+        })
         .unwrap_or(resolve_muddlemail_mcp_url(&muddlemail_url)?);
 
     let address = req
@@ -913,14 +994,11 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
         })
         .ok_or_else(|| MonarrError::Parse("missing MuddleMail 'provision_token'".into()))?;
 
-    let http = reqwest::Client::builder()
-        .user_agent("Monarr/0.1.0")
-        .build()
-        .map_err(|e| MonarrError::Network(e.to_string()))?;
+    let http = monarr_kernel::HttpClientPool::try_shared()?.no_redirect_lan_safe();
 
     // 1. Check domain & create if not hosted yet.
     let domains_val =
-        call_muddlemail_mcp(&http, &mcp_url, &token, "list_domains", json!({})).await?;
+        call_muddlemail_mcp(http, &mcp_url, &token, "list_domains", json!({})).await?;
     let domain_exists = domains_val
         .get("domains")
         .and_then(Value::as_array)
@@ -940,7 +1018,7 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
     let mut created_domain = false;
     if !domain_exists {
         call_muddlemail_mcp(
-            &http,
+            http,
             &mcp_url,
             &token,
             "create_domain",
@@ -952,7 +1030,7 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
 
     // 2. Fetch DNS records + connection info.
     let dns_records = call_muddlemail_mcp(
-        &http,
+        http,
         &mcp_url,
         &token,
         "get_domain_dns",
@@ -960,7 +1038,7 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
     )
     .await?;
     let connection_info = call_muddlemail_mcp(
-        &http,
+        http,
         &mcp_url,
         &token,
         "get_domain_connection_info",
@@ -988,7 +1066,7 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
 
     // 3. Check mailbox & create if missing.
     let mailboxes_val = call_muddlemail_mcp(
-        &http,
+        http,
         &mcp_url,
         &token,
         "list_mailboxes",
@@ -1036,7 +1114,7 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
             })
         };
         let mb_res =
-            call_muddlemail_mcp(&http, &mcp_url, &token, "create_mailbox", create_args).await?;
+            call_muddlemail_mcp(http, &mcp_url, &token, "create_mailbox", create_args).await?;
         created_mailbox = true;
         if let Some(gen_pw) = mb_res
             .get("generated_password_once")
@@ -1327,15 +1405,7 @@ pub async fn test_incoming_connection(cfg: &EmailConfig) -> Result<Value> {
             .as_deref()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| MonarrError::Parse("pop3_host not configured".into()))?;
-        let tcp = timeout(IO_TIMEOUT, TcpStream::connect((host, cfg.pop3_port)))
-            .await
-            .map_err(|_| {
-                MonarrError::Network(format!(
-                    "POP3 connect timed out for {host}:{}",
-                    cfg.pop3_port
-                ))
-            })?
-            .map_err(|e| MonarrError::Network(format!("POP3 connect failed: {e}")))?;
+        let tcp = connect_mail_tcp("POP3", host, cfg.pop3_port).await?;
         if cfg.pop3_tls {
             let tls_stream = connect_tls(host, tcp).await?;
             test_pop3_stream(tls_stream, host, cfg.pop3_port, true, username, password).await
@@ -1348,15 +1418,7 @@ pub async fn test_incoming_connection(cfg: &EmailConfig) -> Result<Value> {
             .as_deref()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| MonarrError::Parse("imap_host not configured".into()))?;
-        let tcp = timeout(IO_TIMEOUT, TcpStream::connect((host, cfg.imap_port)))
-            .await
-            .map_err(|_| {
-                MonarrError::Network(format!(
-                    "IMAP connect timed out for {host}:{}",
-                    cfg.imap_port
-                ))
-            })?
-            .map_err(|e| MonarrError::Network(format!("IMAP connect failed: {e}")))?;
+        let tcp = connect_mail_tcp("IMAP", host, cfg.imap_port).await?;
         if cfg.imap_tls {
             let tls_stream = connect_tls(host, tcp).await?;
             test_imap_stream(tls_stream, host, cfg.imap_port, true, username, password).await
@@ -1605,14 +1667,7 @@ async fn connect_smtp_stream(
     ehlo_domain: &str,
 ) -> Result<(SmtpStream, bool)> {
     reject_crlf("SMTP EHLO domain", ehlo_domain)?;
-    let tcp = timeout(IO_TIMEOUT, TcpStream::connect((smtp_host, smtp_port)))
-        .await
-        .map_err(|_| {
-            MonarrError::Network(format!(
-                "SMTP connect timed out for {smtp_host}:{smtp_port}"
-            ))
-        })?
-        .map_err(|e| MonarrError::Network(format!("SMTP connect failed: {e}")))?;
+    let tcp = connect_mail_tcp("SMTP", smtp_host, smtp_port).await?;
 
     if smtp_tls && smtp_port == 465 {
         let tls_stream = connect_tls(smtp_host, tcp).await?;
@@ -1805,10 +1860,7 @@ pub async fn test_email_connection(cfg: &EmailConfig) -> Result<Value> {
                     .as_ref()
                     .map(|s| s.expose_secret().trim())
                     .filter(|s| !s.is_empty() && *s != "[REDACTED]");
-                match reqwest::Client::builder()
-                    .user_agent("Monarr/0.1.0")
-                    .timeout(IO_TIMEOUT)
-                    .build()
+                match monarr_kernel::HttpClientPool::try_shared().map(|p| p.no_redirect_lan_safe())
                 {
                     Err(e) => checks.push(email_check_row(
                         "muddlemail",
@@ -1826,7 +1878,7 @@ pub async fn test_email_connection(cfg: &EmailConfig) -> Result<Value> {
                                     e.to_string(),
                                 )),
                                 Ok(mcp_url) => match call_muddlemail_mcp(
-                                    &http,
+                                    http,
                                     &mcp_url,
                                     token,
                                     "list_domains",
@@ -1861,30 +1913,49 @@ pub async fn test_email_connection(cfg: &EmailConfig) -> Result<Value> {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or(url_str);
-                            match http.get(reach_url).send().await {
-                                Ok(resp) if resp.status().as_u16() < 500 => {
-                                    checks.push(email_check_row(
-                                        "muddlemail",
-                                        "MuddleMail Endpoint",
-                                        true,
-                                        format!(
-                                        "{reach_url} reachable (HTTP {}; provision token not set)",
-                                        resp.status().as_u16()
-                                    ),
-                                    ))
-                                }
-                                Ok(resp) => checks.push(email_check_row(
-                                    "muddlemail",
-                                    "MuddleMail Endpoint",
-                                    false,
-                                    format!("{reach_url} returned HTTP {}", resp.status().as_u16()),
-                                )),
+                            match monarr_kernel::validate_http_url_with_policy(
+                                reach_url,
+                                monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
+                            ) {
                                 Err(e) => checks.push(email_check_row(
                                     "muddlemail",
                                     "MuddleMail Endpoint",
                                     false,
-                                    format!("{reach_url} unreachable: {e}"),
+                                    e.to_string(),
                                 )),
+                                Ok(validated_url) => match http
+                                    .get(validated_url)
+                                    .timeout(IO_TIMEOUT)
+                                    .send()
+                                    .await
+                                {
+                                    Ok(resp) if resp.status().as_u16() < 500 => {
+                                        checks.push(email_check_row(
+                                            "muddlemail",
+                                            "MuddleMail Endpoint",
+                                            true,
+                                            format!(
+                                                "{reach_url} reachable (HTTP {}; provision token not set)",
+                                                resp.status().as_u16()
+                                            ),
+                                        ))
+                                    }
+                                    Ok(resp) => checks.push(email_check_row(
+                                        "muddlemail",
+                                        "MuddleMail Endpoint",
+                                        false,
+                                        format!(
+                                            "{reach_url} returned HTTP {}",
+                                            resp.status().as_u16()
+                                        ),
+                                    )),
+                                    Err(e) => checks.push(email_check_row(
+                                        "muddlemail",
+                                        "MuddleMail Endpoint",
+                                        false,
+                                        format!("{reach_url} unreachable: {e}"),
+                                    )),
+                                },
                             }
                         }
                     }
@@ -2254,15 +2325,7 @@ pub async fn fetch_unseen_imap_messages(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| MonarrError::Parse("irc_bridge password not configured".into()))?;
 
-    let tcp = timeout(IO_TIMEOUT, TcpStream::connect((host, cfg.imap_port)))
-        .await
-        .map_err(|_| {
-            MonarrError::Network(format!(
-                "IMAP connect timed out for {host}:{}",
-                cfg.imap_port
-            ))
-        })?
-        .map_err(|e| MonarrError::Network(format!("IMAP connect failed: {e}")))?;
+    let tcp = connect_mail_tcp("IMAP", host, cfg.imap_port).await?;
 
     if cfg.imap_tls {
         let tls_stream = connect_tls(host, tcp).await?;
@@ -3013,16 +3076,20 @@ pub async fn summarize_irc_context_via_assistant(
     req: &Value,
 ) -> Result<String> {
     let url = format!("{}/v1/summarize-irc", assistant_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(38))
-        .build()
-        .map_err(|e| MonarrError::Network(format!("assistant client build failed: {e}")))?;
-    let resp = client
-        .post(&url)
-        .json(req)
-        .send()
-        .await
-        .map_err(|e| MonarrError::Network(format!("assistant summarize-irc failed: {e}")))?;
+    let validated = monarr_kernel::validate_http_url_with_policy(
+        &url,
+        monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
+    )?;
+    let client = monarr_kernel::HttpClientPool::try_shared()?.no_redirect_lan_safe();
+    let resp = crate::auto_triage::apply_assistant_auth(
+        client
+            .post(validated)
+            .timeout(Duration::from_secs(38))
+            .json(req),
+    )
+    .send()
+    .await
+    .map_err(|e| MonarrError::Network(format!("assistant summarize-irc failed: {e}")))?;
     let status = resp.status();
     let payload: Value = resp
         .json()
@@ -3863,5 +3930,51 @@ mod tests {
         assert_eq!(res_mm["ok"], true);
         assert_eq!(res_mm["mode"], "muddlemail");
         assert_eq!(res_mm["checks"][0]["ok"], true);
+    }
+
+    #[test]
+    fn muddlemail_mcp_url_blocks_metadata_and_allows_lan_or_public() {
+        assert!(resolve_muddlemail_mcp_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(resolve_muddlemail_mcp_url("http://metadata.google.internal").is_err());
+        assert!(resolve_muddlemail_mcp_url("http://[fe80::1]:8080").is_err());
+        assert!(resolve_muddlemail_mcp_url("file:///etc/passwd").is_err());
+
+        assert_eq!(
+            resolve_muddlemail_mcp_url("http://192.168.1.50:8080").unwrap(),
+            "http://192.168.1.50:8080/mcp"
+        );
+        assert_eq!(
+            resolve_muddlemail_mcp_url("https://mail.example.com/mcp").unwrap(),
+            "https://mail.example.com/mcp"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_safe_mail_addrs_blocks_metadata_ips_and_allows_lan() {
+        assert!(resolve_safe_mail_addrs("IMAP", "169.254.169.254", 993)
+            .await
+            .is_err());
+        assert!(resolve_safe_mail_addrs("SMTP", "fe80::1", 587)
+            .await
+            .is_err());
+        assert!(
+            resolve_safe_mail_addrs("POP3", "::ffff:169.254.169.254", 995)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_safe_mail_addrs("IMAP", "metadata.google.internal", 993)
+                .await
+                .is_err()
+        );
+        assert!(resolve_safe_mail_addrs("SMTP", "127.0.0.1", 0)
+            .await
+            .is_err());
+
+        let lan = resolve_safe_mail_addrs("IMAP", "192.168.1.10", 993)
+            .await
+            .expect("LAN IMAP host should be permitted");
+        assert_eq!(lan.len(), 1);
+        assert_eq!(lan[0].port(), 993);
     }
 }

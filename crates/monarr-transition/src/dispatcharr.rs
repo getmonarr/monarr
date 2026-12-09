@@ -18,14 +18,20 @@ use monarr_core::{redact_url_secrets, MonarrError, Result, SecretString, SecretV
 use monarr_db::livetv::{
     LiveTvChannelGroupRow, LiveTvChannelRow, LiveTvEpgSourceRow, LiveTvSourceRow,
 };
+use monarr_db::rusqlite::{params, OptionalExtension};
 use monarr_db::{Database, TransitionSessionRow, TransitionSnapshotRow};
-use reqwest::Client;
+use monarr_kernel::{
+    read_bounded_json, redact_error, validate_http_url_with_policy, HttpClientPool, IpScopePolicy,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
+
+const MAX_DISPATCHARR_TOKEN_BYTES: usize = 1024 * 1024;
+const MAX_DISPATCHARR_API_JSON_BYTES: usize = 16 * 1024 * 1024;
 
 /// Credentials for authenticating against a running Dispatcharr (`:9191`) instance.
 /// Intentionally does NOT derive `Serialize` or `Debug` with plaintext output.
@@ -198,19 +204,12 @@ pub async fn harvest_dispatcharr_api(
     app: &mut DiscoveredApp,
 ) -> Result<HarvestOutput> {
     let base = base_url.trim().trim_end_matches('/');
-    let parsed = Url::parse(base)
-        .map_err(|e| MonarrError::Config(format!("invalid Dispatcharr URL: {e}")))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(MonarrError::Config(
-            "Dispatcharr URL must use http:// or https:// with a valid host".into(),
-        ));
-    }
+    let validated_base =
+        validate_http_url_with_policy(base, IpScopePolicy::AllowPrivateButBlockMetadata)
+            .map_err(|e| MonarrError::Policy(format!("invalid Dispatcharr URL: {e}")))?;
+    let base = validated_base.as_str().trim_end_matches('/');
 
-    let client = Client::builder()
-        .user_agent("Monarr-Transition/0.1.0")
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| MonarrError::Network(e.to_string()))?;
+    let client = HttpClientPool::shared().no_redirect_lan_safe().clone();
 
     let mut out = HarvestOutput::default();
     let mut bearer: Option<SecretString> = None;
@@ -237,8 +236,13 @@ pub async fn harvest_dispatcharr_api(
                 pass.expose_secret(),
             );
             let token_url = format!("{base}/api/accounts/token/");
+            let validated_token_url = validate_http_url_with_policy(
+                &token_url,
+                IpScopePolicy::AllowPrivateButBlockMetadata,
+            )?;
             let resp = client
-                .post(&token_url)
+                .post(validated_token_url)
+                .timeout(Duration::from_secs(15))
                 .json(&json!({
                     "username": user,
                     "password": pass.expose_secret(),
@@ -246,18 +250,24 @@ pub async fn harvest_dispatcharr_api(
                 .send()
                 .await
                 .map_err(|e| {
-                    MonarrError::Network(format!("dispatcharr token request failed: {e}"))
+                    MonarrError::Network(format!(
+                        "dispatcharr token request failed: {}",
+                        redact_error(&e)
+                    ))
                 })?;
+            if resp.status().is_redirection() {
+                return Err(MonarrError::Policy(format!(
+                    "dispatcharr token request refused HTTP redirect {} (redirect following disabled to protect credentials)",
+                    resp.status().as_u16()
+                )));
+            }
             if !resp.status().is_success() {
                 return Err(MonarrError::Policy(format!(
                     "dispatcharr authentication rejected (HTTP {})",
                     resp.status().as_u16()
                 )));
             }
-            let body: Value = resp
-                .json()
-                .await
-                .map_err(|e| MonarrError::Parse(format!("invalid dispatcharr token JSON: {e}")))?;
+            let body: Value = read_bounded_json(resp, MAX_DISPATCHARR_TOKEN_BYTES).await?;
             let access = body
                 .get("access")
                 .or_else(|| body.get("token"))
@@ -294,22 +304,34 @@ pub async fn harvest_dispatcharr_api(
             .as_ref()
             .map(|b| format!("Bearer {}", b.expose_secret()));
         async move {
-            let mut req = client.get(&url).header("Accept", "application/json");
+            let validated_url =
+                validate_http_url_with_policy(&url, IpScopePolicy::AllowPrivateButBlockMetadata)?;
+            let mut req = client
+                .get(validated_url)
+                .timeout(Duration::from_secs(15))
+                .header("Accept", "application/json");
             if let Some(ref h) = auth_hdr {
                 req = req.header("Authorization", h);
             }
             let resp = req.send().await.map_err(|e| {
-                MonarrError::Network(format!("dispatcharr GET {path_owned} failed: {e}"))
+                MonarrError::Network(format!(
+                    "dispatcharr GET {path_owned} failed: {}",
+                    redact_error(&e)
+                ))
             })?;
+            if resp.status().is_redirection() {
+                return Err(MonarrError::Policy(format!(
+                    "dispatcharr GET {path_owned} refused HTTP redirect {} (redirect following disabled)",
+                    resp.status().as_u16()
+                )));
+            }
             if !resp.status().is_success() {
                 return Err(MonarrError::Network(format!(
                     "dispatcharr GET {path_owned} returned HTTP {}",
                     resp.status().as_u16()
                 )));
             }
-            resp.json::<Value>().await.map_err(|e| {
-                MonarrError::Parse(format!("invalid JSON from dispatcharr {path_owned}: {e}"))
-            })
+            read_bounded_json::<Value>(resp, MAX_DISPATCHARR_API_JSON_BYTES).await
         }
     };
 
@@ -1003,47 +1025,294 @@ pub async fn rollback_dispatcharr_import(
         )));
     }
 
-    // Delete newly added rows in reverse FK order (channels -> groups -> epg -> sources)
-    for id in &snap.added_channel_ids {
-        let _ = db.delete_livetv_channel(id).await?;
-    }
-    for id in &snap.added_group_ids {
-        let _ = db.delete_livetv_channel_group(id).await?;
-    }
-    for id in &snap.added_epg_source_ids {
-        let _ = db.delete_livetv_epg_source(id).await?;
-    }
-    for id in &snap.added_source_ids {
-        let _ = db.delete_livetv_source(id).await?;
-    }
+    let restored_sources = snap.pre_sources.len();
+    let restored_groups = snap.pre_groups.len();
+    let restored_channels = snap.pre_channels.len();
+    let restored_epg_sources = snap.pre_epg_sources.len();
 
-    let mut removed_vault_keys = 0usize;
-    for key in &snap.added_vault_keys {
-        if db.delete_vault_secret(key).await? {
-            removed_vault_keys += 1;
-        }
-    }
+    // Execute every delete and pre-import restore inside a single atomic SQLite transaction
+    // so any constraint failure or crash mid-rollback leaves zero split state.
+    let removed_vault_keys = db
+        .with_conn(move |conn| {
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
 
-    // Restore pre-import rows in FK order
-    for src in &snap.pre_sources {
-        db.upsert_livetv_source(src).await?;
-    }
-    for grp in &snap.pre_groups {
-        db.upsert_livetv_channel_group(grp).await?;
-    }
-    for ch in &snap.pre_channels {
-        db.upsert_livetv_channel(ch).await?;
-    }
-    for epg in &snap.pre_epg_sources {
-        db.upsert_livetv_epg_source(epg).await?;
-    }
+            // Delete newly added rows in reverse FK order (channels -> groups -> epg -> sources).
+            for id in &snap.added_channel_ids {
+                tx.execute("DELETE FROM livetv_channels WHERE id = ?1", params![id])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+            for id in &snap.added_group_ids {
+                tx.execute(
+                    "DELETE FROM livetv_channel_groups WHERE id = ?1",
+                    params![id],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+            for id in &snap.added_epg_source_ids {
+                tx.execute("DELETE FROM livetv_epg_sources WHERE id = ?1", params![id])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+            for id in &snap.added_source_ids {
+                tx.execute("DELETE FROM livetv_sources WHERE id = ?1", params![id])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+
+            let mut removed_vault = 0usize;
+            for key in &snap.added_vault_keys {
+                let affected = tx
+                    .execute("DELETE FROM secrets_vault WHERE key = ?1", params![key])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if affected > 0 {
+                    removed_vault += 1;
+                }
+            }
+
+            // Restore pre-import rows in FK order (sources -> groups -> channels -> epg sources).
+            for row in &snap.pre_sources {
+                tx.execute(
+                    "INSERT INTO livetv_sources (
+                        id, name, kind, enabled, priority, host_hint, vault_secret_key, user_agent,
+                        max_connections, allow_private_ip, refresh_interval_secs, filter_groups_json,
+                        max_streams_cap, account_status, account_expires_at, upstream_max_conns,
+                        last_sync_at, last_sync_streams, last_error, created_at, updated_at
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        kind = excluded.kind,
+                        enabled = excluded.enabled,
+                        priority = excluded.priority,
+                        host_hint = excluded.host_hint,
+                        vault_secret_key = excluded.vault_secret_key,
+                        user_agent = excluded.user_agent,
+                        max_connections = excluded.max_connections,
+                        allow_private_ip = excluded.allow_private_ip,
+                        refresh_interval_secs = excluded.refresh_interval_secs,
+                        filter_groups_json = excluded.filter_groups_json,
+                        max_streams_cap = excluded.max_streams_cap,
+                        account_status = excluded.account_status,
+                        account_expires_at = excluded.account_expires_at,
+                        upstream_max_conns = excluded.upstream_max_conns,
+                        last_sync_at = excluded.last_sync_at,
+                        last_sync_streams = excluded.last_sync_streams,
+                        last_error = excluded.last_error,
+                        updated_at = excluded.updated_at",
+                    params![
+                        row.id,
+                        row.name,
+                        row.kind,
+                        i64::from(row.enabled),
+                        row.priority,
+                        row.host_hint,
+                        row.vault_secret_key,
+                        row.user_agent,
+                        row.max_connections.max(1),
+                        i64::from(row.allow_private_ip),
+                        row.refresh_interval_secs,
+                        row.filter_groups_json,
+                        row.max_streams_cap,
+                        row.account_status,
+                        row.account_expires_at,
+                        row.upstream_max_conns,
+                        row.last_sync_at,
+                        row.last_sync_streams,
+                        row.last_error,
+                        row.created_at,
+                        row.updated_at,
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+
+            for row in &snap.pre_groups {
+                let xc_id = match row.xc_category_id {
+                    Some(v) => Some(v),
+                    None => {
+                        let max_id: i64 = tx
+                            .query_row(
+                                "SELECT COALESCE(MAX(xc_category_id), 0) FROM livetv_channel_groups",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        Some(max_id + 1)
+                    }
+                };
+                tx.execute(
+                    "INSERT INTO livetv_channel_groups (
+                        id, xc_category_id, name, sort_order, hidden, is_adult, created_at, updated_at
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                     ON CONFLICT(id) DO UPDATE SET
+                        xc_category_id = COALESCE(excluded.xc_category_id, livetv_channel_groups.xc_category_id),
+                        name = excluded.name,
+                        sort_order = excluded.sort_order,
+                        hidden = excluded.hidden,
+                        is_adult = excluded.is_adult,
+                        updated_at = excluded.updated_at",
+                    params![
+                        row.id,
+                        xc_id,
+                        row.name,
+                        row.sort_order,
+                        i64::from(row.hidden),
+                        i64::from(row.is_adult),
+                        row.created_at,
+                        row.updated_at,
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+
+            for row in &snap.pre_channels {
+                let xc_id = match row.xc_stream_id {
+                    Some(v) => Some(v),
+                    None => {
+                        let existing: Option<i64> = tx
+                            .query_row(
+                                "SELECT xc_stream_id FROM livetv_channels WHERE id = ?1",
+                                params![row.id],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|e| MonarrError::Database(e.to_string()))?
+                            .flatten();
+                        if let Some(v) = existing {
+                            Some(v)
+                        } else {
+                            let max_id: i64 = tx
+                                .query_row(
+                                    "SELECT COALESCE(MAX(xc_stream_id), 0) FROM livetv_channels",
+                                    [],
+                                    |r| r.get(0),
+                                )
+                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            Some(max_id + 1)
+                        }
+                    }
+                };
+                tx.execute(
+                    "INSERT INTO livetv_channels (
+                        id, xc_stream_id, channel_number, name, slug, group_id, logo_url_hint,
+                        logo_cache_key, epg_channel_id, epg_match_mode, dummy_epg_block_mins,
+                        timeshift_mins, stream_profile_id, is_hd, is_favorite, catchup_mode,
+                        catchup_days, catchup_source_template, enabled, created_at, updated_at
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                     ON CONFLICT(id) DO UPDATE SET
+                        xc_stream_id = COALESCE(excluded.xc_stream_id, livetv_channels.xc_stream_id),
+                        channel_number = excluded.channel_number,
+                        name = excluded.name,
+                        slug = excluded.slug,
+                        group_id = excluded.group_id,
+                        logo_url_hint = excluded.logo_url_hint,
+                        logo_cache_key = excluded.logo_cache_key,
+                        epg_channel_id = excluded.epg_channel_id,
+                        epg_match_mode = excluded.epg_match_mode,
+                        dummy_epg_block_mins = excluded.dummy_epg_block_mins,
+                        timeshift_mins = excluded.timeshift_mins,
+                        stream_profile_id = excluded.stream_profile_id,
+                        is_hd = excluded.is_hd,
+                        is_favorite = excluded.is_favorite,
+                        catchup_mode = excluded.catchup_mode,
+                        catchup_days = excluded.catchup_days,
+                        catchup_source_template = excluded.catchup_source_template,
+                        enabled = excluded.enabled,
+                        updated_at = excluded.updated_at",
+                    params![
+                        row.id,
+                        xc_id,
+                        row.channel_number,
+                        row.name,
+                        row.slug,
+                        row.group_id,
+                        row.logo_url_hint,
+                        row.logo_cache_key,
+                        row.epg_channel_id,
+                        row.epg_match_mode,
+                        row.dummy_epg_block_mins,
+                        row.timeshift_mins,
+                        row.stream_profile_id,
+                        i64::from(row.is_hd),
+                        i64::from(row.is_favorite),
+                        row.catchup_mode,
+                        row.catchup_days,
+                        row.catchup_source_template,
+                        i64::from(row.enabled),
+                        row.created_at,
+                        row.updated_at,
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+
+            for row in &snap.pre_epg_sources {
+                tx.execute(
+                    "INSERT INTO livetv_epg_sources (
+                        id, name, kind, source_id, vault_secret_key, url_hint, priority,
+                        refresh_interval_secs, retention_past_hours, retention_future_hours,
+                        ingest_matched_only, allow_private_ip, enabled, etag, last_modified,
+                        last_sync_at, last_channel_count, last_programme_count, last_error,
+                        created_at, updated_at
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        kind = excluded.kind,
+                        source_id = excluded.source_id,
+                        vault_secret_key = excluded.vault_secret_key,
+                        url_hint = excluded.url_hint,
+                        priority = excluded.priority,
+                        refresh_interval_secs = excluded.refresh_interval_secs,
+                        retention_past_hours = excluded.retention_past_hours,
+                        retention_future_hours = excluded.retention_future_hours,
+                        ingest_matched_only = excluded.ingest_matched_only,
+                        allow_private_ip = excluded.allow_private_ip,
+                        enabled = excluded.enabled,
+                        etag = excluded.etag,
+                        last_modified = excluded.last_modified,
+                        last_sync_at = excluded.last_sync_at,
+                        last_channel_count = excluded.last_channel_count,
+                        last_programme_count = excluded.last_programme_count,
+                        last_error = excluded.last_error,
+                        updated_at = excluded.updated_at",
+                    params![
+                        row.id,
+                        row.name,
+                        row.kind,
+                        row.source_id,
+                        row.vault_secret_key,
+                        row.url_hint,
+                        row.priority,
+                        row.refresh_interval_secs,
+                        row.retention_past_hours,
+                        row.retention_future_hours,
+                        i64::from(row.ingest_matched_only),
+                        i64::from(row.allow_private_ip),
+                        i64::from(row.enabled),
+                        row.etag,
+                        row.last_modified,
+                        row.last_sync_at,
+                        row.last_channel_count,
+                        row.last_programme_count,
+                        row.last_error,
+                        row.created_at,
+                        row.updated_at,
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(removed_vault)
+        })
+        .await?;
 
     Ok(DispatcharrRollbackOutcome {
         snapshot_id: snapshot_id.to_string(),
-        restored_sources: snap.pre_sources.len(),
-        restored_groups: snap.pre_groups.len(),
-        restored_channels: snap.pre_channels.len(),
-        restored_epg_sources: snap.pre_epg_sources.len(),
+        restored_sources,
+        restored_groups,
+        restored_channels,
+        restored_epg_sources,
         removed_vault_keys,
     })
 }
@@ -1397,5 +1666,188 @@ mod tests {
             .is_none());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn harvest_dispatcharr_api_blocks_metadata_ssrf_and_refuses_redirects() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut app = new_dispatcharr_discovered_app("da-meta", "http://169.254.169.254");
+        let err = harvest_dispatcharr_api("http://169.254.169.254", None, &mut app)
+            .await
+            .err()
+            .expect("metadata IP must be rejected");
+        assert!(
+            matches!(err, MonarrError::Policy(_)),
+            "expected Policy error for metadata SSRF, got {err:?}"
+        );
+
+        let trap_hit = Arc::new(AtomicBool::new(false));
+        let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_addr = trap_listener.local_addr().unwrap();
+        let trap_flag = Arc::clone(&trap_hit);
+        let trap_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = trap_listener.accept().await {
+                trap_flag.store(true, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+                    .await;
+            }
+        });
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let redir_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = redir_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{trap_addr}/stolen\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{redir_addr}");
+        let mut redir_app = new_dispatcharr_discovered_app("da-redir", &base);
+        let creds = DispatcharrCredentials::bearer("secret-dispatcharr-bearer");
+        let redir_err = harvest_dispatcharr_api(&base, Some(&creds), &mut redir_app)
+            .await
+            .err()
+            .expect("302 redirect must be refused");
+        assert!(
+            matches!(redir_err, MonarrError::Policy(_)),
+            "expected Policy refusal on redirect, got {redir_err:?}"
+        );
+        assert!(
+            !trap_hit.load(Ordering::SeqCst),
+            "redirect target must NEVER be contacted or receive Authorization header"
+        );
+        redir_srv.abort();
+        trap_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn rollback_dispatcharr_import_is_atomic_on_db_failure() {
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::ephemeral();
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+
+        db.upsert_livetv_source(&LiveTvSourceRow {
+            id: "added-src-atomic".into(),
+            name: "Added Source".into(),
+            kind: "m3u".into(),
+            enabled: true,
+            priority: 10,
+            host_hint: None,
+            vault_secret_key: Some("livetv.source.added-src-atomic".into()),
+            user_agent: None,
+            max_connections: 1,
+            allow_private_ip: false,
+            refresh_interval_secs: 3600,
+            filter_groups_json: "[]".into(),
+            max_streams_cap: 1000,
+            account_status: None,
+            account_expires_at: None,
+            upstream_max_conns: None,
+            last_sync_at: None,
+            last_sync_streams: 0,
+            last_error: None,
+            created_at: now_s.clone(),
+            updated_at: now_s.clone(),
+        })
+        .await
+        .unwrap();
+        let (ct, nonce) = vault
+            .seal("livetv.source.added-src-atomic", "secret")
+            .unwrap();
+        db.upsert_vault_secret(
+            "livetv.source.added-src-atomic",
+            &ct,
+            &nonce,
+            "Added Source",
+            "sealed:test",
+        )
+        .await
+        .unwrap();
+
+        db.upsert_transition_session(&TransitionSessionRow {
+            id: "sess-atomic".into(),
+            phase: TransitionPhase::ShadowSynced.as_str().into(),
+            discovery_json: json!({}),
+            topology_json: json!({}),
+            plan_json: json!({}),
+            parity_json: Value::Null,
+            cutover_domains: vec!["live_tv".into()],
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        // Snapshot deletes added-src-atomic + its vault key, then tries to restore a channel
+        // referencing a non-existent group_id (triggers SQLite FOREIGN KEY failure).
+        let bad_snap = DispatcharrRollbackSnapshot {
+            kind: "dispatcharr_livetv_import_v1".into(),
+            pre_sources: Vec::new(),
+            pre_groups: Vec::new(),
+            pre_channels: vec![LiveTvChannelRow {
+                id: "broken-ch".into(),
+                xc_stream_id: Some(1),
+                channel_number: Some(1.0),
+                name: "Broken".into(),
+                slug: "broken".into(),
+                group_id: Some("missing-group-fk".into()),
+                logo_url_hint: None,
+                logo_cache_key: None,
+                epg_channel_id: None,
+                epg_match_mode: "auto".into(),
+                dummy_epg_block_mins: 240,
+                timeshift_mins: 0,
+                stream_profile_id: None,
+                is_hd: true,
+                is_favorite: false,
+                catchup_mode: None,
+                catchup_days: 0,
+                catchup_source_template: None,
+                enabled: true,
+                created_at: now_s.clone(),
+                updated_at: now_s,
+            }],
+            pre_epg_sources: Vec::new(),
+            added_source_ids: vec!["added-src-atomic".into()],
+            added_group_ids: Vec::new(),
+            added_channel_ids: Vec::new(),
+            added_epg_source_ids: Vec::new(),
+            added_vault_keys: vec!["livetv.source.added-src-atomic".into()],
+        };
+        db.insert_transition_snapshot(&TransitionSnapshotRow {
+            id: "snap-atomic-fail".into(),
+            session_id: "sess-atomic".into(),
+            label: "atomic-test".into(),
+            config_overlay_json: serde_json::to_value(&bad_snap).unwrap(),
+            modules_json: json!(["live_tv"]),
+            db_backup_path: None,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+
+        let res = rollback_dispatcharr_import(&db, "snap-atomic-fail").await;
+        assert!(res.is_err(), "expected FK violation error during rollback");
+        // Both the newly added source and vault key MUST still exist (entire transaction rolled back).
+        assert_eq!(db.list_livetv_sources().await.unwrap().len(), 1);
+        assert!(db
+            .get_vault_secret_blob("livetv.source.added-src-atomic")
+            .await
+            .unwrap()
+            .is_some());
     }
 }
