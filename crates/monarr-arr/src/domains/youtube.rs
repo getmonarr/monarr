@@ -1590,17 +1590,25 @@ impl YouTubeEngine {
             .get("expires_in")
             .and_then(Value::as_i64)
             .unwrap_or(3600);
-        let scope = token_json
+        let raw_scope = token_json
             .get("scope")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(default_scope)
-            .to_string();
+            .unwrap_or(default_scope);
+        let creds = self.resolve_oauth_creds().await;
+        let is_tv_flow = is_youtube_tv_scope(default_scope)
+            || should_use_tv_innertube(raw_scope, &creds.credential_source);
+        // Preserve TV scope marker even when Google canonicalizes/omits gdata.youtube.com.
+        let scope = if is_tv_flow && !is_youtube_tv_scope(raw_scope) {
+            YOUTUBE_TV_OAUTH_SCOPE.to_string()
+        } else {
+            raw_scope.to_string()
+        };
         let expires_at = Some(Utc::now() + ChronoDuration::seconds(expires_in.max(60)));
 
         let profile = self
-            .fetch_mine_channel_profile(&access_token, &scope)
+            .fetch_mine_channel_profile(&access_token, is_tv_flow)
             .await
             .ok()
             .flatten();
@@ -1636,9 +1644,9 @@ impl YouTubeEngine {
     async fn fetch_mine_channel_profile(
         &self,
         access_token: &str,
-        scope: &str,
+        use_tv: bool,
     ) -> Result<Option<MineChannelProfile>> {
-        if is_youtube_tv_scope(scope) {
+        if use_tv {
             return self.fetch_mine_channel_profile_tv(access_token).await;
         }
         let resp = self
@@ -1700,31 +1708,45 @@ impl YouTubeEngine {
             }
             _ => "https://www.youtube.com/youtubei/v1/account/account_menu".to_string(),
         };
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(access_token)
-            .header(reqwest::header::USER_AGENT, YOUTUBE_TV_USER_AGENT)
-            .json(&json!({
-                "context": {
-                    "client": {
-                        "clientName": "TVHTML5",
-                        "clientVersion": tv.client_version,
-                        "hl": "en",
-                        "gl": "US",
+        let clients = [
+            ("TVHTML5", tv.client_version.as_str(), YOUTUBE_TV_USER_AGENT),
+            (
+                "WEB",
+                "2.20261208.00.00",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ),
+        ];
+        for (client_name, client_version, user_agent) in clients {
+            let Ok(resp) = self
+                .http
+                .post(&url)
+                .bearer_auth(access_token)
+                .header(reqwest::header::USER_AGENT, user_agent)
+                .json(&json!({
+                    "context": {
+                        "client": {
+                            "clientName": client_name,
+                            "clientVersion": client_version,
+                            "hl": "en",
+                            "gl": "US",
+                        }
                     }
+                }))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            if let Ok(body) = resp.json::<Value>().await {
+                if let Some(profile) = parse_tv_account_menu_profile(&body) {
+                    return Ok(Some(profile));
                 }
-            }))
-            .send()
-            .await
-            .map_err(|e| MonarrError::Network(format!("youtube_tv: account_menu failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Ok(None);
+            }
         }
-        let body: Value = resp.json().await.map_err(|e| {
-            MonarrError::Network(format!("youtube_tv: invalid account_menu JSON: {e}"))
-        })?;
-        Ok(parse_tv_account_menu_profile(&body))
+        Ok(None)
     }
 
     async fn get_valid_access_token(&self, acct: &YouTubeOAuthAccountRow) -> Result<String> {
@@ -1888,7 +1910,7 @@ impl YouTubeEngine {
     /// Sync all subscriptions from the linked YouTube account into `youtube_channels`.
     /// New channels default to `download_enabled = oauth.default_download_enabled` (false by default).
     pub async fn sync_oauth_subscriptions(&self) -> Result<Value> {
-        let acct = self
+        let mut acct = self
             .db
             .get_primary_youtube_oauth_account()
             .await?
@@ -1897,8 +1919,23 @@ impl YouTubeEngine {
             })?;
         let access_token = self.get_valid_access_token(&acct).await?;
         let creds = self.resolve_oauth_creds().await;
+        let use_tv = should_use_tv_innertube(&acct.scope, &creds.credential_source);
 
-        let subs = if is_youtube_tv_scope(&acct.scope) {
+        if use_tv && acct.account_label == "YouTube Account" {
+            if let Ok(Some(profile)) = self.fetch_mine_channel_profile_tv(&access_token).await {
+                acct.account_label = profile.title;
+                acct.youtube_channel_id = Some(profile.channel_id);
+                acct.youtube_handle = profile.handle;
+                acct.thumbnail_url = profile.thumbnail_url;
+                if !is_youtube_tv_scope(&acct.scope) {
+                    acct.scope = YOUTUBE_TV_OAUTH_SCOPE.to_string();
+                }
+                acct.updated_at = Utc::now();
+                let _ = self.db.upsert_youtube_oauth_account(&acct).await;
+            }
+        }
+
+        let subs = if use_tv {
             self.fetch_tv_subscriptions(&acct.id, &access_token).await?
         } else {
             let mut list = Vec::new();
@@ -1972,93 +2009,114 @@ impl YouTubeEngine {
         }))
     }
 
-    /// Fetch subscribed channels via InnerTube `FEchannels` using the YouTube TV OAuth bearer token.
-    /// Safety invariant: this token is used strictly for lightweight browse/account_menu calls,
-    /// NEVER for video downloads.
+    /// Fetch subscribed channels via InnerTube (`FEchannels` / `FEsubscriptions` / `guide`) using
+    /// the YouTube TV OAuth bearer token.
+    /// Safety invariant: this token is used strictly for lightweight browse/guide/account_menu
+    /// calls, NEVER for video downloads.
     async fn fetch_tv_subscriptions(
         &self,
         account_id: &str,
         access_token: &str,
     ) -> Result<Vec<OAuthSubscriptionInput>> {
         let tv = self.fetch_youtube_tv_oauth_identity(false).await?;
-        let browse_url = match tv.api_key.as_deref() {
-            Some(k) if !k.is_empty() => {
-                format!("https://www.youtube.com/youtubei/v1/browse?key={k}")
-            }
-            _ => "https://www.youtube.com/youtubei/v1/browse".to_string(),
+        let key_suffix = match tv.api_key.as_deref() {
+            Some(k) if !k.is_empty() => format!("?key={k}"),
+            _ => String::new(),
         };
+        let browse_url = format!("https://www.youtube.com/youtubei/v1/browse{key_suffix}");
+        let guide_url = format!("https://www.youtube.com/youtubei/v1/guide{key_suffix}");
 
-        let clients = [
-            ("TVHTML5", tv.client_version.as_str(), YOUTUBE_TV_USER_AGENT),
+        const WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+        // Try TVHTML5 first (native client for TV OAuth bearer tokens), then WEB fallbacks.
+        let strategies: [(&str, Option<&str>, &str, &str, &str); 5] = [
             (
+                &browse_url,
+                Some("FEchannels"),
+                "TVHTML5",
+                tv.client_version.as_str(),
+                YOUTUBE_TV_USER_AGENT,
+            ),
+            (
+                &browse_url,
+                Some("FEsubscriptions"),
+                "TVHTML5",
+                tv.client_version.as_str(),
+                YOUTUBE_TV_USER_AGENT,
+            ),
+            (
+                &guide_url,
+                None,
+                "TVHTML5",
+                tv.client_version.as_str(),
+                YOUTUBE_TV_USER_AGENT,
+            ),
+            (
+                &browse_url,
+                Some("FEchannels"),
                 "WEB",
                 "2.20261208.00.00",
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                WEB_UA,
             ),
+            (&guide_url, None, "WEB", "2.20261208.00.00", WEB_UA),
         ];
 
-        for (client_name, client_version, user_agent) in clients {
+        let mut last_error: Option<String> = None;
+        let mut any_http_ok = false;
+
+        for (endpoint_url, browse_id, client_name, client_version, user_agent) in strategies {
             let mut subs = Vec::new();
             let mut seen = HashSet::new();
             let mut continuation: Option<String> = None;
+            let max_pages = if browse_id.is_some() { 30 } else { 1 };
 
-            for page in 0..30 {
-                let payload = if let Some(ref tok) = continuation {
-                    json!({
-                        "context": {
-                            "client": {
-                                "clientName": client_name,
-                                "clientVersion": client_version,
-                                "hl": "en",
-                                "gl": "US",
-                            }
-                        },
-                        "continuation": tok,
-                    })
-                } else {
-                    json!({
-                        "context": {
-                            "client": {
-                                "clientName": client_name,
-                                "clientVersion": client_version,
-                                "hl": "en",
-                                "gl": "US",
-                            }
-                        },
-                        "browseId": "FEchannels",
-                    })
-                };
+            for _page in 0..max_pages {
+                let mut payload = json!({
+                    "context": {
+                        "client": {
+                            "clientName": client_name,
+                            "clientVersion": client_version,
+                            "hl": "en",
+                            "gl": "US",
+                        }
+                    }
+                });
+                if let Some(ref tok) = continuation {
+                    payload["continuation"] = json!(tok);
+                } else if let Some(bid) = browse_id {
+                    payload["browseId"] = json!(bid);
+                }
 
-                let resp = self
+                let resp = match self
                     .http
-                    .post(&browse_url)
+                    .post(endpoint_url)
                     .bearer_auth(access_token)
                     .header(reqwest::header::USER_AGENT, user_agent)
                     .json(&payload)
                     .send()
                     .await
-                    .map_err(|e| {
-                        MonarrError::Network(format!("youtube_tv: FEchannels browse failed: {e}"))
-                    })?;
-                let status = resp.status();
-                let body: Value = resp.json().await.map_err(|e| {
-                    MonarrError::Network(format!("youtube_tv: invalid FEchannels JSON: {e}"))
-                })?;
-                if !status.is_success() {
-                    if page == 0 && client_name == "TVHTML5" {
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_error = Some(format!("youtube_tv: InnerTube request failed: {e}"));
                         break;
                     }
+                };
+                let status = resp.status();
+                let Ok(body) = resp.json::<Value>().await else {
+                    last_error = Some("youtube_tv: invalid InnerTube JSON response".into());
+                    break;
+                };
+                if !status.is_success() {
                     let msg = body
                         .get("error")
                         .and_then(|e| e.get("message"))
                         .and_then(Value::as_str)
-                        .unwrap_or("YouTube InnerTube browse returned an error");
-                    let _ = self
-                        .db
-                        .mark_youtube_oauth_status(account_id, "error", Some(msg), None)
-                        .await;
-                    return Err(MonarrError::Network(format!("youtube_tv: {msg}")));
+                        .unwrap_or("YouTube InnerTube request returned an error");
+                    last_error = Some(format!("youtube_tv: {msg}"));
+                    break;
                 }
+                any_http_ok = true;
 
                 let mut next_token = None;
                 collect_channel_renderers(&body, &mut subs, &mut seen, &mut next_token);
@@ -2072,6 +2130,16 @@ impl YouTubeEngine {
 
             if !subs.is_empty() {
                 return Ok(subs);
+            }
+        }
+
+        if !any_http_ok {
+            if let Some(msg) = last_error {
+                let _ = self
+                    .db
+                    .mark_youtube_oauth_status(account_id, "error", Some(&msg), None)
+                    .await;
+                return Err(MonarrError::Network(msg));
             }
         }
 
@@ -4846,7 +4914,13 @@ fn build_google_auth_url(
 }
 
 fn is_youtube_tv_scope(scope: &str) -> bool {
-    scope.contains("gdata.youtube.com")
+    scope.contains("gdata.youtube.com") || scope.contains("youtube-paid-content")
+}
+
+/// True when OAuth profile & subscription sync must route through YouTube InnerTube
+/// (`youtubei/v1/...`) instead of YouTube Data API v3 (`googleapis.com/youtube/v3/...`).
+pub fn should_use_tv_innertube(scope: &str, credential_source: &str) -> bool {
+    is_youtube_tv_scope(scope) || credential_source == "youtube_tv"
 }
 
 /// Extract YouTube TV OAuth runtime bootstrap identity (`client_id`, `client_secret`,
@@ -5858,6 +5932,7 @@ fn collect_channel_renderers(
                 "compactChannelRenderer",
                 "tileRenderer",
                 "guideEntryRenderer",
+                "pivotBarItemRenderer",
             ] {
                 if let Some(cr) = map.get(key).and_then(Value::as_object) {
                     extract_channel_from_renderer(cr, out, seen);
@@ -10153,5 +10228,25 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
         assert_eq!(subs[2].channel_id, "UC3333333333333333333333");
         assert_eq!(subs[2].title, "Channel Three");
         assert_eq!(next.as_deref(), Some("next-page-token-42"));
+    }
+
+    #[test]
+    fn tv_innertube_routing_applies_even_when_stored_scope_is_youtube_readonly() {
+        // Built-in youtube_tv credential_source ALWAYS routes to InnerTube, even if an
+        // already-connected account row had youtube.readonly or canonicalized Google scope stored.
+        assert!(should_use_tv_innertube(
+            YOUTUBE_READONLY_SCOPE,
+            "youtube_tv"
+        ));
+        assert!(should_use_tv_innertube(
+            "https://www.googleapis.com/auth/youtube https://www.googleapis.com/auth/youtube-paid-content",
+            "config"
+        ));
+        assert!(should_use_tv_innertube(YOUTUBE_TV_OAUTH_SCOPE, "vault"));
+
+        // BYO Google Cloud OAuth with youtube.readonly continues using YouTube Data API v3.
+        assert!(!should_use_tv_innertube(YOUTUBE_READONLY_SCOPE, "config"));
+        assert!(!should_use_tv_innertube(YOUTUBE_READONLY_SCOPE, "vault"));
+        assert!(!should_use_tv_innertube(YOUTUBE_READONLY_SCOPE, "broker"));
     }
 }
