@@ -209,13 +209,15 @@ pub struct CookiesSyncReq {
     pub download_enabled: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct AddChannelReq {
     pub input: String,
     pub download_enabled: Option<bool>,
     pub backfill_limit: Option<usize>,
-    #[serde(default)]
     pub preset_id: Option<String>,
+    pub bucket_id: Option<String>,
+    pub root_path_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2182,7 +2184,8 @@ impl YouTubeEngine {
             None
         };
         let channel = if let Some(ref pl_id) = resolved.playlist_id {
-            self.db
+            let pl = self
+                .db
                 .upsert_manual_youtube_playlist(
                     &resolved.channel_id,
                     pl_id,
@@ -2193,7 +2196,24 @@ impl YouTubeEngine {
                     download_enabled,
                     download_after,
                 )
-                .await?
+                .await?;
+            if req.bucket_id.is_some() || req.root_path_override.is_some() {
+                let _ = self
+                    .db
+                    .update_youtube_channel(
+                        &pl.channel_id,
+                        YouTubeChannelPatch {
+                            bucket_id: req.bucket_id.as_ref().map(|b| Some(b.clone())),
+                            root_path_override: req
+                                .root_path_override
+                                .as_ref()
+                                .map(|r| Some(r.clone())),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
+            pl
         } else {
             let ch = self
                 .db
@@ -2207,7 +2227,11 @@ impl YouTubeEngine {
                     download_after,
                 )
                 .await?;
-            if req.preset_id.is_some() || resolved.fanart_url.is_some() {
+            if req.preset_id.is_some()
+                || resolved.fanart_url.is_some()
+                || req.bucket_id.is_some()
+                || req.root_path_override.is_some()
+            {
                 let _ = self
                     .db
                     .update_youtube_channel(
@@ -2215,6 +2239,11 @@ impl YouTubeEngine {
                         YouTubeChannelPatch {
                             preset_id: req.preset_id.as_ref().map(|p| Some(p.clone())),
                             fanart_url: resolved.fanart_url.as_ref().map(|u| Some(u.clone())),
+                            bucket_id: req.bucket_id.as_ref().map(|b| Some(b.clone())),
+                            root_path_override: req
+                                .root_path_override
+                                .as_ref()
+                                .map(|r| Some(r.clone())),
                             ..Default::default()
                         },
                     )
@@ -2726,6 +2755,48 @@ impl YouTubeEngine {
     /// `FROM scratch` containers without external `yt-dlp`.
     pub async fn search_youtube_candidates(&self, query: &str, limit: usize) -> Result<Vec<Value>> {
         youtube_native_extractor::search_videos_innertube(&self.http, query, limit).await
+    }
+
+    /// Resolve a direct YouTube URL / `@handle` / `UC...` / `PL...` or search YouTube channels
+    /// via pure-Rust InnerTube for unified multi-source search.
+    pub async fn search_channels_for_unified(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        let q = query.trim();
+        let looks_direct = q.starts_with('@')
+            || q.starts_with("http://")
+            || q.starts_with("https://")
+            || (q.starts_with("UC")
+                && q.len() == 24
+                && q.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            || (q.starts_with("PL")
+                && q.len() >= 12
+                && q.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        if looks_direct {
+            if let Ok(resolved) = self.resolve_channel_input(q).await {
+                let subtitle = if let Some(ref h) = resolved.handle {
+                    h.clone()
+                } else if resolved.playlist_id.is_some() {
+                    "YouTube Playlist".to_string()
+                } else {
+                    "YouTube Channel".to_string()
+                };
+                return Ok(vec![json!({
+                    "channel_id": resolved.channel_id,
+                    "title": resolved.title,
+                    "subtitle": subtitle,
+                    "handle": resolved.handle,
+                    "thumbnail_url": resolved.thumbnail_url,
+                    "overview": Value::Null,
+                    "channel_url": resolved.channel_url,
+                })]);
+            }
+        }
+        youtube_native_extractor::search_channels_innertube(&self.http, q, limit).await
     }
 
     /// Download and import a specific YouTube video for a wanted catalog item (and optional
@@ -8770,6 +8841,7 @@ mod tests {
             fanart_url: None,
             plex_section_key: None,
             custom_format_selector: None,
+            bucket_id: None,
         };
 
         let short_entry = YouTubeAtomEntry {

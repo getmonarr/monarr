@@ -1,7 +1,7 @@
 use crate::api::{
     api_delete, api_get, api_post, api_put, arr_field, b_field, copy_to_clipboard, fmt_bytes,
     fmt_duration, fmt_fixed0, fmt_fixed2, format_local_time_parts, i_field, item_completion_pct,
-    item_poster_url, s_field, url_encode, window,
+    item_poster_url, s_field, spawn_req_cb, url_encode, window,
 };
 use crate::components::dom::*;
 use crate::json_lite::{json, Value};
@@ -222,60 +222,244 @@ fn kind_badge_spec(it: &Value) -> (&'static str, &'static str) {
     }
 }
 
-fn modal_box(
-    open: RwSignal<bool>,
-    title: &'static str,
-    body: impl Fn() -> AnyView + Send + Sync + 'static,
-) -> AnyView {
-    let body = std::sync::Arc::new(body);
-    show_if(
-        move || open.get(),
-        move || {
-            let inner = body();
-            view! {
-                <div class="backdrop" on:click=move |_| open.set(false)>
-                    <div class="modal-card" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
-                        <div class="modal-head">
-                            <h3>{title}</h3>
-                            {btn("btn sm", "Close", move || open.set(false))}
-                        </div>
-                        <div class="modal-body">{inner}</div>
-                    </div>
-                </div>
+fn bucket_dot_cls(color: &str) -> &'static str {
+    match color {
+        "emerald" => "bucket-dot b-emerald",
+        "amber" => "bucket-dot b-amber",
+        "violet" => "bucket-dot b-violet",
+        "rose" => "bucket-dot b-rose",
+        "slate" => "bucket-dot b-slate",
+        _ => "bucket-dot b-sky",
+    }
+}
+
+fn bucket_badge_view(app: AppState, bucket_id: &str) -> Option<AnyView> {
+    let bid = bucket_id.trim();
+    if bid.is_empty() {
+        return None;
+    }
+    let found = app
+        .buckets
+        .get()
+        .into_iter()
+        .find(|b| s_field(b, &["id"]) == bid)?;
+    let name = s_field(&found, &["name"]).to_string();
+    let color = s_field(&found, &["color"]).to_string();
+    Some(span_kids(
+        "badge bucket-tag",
+        vec![el(bucket_dot_cls(&color), vec![]), text_s(name)],
+    ))
+}
+
+#[inline(never)]
+fn bucket_select_inline(app: AppState, current_bucket: String, patch_ep: String) -> AnyView {
+    let cur = RwSignal::new(current_bucket);
+    select_ex(
+        "",
+        "input-sm bucket-inline-sel",
+        "Assign bucket",
+        Box::new(move || cur.get()),
+        Box::new(move |next| {
+            cur.set(next.clone());
+            let b_val = if next.trim().is_empty() {
+                Value::Null
+            } else {
+                json!(next)
+            };
+            spawn_req_cb(
+                app,
+                "PATCH",
+                patch_ep.clone(),
+                Some(json!({ "bucket_id": b_val })),
+                None,
+                "Failed to update bucket",
+                Box::new(move |_| {
+                    app.toast("ok", "Bucket updated");
+                    app.refresh_buckets();
+                    app.trigger_refresh();
+                }),
+            );
+        }),
+        Box::new(move || {
+            let mut opts = vec![(String::new(), "No Bucket".to_string())];
+            for b in app.buckets.get() {
+                let bid = s_field(&b, &["id"]).to_string();
+                let bname = s_field(&b, &["name"]).to_string();
+                if !bid.is_empty() {
+                    opts.push((bid, bname));
+                }
             }
-            .into_any()
-        },
+            opts
+        }),
     )
 }
 
-fn push_unique(vec: &mut Vec<String>, s: &str) {
-    let t = s.trim();
-    if !t.is_empty() && !vec.iter().any(|x| x == t) {
-        vec.push(t.to_string());
-    }
-}
+#[inline(never)]
+fn bucket_bar(app: AppState) -> AnyView {
+    let create_open = RwSignal::new(false);
+    let new_name = RwSignal::new(String::new());
+    let new_color = RwSignal::new("sky".to_string());
+    let busy = RwSignal::new(false);
 
-fn collect_roots_from_config(cfg: &Value, out: &mut Vec<String>) {
-    if let Some(m) = cfg.get("media") {
-        for k in ["tv_root", "movie_root", "music_root", "book_root"] {
-            push_unique(out, s_field(m, &[k]));
+    Effect::new(move |_| {
+        let _tick = app.refresh_tick.get();
+        app.refresh_buckets();
+    });
+
+    let do_create = move || {
+        let name = new_name.get_untracked().trim().to_string();
+        if name.is_empty() {
+            app.toast("warn", "Enter a bucket name");
+            return;
         }
-        for r in arr_field(m, &["discovery_roots"]) {
-            if let Some(s) = r.as_str() {
-                push_unique(out, s);
-            }
-        }
-    }
-    if let Some(st) = cfg.get("storage") {
-        for r in arr_field(st, &["media_roots"]) {
-            if let Some(s) = r.as_str() {
-                push_unique(out, s);
-            }
-        }
-    }
-    if let Some(feeds) = cfg.get("arr").and_then(|a| a.get("feeds")) {
-        push_unique(out, s_field(feeds, &["root_path"]));
-    }
+        let color = new_color.get_untracked();
+        spawn_req_cb(
+            app,
+            "POST",
+            "/api/v1/buckets".to_string(),
+            Some(json!({ "name": name, "color": color })),
+            Some(busy),
+            "Failed to create bucket",
+            Box::new(move |v| {
+                let nid = s_field(&v, &["id"]).to_string();
+                let _ = new_name.try_set(String::new());
+                let _ = create_open.try_set(false);
+                if !nid.is_empty() {
+                    app.active_bucket.set(nid);
+                }
+                app.refresh_buckets();
+                app.toast("ok", "Bucket created");
+            }),
+        );
+    };
+
+    el(
+        "bucket-bar-wrap",
+        vec![
+            dyn_v(move || {
+                let cur = app.active_bucket.get();
+                let list = app.buckets.get();
+                let mut pills: Vec<AnyView> = vec![btn_dyn(
+                    move || {
+                        if app.active_bucket.get().is_empty() {
+                            "chip bucket-pill active"
+                        } else {
+                            "chip bucket-pill"
+                        }
+                    },
+                    || false,
+                    || "All Buckets".to_string(),
+                    move || app.active_bucket.set(String::new()),
+                )];
+
+                for b in list {
+                    let bid = s_field(&b, &["id"]).to_string();
+                    let name = s_field(&b, &["name"]).to_string();
+                    let color = s_field(&b, &["color"]).to_string();
+                    let cnt = i_field(&b, &["item_count"]);
+                    let is_act = cur == bid;
+                    let bid_sel = bid.clone();
+                    let bid_del = bid.clone();
+                    let pill_cls = if is_act {
+                        "chip bucket-pill active"
+                    } else {
+                        "chip bucket-pill"
+                    };
+                    pills.push(btn_kids(
+                        pill_cls,
+                        crate::api::sbuf!("Filter by bucket: ", &name),
+                        name.clone(),
+                        Box::new(move || {
+                            if app.active_bucket.get_untracked() == bid_sel {
+                                app.active_bucket.set(String::new());
+                            } else {
+                                app.active_bucket.set(bid_sel.clone());
+                            }
+                        }),
+                        vec![
+                            el(bucket_dot_cls(&color), vec![]),
+                            span_t("", name),
+                            span_t("bucket-cnt", cnt.to_string()),
+                        ],
+                    ));
+                    if is_act {
+                        pills.push(btn_s(
+                            "btn xs ghost bucket-del-btn",
+                            "Delete Bucket".to_string(),
+                            move || {
+                                let del_id = bid_del.clone();
+                                spawn_req_cb(
+                                    app,
+                                    "DELETE",
+                                    crate::api::fmt_pre("/api/v1/buckets/", &(url_encode(&del_id))),
+                                    None,
+                                    None,
+                                    "Failed to delete bucket",
+                                    Box::new(move |_| {
+                                        app.active_bucket.set(String::new());
+                                        app.refresh_buckets();
+                                        app.trigger_refresh();
+                                        app.toast("ok", "Bucket deleted (items kept)");
+                                    }),
+                                );
+                            },
+                        ));
+                    }
+                }
+
+                pills.push(btn_dyn(
+                    || "chip bucket-add-chip",
+                    || false,
+                    move || {
+                        if create_open.get() {
+                            "Cancel".to_string()
+                        } else {
+                            "+ New Bucket".to_string()
+                        }
+                    },
+                    move || create_open.update(|o| *o = !*o),
+                ));
+
+                el("bucket-bar", pills)
+            }),
+            show_if(
+                move || create_open.get(),
+                move || {
+                    el(
+                        "bucket-create-row flex wrap ai-c g-8",
+                        vec![
+                            enter_input(
+                                Box::new(|| "text"),
+                                "input-sm f-160",
+                                "Bucket name (e.g. Kids' Shows)",
+                                new_name,
+                                Box::new(do_create),
+                            ),
+                            select_static(
+                                "input-sm",
+                                "Bucket color",
+                                new_color,
+                                &[
+                                    ("sky", "Sky"),
+                                    ("emerald", "Emerald"),
+                                    ("amber", "Amber"),
+                                    ("violet", "Violet"),
+                                    ("rose", "Rose"),
+                                    ("slate", "Slate"),
+                                ],
+                            ),
+                            btn_dyn(
+                                || "btn xs primary",
+                                move || busy.get(),
+                                || "Create".to_string(),
+                                do_create,
+                            ),
+                        ],
+                    )
+                },
+            ),
+        ],
+    )
 }
 
 fn poster_card_view(
@@ -329,6 +513,7 @@ fn poster_card_view(
     } else {
         crate::api::fmt_suf(&(pct_str), "%")
     };
+    let bucket_badge = bucket_badge_view(app, s_field(&it, &["bucket_id"]));
     view! {
         <div
             class=card_cls
@@ -359,6 +544,7 @@ fn poster_card_view(
             <div class="poster-meta">
                 <div class="poster-title sensitive-text">{title}</div>
                 <div class="poster-sub">{sub_txt}</div>
+                {bucket_badge}
             </div>
         </div>
     }
@@ -397,6 +583,15 @@ pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
         "",
         vec![
             el("subnav-bar", vec![el("subnav-tabs", tabs)]),
+            show_if(
+                move || {
+                    matches!(
+                        tab.get(),
+                        LibraryTab::Tv | LibraryTab::Movies | LibraryTab::Youtube | LibraryTab::All
+                    )
+                },
+                move || bucket_bar(app),
+            ),
             dyn_v(move || match tab.get() {
                 LibraryTab::Tv => catalog_workspace("tv", app),
                 LibraryTab::Movies => catalog_workspace("movie", app),
@@ -419,40 +614,6 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     let active_letter = RwSignal::new(String::new());
     let mass_edit = RwSignal::new(false);
     let selected = RwSignal::new(BTreeSet::<String>::new());
-    let movie_sub = RwSignal::new("movies".to_string()); // movies | collections | discover | exclusions
-    let movie_extra = RwSignal::new(Vec::<Value>::new());
-
-    // Add Media Modal
-    let add_open = RwSignal::new(false);
-    let lookup_q = RwSignal::new(String::new());
-    let lookup_kind = RwSignal::new(if kind == "movie" {
-        "movie".to_string()
-    } else {
-        "tv".to_string()
-    });
-    let lookup_results = RwSignal::new(Vec::<Value>::new());
-    let lookup_busy = RwSignal::new(false);
-    let lookup_err = RwSignal::new(Option::<String>::None);
-    let lookup_note = RwSignal::new(Option::<String>::None);
-    let lookup_ran = RwSignal::new(false);
-    let root_choices = RwSignal::new(Vec::<String>::new());
-    let selected_root = RwSignal::new(String::new());
-    let profile_choices = RwSignal::new(vec!["default".to_string()]);
-    let selected_profile = RwSignal::new("default".to_string());
-    let add_monitored = RwSignal::new(true);
-    let search_after_add = RwSignal::new(false);
-    let add_busy = RwSignal::new(false);
-    let options_loaded = RwSignal::new(false);
-    let manual_open = RwSignal::new(false);
-    let manual_title = RwSignal::new(String::new());
-    let manual_root = RwSignal::new(String::new());
-    let manual_year = RwSignal::new(String::new());
-    let manual_ext_id = RwSignal::new(String::new());
-    let manual_kind = RwSignal::new(if kind == "all" {
-        "movie".to_string()
-    } else {
-        kind.to_string()
-    });
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
@@ -471,32 +632,11 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         });
     });
 
-    let load_movie_sub = move |sub: &str| {
-        movie_sub.set(sub.to_string());
-        if sub == "movies" {
-            return;
-        }
-        let ep = match sub {
-            "collections" => "/api/v1/movies/collections",
-            "discover" => "/api/v1/movies/discover",
-            _ => "/api/v1/import-exclusions",
-        };
-        spawn_local(async move {
-            if let Ok(v) = api_get(ep).await {
-                let list = if let Some(a) = v.as_array() {
-                    a.clone()
-                } else {
-                    arr_field(&v, &["collections", "items", "results", "exclusions"]).to_vec()
-                };
-                movie_extra.set(list);
-            }
-        });
-    };
-
     let filtered = move || -> Vec<Value> {
         let q = search.get().trim().to_ascii_lowercase();
         let mf = mon_filter.get();
         let kf = kind_filter.get();
+        let bf = app.active_bucket.get();
         let let_f = active_letter.get();
         items
             .get()
@@ -504,6 +644,9 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             .filter(|it| {
                 let title = s_field(it, &["title"]);
                 let it_kind = s_field(it, &["kind", "media_kind"]);
+                if !bf.is_empty() && s_field(it, &["bucket_id"]) != bf {
+                    return false;
+                }
                 if kind == "tv" && !it_kind.is_empty() && it_kind != "tv" && it_kind != "series" {
                     return false;
                 }
@@ -593,13 +736,6 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         set
     };
 
-    let add_lbl = if kind == "tv" {
-        "Add Series"
-    } else if kind == "movie" {
-        "Add Movie"
-    } else {
-        "Add Media"
-    };
     let rss_ep = if kind == "movie" {
         "/api/v1/movies/rss-sync"
     } else {
@@ -617,54 +753,15 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             el(
                 "toolbar-group",
                 vec![
-                    btn_icon("btn primary sm", IconKind::Plus, 14, add_lbl, move || {
-                        add_open.set(true);
-                        if !options_loaded.get_untracked() {
-                            options_loaded.set(true);
-                            spawn_local(async move {
-                                let mut roots = Vec::new();
-                                if let Ok(cfg) = api_get("/api/v1/config").await {
-                                    collect_roots_from_config(&cfg, &mut roots);
-                                }
-                                if let Ok(st) = api_get("/api/v1/storage/stats").await {
-                                    for key in ["media_roots", "effective_roots"] {
-                                        for r in arr_field(&st, &[key]) {
-                                            if let Some(s) = r.as_str() {
-                                                push_unique(&mut roots, s);
-                                            }
-                                        }
-                                    }
-                                }
-                                root_choices.set(roots);
-
-                                let mut profs = vec!["default".to_string()];
-                                for k in ["tv", "movie"] {
-                                    if let Ok(v) = api_get(&crate::api::fmt_pre(
-                                        "/api/v1/profiles/quality?kind=",
-                                        &(k),
-                                    ))
-                                    .await
-                                    {
-                                        for p in arr_field(&v, &["profiles", "items"]) {
-                                            push_unique(&mut profs, s_field(p, &["name"]));
-                                        }
-                                    }
-                                }
-                                if let Ok(v) = api_get("/api/v1/policy/bundles").await {
-                                    for b in arr_field(&v, &["bundles", "items"]) {
-                                        if let Some(pn) = b
-                                            .pointer("/profile/name")
-                                            .or_else(|| b.pointer("/spec/profile_name"))
-                                            .and_then(Value::as_str)
-                                        {
-                                            push_unique(&mut profs, pn);
-                                        }
-                                    }
-                                }
-                                profile_choices.set(profs);
-                            });
-                        }
-                    }),
+                    btn_icon(
+                        "btn primary sm",
+                        IconKind::Plus,
+                        14,
+                        "Find & Add",
+                        move || {
+                            app.open_find_add("");
+                        },
+                    ),
                     btn("btn sm", "RSS Sync", move || {
                         fire_post(
                             app,
@@ -731,18 +828,6 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     );
 
     let mut page_kids = vec![toolbar];
-    if kind == "movie" {
-        page_kids.push(segmented_cb(
-            vec![
-                ("movies", "movies"),
-                ("collections", "collections"),
-                ("discover", "discover"),
-                ("exclusions", "exclusions"),
-            ],
-            movie_sub,
-            load_movie_sub,
-        ));
-    }
     if kind == "all" {
         page_kids.push(el(
             "chip-bar",
@@ -772,697 +857,186 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         ));
     }
 
-    let main_section = dyn_v(move || {
-        if kind == "movie" && movie_sub.get() != "movies" {
-            let sub_name = movie_sub.get();
-            return el(
-                "card",
-                vec![
-                    div_t("card-title", crate::api::fmt_pre("Movies — ", &(sub_name))),
-                    el(
-                        "auto-grid",
-                        vec![dyn_v(move || {
-                            let cards: Vec<AnyView> = movie_extra
-                                .get()
-                                .into_iter()
-                                .map(|x| {
-                                    let t = s_field(&x, &["title", "name"]).to_string();
-                                    let sub =
-                                        s_field(&x, &["overview", "reason", "status"]).to_string();
-                                    el("subbox", vec![div_t("fw-600", t), div_t("field-hint", sub)])
-                                })
-                                .collect();
-                            cards.into_any()
-                        })],
-                    ),
-                ],
-            );
-        }
-
-        let catalog_body = dyn_v(move || {
-            if loading.get() {
-                return el("skeleton h-220", vec![]);
-            }
-            let list = filtered();
-            if list.is_empty() {
-                return empty_state(
-                    "No matching media items",
-                    "Try clearing filters or click Add to add new titles.",
-                );
-            }
-            let letters = available_letters();
-            let main_view = if view_mode.get() == "table" {
-                let rows: Vec<AnyView> = list
-                    .into_iter()
-                    .map(|it| {
-                        let id = s_field(&it, &["id"]).to_string();
-                        let title = s_field(&it, &["title"]).to_string();
-                        let (k_cls, k_lbl) = kind_badge_spec(&it);
-                        let yr = i_field(&it, &["year"]);
-                        let mon = b_field(&it, &["monitored"]);
-                        let qp = s_field(&it, &["quality_profile"]).to_string();
-                        let pct = item_completion_pct(&it);
-                        tr_clickable(
-                            vec![
-                                td_v("", sensitive(title)),
-                                td_v("", span_t(k_cls, k_lbl.to_string())),
-                                td_t(
-                                    "mono",
-                                    if yr > 0 {
-                                        yr.to_string()
-                                    } else {
-                                        "-".to_string()
-                                    },
-                                ),
-                                td_v(
-                                    "",
-                                    status_badge(
-                                        if mon { "ok" } else { "info" },
-                                        if mon { "Yes" } else { "No" }.to_string(),
-                                    ),
-                                ),
-                                td_t("mono", crate::api::fmt_suf(&(fmt_fixed0(pct)), "%")),
-                                td_t("", qp),
-                            ],
-                            move || {
-                                app.detail_target.set(Some(DetailTarget {
-                                    item_id: id.clone(),
-                                    initial_tab: "overview".to_string(),
-                                }))
-                            },
-                        )
-                    })
-                    .collect();
-                table_view(
-                    &["Title", "Kind", "Year", "Monitored", "Progress", "Profile"],
-                    rows,
-                )
-            } else {
-                let show_kb = kind == "all";
-                let cards: Vec<AnyView> = list
-                    .into_iter()
-                    .map(|it| poster_card_view(it, app, mass_edit, selected, show_kb))
-                    .collect();
-                el("poster-grid", cards)
-            };
-
-            let mut alpha_btns = vec![btn_dyn(
-                move || {
-                    if active_letter.get().is_empty() {
-                        "alpha-btn active"
-                    } else {
-                        "alpha-btn"
+    let main_section =
+        dyn_v(move || {
+            let catalog_body =
+                dyn_v(move || {
+                    if loading.get() {
+                        return el("skeleton h-220", vec![]);
                     }
-                },
-                || false,
-                || "*".to_string(),
-                move || active_letter.set(String::new()),
-            )];
-            for ch in "#ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars() {
-                let has = letters.contains(&ch);
-                let ch_s = ch.to_string();
-                let ch_cmp = ch_s.clone();
-                let ch_lbl = ch_s.clone();
-                alpha_btns.push(btn_dyn(
-                    move || {
-                        if active_letter.get() == ch_cmp {
-                            "alpha-btn active"
-                        } else {
-                            "alpha-btn"
-                        }
-                    },
-                    move || !has,
-                    move || ch_lbl.clone(),
-                    move || active_letter.set(ch_s.clone()),
-                ));
-            }
+                    let list = filtered();
+                    if list.is_empty() {
+                        return el(
+                            "empty-state stack ai-c g-8",
+                            vec![
+                        strong_t("No matching media items".to_string()),
+                        div_t(
+                            "field-hint",
+                            "Clear filters or search across TV, Movies, YouTube & Podcasts."
+                                .to_string(),
+                        ),
+                        btn_icon("btn sm primary", IconKind::Plus, 14, "Find & Add", move || {
+                            app.open_find_add("");
+                        }),
+                    ],
+                        );
+                    }
+                    let letters = available_letters();
+                    let main_view = if view_mode.get() == "table" {
+                        let rows: Vec<AnyView> = list
+                            .into_iter()
+                            .map(|it| {
+                                let id = s_field(&it, &["id"]).to_string();
+                                let title = s_field(&it, &["title"]).to_string();
+                                let (k_cls, k_lbl) = kind_badge_spec(&it);
+                                let yr = i_field(&it, &["year"]);
+                                let mon = b_field(&it, &["monitored"]);
+                                let qp = s_field(&it, &["quality_profile"]).to_string();
+                                let pct = item_completion_pct(&it);
+                                let b_cell = bucket_badge_view(app, s_field(&it, &["bucket_id"]))
+                                    .unwrap_or_else(|| span_t("field-hint", "—".to_string()));
+                                tr_clickable(
+                                    vec![
+                                        td_v("", sensitive(title)),
+                                        td_v("", span_t(k_cls, k_lbl.to_string())),
+                                        td_v("", b_cell),
+                                        td_t(
+                                            "mono",
+                                            if yr > 0 {
+                                                yr.to_string()
+                                            } else {
+                                                "-".to_string()
+                                            },
+                                        ),
+                                        td_v(
+                                            "",
+                                            status_badge(
+                                                if mon { "ok" } else { "info" },
+                                                if mon { "Yes" } else { "No" }.to_string(),
+                                            ),
+                                        ),
+                                        td_t("mono", crate::api::fmt_suf(&(fmt_fixed0(pct)), "%")),
+                                        td_t("", qp),
+                                    ],
+                                    move || {
+                                        app.detail_target.set(Some(DetailTarget {
+                                            item_id: id.clone(),
+                                            initial_tab: "overview".to_string(),
+                                        }))
+                                    },
+                                )
+                            })
+                            .collect();
+                        table_view(
+                            &[
+                                "Title",
+                                "Kind",
+                                "Bucket",
+                                "Year",
+                                "Monitored",
+                                "Progress",
+                                "Profile",
+                            ],
+                            rows,
+                        )
+                    } else {
+                        let show_kb = kind == "all";
+                        let cards: Vec<AnyView> = list
+                            .into_iter()
+                            .map(|it| poster_card_view(it, app, mass_edit, selected, show_kb))
+                            .collect();
+                        el("poster-grid", cards)
+                    };
 
-            el(
-                "alpha-wall",
-                vec![
+                    let mut alpha_btns = vec![btn_dyn(
+                        move || {
+                            if active_letter.get().is_empty() {
+                                "alpha-btn active"
+                            } else {
+                                "alpha-btn"
+                            }
+                        },
+                        || false,
+                        || "*".to_string(),
+                        move || active_letter.set(String::new()),
+                    )];
+                    for ch in "#ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars() {
+                        let has = letters.contains(&ch);
+                        let ch_s = ch.to_string();
+                        let ch_cmp = ch_s.clone();
+                        let ch_lbl = ch_s.clone();
+                        alpha_btns.push(btn_dyn(
+                            move || {
+                                if active_letter.get() == ch_cmp {
+                                    "alpha-btn active"
+                                } else {
+                                    "alpha-btn"
+                                }
+                            },
+                            move || !has,
+                            move || ch_lbl.clone(),
+                            move || active_letter.set(ch_s.clone()),
+                        ));
+                    }
+
+                    el(
+                        "alpha-wall",
+                        vec![
                     el("", vec![main_view]),
                     view! { <div class="alpha-rail" aria-label="A to Z index">{alpha_btns}</div> }
                         .into_any(),
                 ],
-            )
-        });
-
-        let mass_bar = show_if(
-            move || mass_edit.get() && !selected.get().is_empty(),
-            move || {
-                el(
-                    "mass-bar",
-                    vec![
-                        span_kids(
-                            "",
-                            vec![dyn_v(move || {
-                                strong_t(crate::api::fmt_suf(
-                                    &(selected.get().len()),
-                                    " item(s) selected",
-                                ))
-                            })],
-                        ),
-                        el(
-                            "flex wrap",
-                            vec![
-                                btn("btn sm", "Monitor Selected", move || {
-                                    let ids: Vec<String> =
-                                        selected.get_untracked().into_iter().collect();
-                                    fire_post_silent(
-                                        app,
-                                        "/api/v1/tv/bulk-edit".to_string(),
-                                        json!({ "ids": ids, "monitored": true }),
-                                        "Set monitored = true",
-                                        true,
-                                    );
-                                }),
-                                btn("btn sm danger", "Delete Selected", move || {
-                                    let ids: Vec<String> =
-                                        selected.get_untracked().into_iter().collect();
-                                    let cnt = ids.len();
-                                    app.delete_target.set(Some(DeleteTarget {
-                                        ids,
-                                        label: crate::api::fmt_suf(&(cnt), " selected items"),
-                                    }));
-                                }),
-                            ],
-                        ),
-                    ],
-                )
-            },
-        );
-
-        vec![catalog_body, mass_bar].into_any()
-    });
-    page_kids.push(main_section);
-
-    let run_lookup = move || {
-        let q = lookup_q.get_untracked().trim().to_string();
-        if q.is_empty() {
-            lookup_err.set(Some("Enter a title to search.".to_string()));
-            return;
-        }
-        let k = if kind == "all" {
-            lookup_kind.get_untracked()
-        } else {
-            kind.to_string()
-        };
-        lookup_busy.set(true);
-        lookup_err.set(None);
-        lookup_note.set(None);
-        spawn_local(async move {
-            let ep = crate::api::sbuf!("/api/v1/metadata/lookup?q=", url_encode(&q), "&kind=", k);
-            let res = api_get(&ep).await;
-            lookup_busy.set(false);
-            lookup_ran.set(true);
-            match res {
-                Ok(v) => {
-                    let note = s_field(&v, &["note"]).trim().to_string();
-                    lookup_note.set((!note.is_empty()).then_some(note));
-                    let arr = if let Some(a) = v.as_array() {
-                        a.clone()
-                    } else {
-                        arr_field(&v, &["candidates", "results", "items"]).to_vec()
-                    };
-                    if arr.is_empty() {
-                        manual_open.set(true);
-                        if manual_title.get_untracked().trim().is_empty() {
-                            manual_title.set(q);
-                        }
-                    }
-                    lookup_results.set(arr);
-                }
-                Err(e) => {
-                    lookup_err.set(Some(e.to_string()));
-                    lookup_results.set(Vec::new());
-                }
-            }
-        });
-    };
-
-    let submit_add = move |payload: Value, refresh_bg: bool| {
-        let do_search = search_after_add.get_untracked();
-        add_busy.set(true);
-        spawn_local(async move {
-            match api_post("/api/v1/library", payload).await {
-                Ok(created) => {
-                    add_busy.set(false);
-                    add_open.set(false);
-                    app.toast("ok", "Added to library");
-                    app.trigger_refresh();
-                    let new_id = s_field(&created, &["id"]).to_string();
-                    if refresh_bg && !new_id.is_empty() {
-                        let refresh_id = new_id.clone();
-                        spawn_local(async move {
-                            let _ = api_post(
-                                "/api/v1/metadata/refresh",
-                                json!({ "item_id": refresh_id, "force": true }),
-                            )
-                            .await;
-                            app.trigger_refresh();
-                        });
-                    }
-                    if do_search && !new_id.is_empty() {
-                        let sid = new_id.clone();
-                        spawn_local(async move {
-                            match api_post(
-                                &crate::api::fmt_wrap(
-                                    "/api/v1/library/",
-                                    &(url_encode(&sid)),
-                                    "/search",
-                                ),
-                                json!({}),
-                            )
-                            .await
-                            {
-                                Ok(v) => {
-                                    let cnt = v.as_array().map_or(0, Vec::len);
-                                    app.toast(
-                                        "info",
-                                        crate::api::fmt_wrap(
-                                            "Missing search found ",
-                                            &(cnt),
-                                            " release(s)",
-                                        ),
-                                    );
-                                }
-                                Err(e) => app.toast(
-                                    "warn",
-                                    crate::api::fmt_pre("Added, but search failed: ", &(e)),
-                                ),
-                            }
-                        });
-                    }
-                }
-                Err(e) => {
-                    add_busy.set(false);
-                    app.toast("danger", e.to_string());
-                }
-            }
-        });
-    };
-
-    let chosen_root = move || -> Option<String> {
-        let sel = selected_root.get_untracked();
-        let trimmed = if sel == "__custom__" {
-            manual_root.get_untracked().trim().to_string()
-        } else {
-            sel.trim().to_string()
-        };
-        (!trimmed.is_empty()).then_some(trimmed)
-    };
-
-    let add_modal = modal_box(add_open, "Add to Library", move || {
-        let search_input = view! {
-            <input
-                type="text"
-                class="f-180"
-                placeholder="Search TMDB / TVMaze metadata..."
-                prop:value=move || lookup_q.get()
-                on:input=move |ev| lookup_q.set(event_target_value(&ev))
-                on:keydown=move |ev| {
-                    if ev.key() == "Enter" {
-                        run_lookup();
-                    }
-                }
-            />
-        }
-        .into_any();
-
-        let mut search_bar_kids = vec![search_input];
-        if kind == "all" {
-            search_bar_kids.push(select_sig(
-                "input-sm",
-                vec![
-                    ("tv".to_string(), "TV".to_string()),
-                    ("movie".to_string(), "Movie".to_string()),
-                ],
-                lookup_kind,
-            ));
-        }
-        search_bar_kids.push(btn_dyn(
-            || "btn primary",
-            move || lookup_busy.get(),
-            move || {
-                if lookup_busy.get() {
-                    "Searching...".to_string()
-                } else {
-                    "Search".to_string()
-                }
-            },
-            run_lookup,
-        ));
-
-        let status_banners = dyn_v(move || {
-            let mut kids = Vec::new();
-            if let Some(err) = lookup_err.get() {
-                kids.push(div_t("banner danger", err));
-            }
-            if let Some(note) = lookup_note.get() {
-                kids.push(div_t("banner info", note));
-            }
-            if lookup_busy.get() {
-                kids.push(div_t(
-                    "field-hint",
-                    "Searching metadata providers...".to_string(),
-                ));
-            } else if lookup_ran.get()
-                && lookup_results.get().is_empty()
-                && lookup_err.get().is_none()
-            {
-                kids.push(div_t(
-                    "banner warn",
-                    "No metadata matches found — expand or complete Add Manually below."
-                        .to_string(),
-                ));
-            }
-            el("stack", kids)
-        });
-
-        let results_list = el(
-            "stack scroll-sm ofy-auto",
-            vec![dyn_v(move || {
-                let rows: Vec<AnyView> = lookup_results
-                    .get()
-                    .into_iter()
-                    .map(|r| {
-                        let t = s_field(&r, &["title", "name"]).to_string();
-                        let yr = i_field(&r, &["year"]);
-                        let poster = s_field(&r, &["poster_url"]).to_string();
-                        let net =
-                            s_field(&r, &["network_or_studio", "network", "studio"]).to_string();
-                        let prov = s_field(&r, &["provider"]).to_string();
-                        let ov = s_field(&r, &["overview"]).to_string();
-                        let mut cid = s_field(&r, &["catalog_item_id"]).to_string();
-                        let in_lib = b_field(&r, &["in_library"]) || !cid.is_empty();
-                        if in_lib && cid.is_empty() {
-                            if let Some(found) = items.get_untracked().into_iter().find(|it| {
-                                s_field(it, &["title"])
-                                    .trim()
-                                    .eq_ignore_ascii_case(t.trim())
-                            }) {
-                                cid = s_field(&found, &["id"]).to_string();
-                            }
-                        }
-                        let rc = r.clone();
-
-                        let thumb = if poster.is_empty() {
-                            div_t("poster-fallback thumb-sm-ph", t.chars().take(12).collect())
-                        } else {
-                            let alt = t.clone();
-                            view! {
-                                <img
-                                    src=poster
-                                    alt=alt
-                                    loading="lazy"
-                                    class="thumb-sm"
-                                />
-                            }
-                            .into_any()
-                        };
-
-                        let heading = if yr > 0 {
-                            crate::api::sbuf!(t, " (", yr, ")")
-                        } else {
-                            t.clone()
-                        };
-                        let meta_line = match (net.is_empty(), prov.is_empty()) {
-                            (false, false) => crate::api::sbuf!(net, " · ", prov),
-                            (false, true) => net,
-                            (true, false) => prov,
-                            (true, true) => String::new(),
-                        };
-
-                        let mut info_kids = vec![strong_t(heading)];
-                        if !meta_line.is_empty() {
-                            info_kids.push(div_t("field-hint", meta_line));
-                        }
-                        if !ov.is_empty() {
-                            info_kids.push(div_t("field-hint clamp-2", ov));
-                        }
-
-                        let action = if in_lib && !cid.is_empty() {
-                            let cid_open = cid.clone();
-                            btn_s("badge ok", "In Library".to_string(), move || {
-                                add_open.set(false);
-                                app.detail_target.set(Some(DetailTarget {
-                                    item_id: cid_open.clone(),
-                                    initial_tab: "overview".to_string(),
-                                }));
-                            })
-                        } else if in_lib {
-                            span_t("badge ok", "In Library".to_string())
-                        } else {
-                            btn_dyn(
-                                || "btn xs primary",
-                                move || add_busy.get(),
-                                || "Add".to_string(),
-                                move || {
-                                    let mut payload = rc.clone();
-                                    if s_field(&payload, &["kind"]).is_empty() {
-                                        payload["kind"] = json!(if kind == "all" {
-                                            lookup_kind.get_untracked()
-                                        } else {
-                                            kind.to_string()
-                                        });
-                                    }
-                                    payload["monitored"] = json!(add_monitored.get_untracked());
-                                    payload["quality_profile"] =
-                                        json!(selected_profile.get_untracked());
-                                    if let Some(rp) = chosen_root() {
-                                        payload["root_path"] = json!(rp);
-                                    } else if let Some(obj) = payload.as_object_mut() {
-                                        obj.remove("root_path");
-                                    }
-                                    submit_add(payload, false);
-                                },
-                            )
-                        };
-
-                        el(
-                            "subbox row",
-                            vec![
-                                el(
-                                    "flex g-10 ai-start mw-0 f-1",
-                                    vec![thumb, el("mw-0 f-1", info_kids)],
-                                ),
-                                action,
-                            ],
-                        )
-                    })
-                    .collect();
-                rows.into_any()
-            })],
-        );
-
-        let shared_opts = el(
-            "subbox stack",
-            vec![
-                div_t("field-label", "Add Options".to_string()),
-                el(
-                    "two-col",
-                    vec![
-                        el(
-                            "field",
-                            vec![
-                                div_t("field-label", "Root Folder".to_string()),
-                                dyn_v(move || {
-                                    let mut opts =
-                                        vec![(String::new(), "Default for media kind".to_string())];
-                                    for r in root_choices.get() {
-                                        opts.push((r.clone(), r));
-                                    }
-                                    opts.push((
-                                        "__custom__".to_string(),
-                                        "Custom path...".to_string(),
-                                    ));
-                                    select_sig("input-sm", opts, selected_root)
-                                }),
-                            ],
-                        ),
-                        el(
-                            "field",
-                            vec![
-                                div_t("field-label", "Quality Profile".to_string()),
-                                dyn_v(move || {
-                                    let opts: Vec<(String, String)> = profile_choices
-                                        .get()
-                                        .into_iter()
-                                        .map(|p| (p.clone(), p))
-                                        .collect();
-                                    select_sig("input-sm", opts, selected_profile)
-                                }),
-                            ],
-                        ),
-                    ],
-                ),
-                show_if(
-                    move || selected_root.get() == "__custom__",
-                    move || {
-                        input_sig(
-                            "text",
-                            "",
-                            "Custom root path (e.g. /data/media/tv)",
-                            manual_root,
-                        )
-                    },
-                ),
-                el(
-                    "flex wrap",
-                    vec![
-                        checkbox_row("check-row", "Monitored", add_monitored),
-                        checkbox_row(
-                            "check-row",
-                            "Search for missing after add",
-                            search_after_add,
-                        ),
-                    ],
-                ),
-            ],
-        );
-
-        let dup_warning = dyn_v(move || {
-            let q = manual_title.get().trim().to_ascii_lowercase();
-            if q.is_empty() {
-                return empty();
-            }
-            let found = items
-                .get()
-                .into_iter()
-                .find(|it| s_field(it, &["title"]).trim().to_ascii_lowercase() == q);
-            let Some(existing) = found else {
-                return empty();
-            };
-            let eid = s_field(&existing, &["id"]).to_string();
-            let etitle = s_field(&existing, &["title"]).to_string();
-            let (_, klbl) = kind_badge_spec(&existing);
-            view! {
-                <div class="banner warn row">
-                    <span>{crate::api::sbuf!("Already in library: ", etitle, " (", klbl, ")")}</span>
-                    {btn("btn xs", "Open", move || {
-                        add_open.set(false);
-                        app.detail_target.set(Some(DetailTarget {
-                            item_id: eid.clone(),
-                            initial_tab: "overview".to_string(),
-                        }));
-                    })}
-                </div>
-            }
-            .into_any()
-        });
-
-        let mut manual_fields = vec![input_sig("text", "", "Title", manual_title), dup_warning];
-        let mut row_inputs = Vec::new();
-        if kind == "all" {
-            row_inputs.push(select_sig(
-                "input-sm",
-                vec![
-                    ("movie".to_string(), "Movie".to_string()),
-                    ("tv".to_string(), "TV Series".to_string()),
-                    ("channel_feed".to_string(), "YouTube / Feed".to_string()),
-                ],
-                manual_kind,
-            ));
-        }
-        row_inputs.push(input_sig(
-            "text",
-            "input-sm w-100",
-            "Year (opt)",
-            manual_year,
-        ));
-        row_inputs.push(input_sig(
-            "text",
-            "input-sm f-160",
-            "External ID (tmdb:123 / tvdb:123 / imdb:tt...)",
-            manual_ext_id,
-        ));
-        manual_fields.push(el("flex wrap", row_inputs));
-        manual_fields.push(btn_dyn(
-            || "btn primary",
-            move || add_busy.get(),
-            move || {
-                if add_busy.get() {
-                    "Creating...".to_string()
-                } else {
-                    "Create Catalog Item".to_string()
-                }
-            },
-            move || {
-                let t = manual_title.get_untracked().trim().to_string();
-                if t.is_empty() {
-                    app.toast("warn", "Enter a title");
-                    return;
-                }
-                let yr_raw = manual_year.get_untracked().trim().to_string();
-                let year_opt = if yr_raw.is_empty() {
-                    None
-                } else {
-                    match yr_raw.parse::<u16>() {
-                        Ok(y) if (1880..=2100).contains(&y) => Some(y),
-                        _ => {
-                            app.toast("warn", "Year must be between 1880 and 2100");
-                            return;
-                        }
-                    }
-                };
-                let ext = manual_ext_id.get_untracked().trim().to_string();
-                let k_raw = if kind == "all" {
-                    manual_kind.get_untracked()
-                } else {
-                    kind.to_string()
-                };
-                let k = if k_raw == "youtube" {
-                    "channel_feed".to_string()
-                } else {
-                    k_raw
-                };
-                let mut payload = json!({
-                    "title": t,
-                    "kind": k,
-                    "monitored": add_monitored.get_untracked(),
-                    "quality_profile": selected_profile.get_untracked(),
+                    )
                 });
-                if let Some(y) = year_opt {
-                    payload["year"] = json!(y);
-                }
-                if !ext.is_empty() {
-                    payload["external_id"] = json!(ext);
-                }
-                if k == "channel_feed" {
-                    payload["feed_type"] = json!("youtube");
-                    payload["is_youtube"] = json!(true);
-                }
-                if let Some(rp) = chosen_root() {
-                    payload["root_path"] = json!(rp);
-                }
-                submit_add(payload, true);
-            },
-        ));
 
-        let manual_details = view! {
-            <details class="subbox stack" prop:open=move || manual_open.get()>
-                <summary
-                    class="ptr fw-600 fs-13"
-                    on:click=move |ev| {
-                        ev.prevent_default();
-                        manual_open.update(|o| *o = !*o);
-                    }
-                >"Or Add Manually"</summary>
-                <div class="stack mt-8">{manual_fields}</div>
-            </details>
-        }
-        .into_any();
+            let mass_bar = show_if(
+                move || mass_edit.get() && !selected.get().is_empty(),
+                move || {
+                    el(
+                        "mass-bar",
+                        vec![
+                            span_kids(
+                                "",
+                                vec![dyn_v(move || {
+                                    strong_t(crate::api::fmt_suf(
+                                        &(selected.get().len()),
+                                        " item(s) selected",
+                                    ))
+                                })],
+                            ),
+                            el(
+                                "flex wrap",
+                                vec![
+                                    btn("btn sm", "Monitor Selected", move || {
+                                        let ids: Vec<String> =
+                                            selected.get_untracked().into_iter().collect();
+                                        fire_post_silent(
+                                            app,
+                                            "/api/v1/tv/bulk-edit".to_string(),
+                                            json!({ "ids": ids, "monitored": true }),
+                                            "Set monitored = true",
+                                            true,
+                                        );
+                                    }),
+                                    btn("btn sm danger", "Delete Selected", move || {
+                                        let ids: Vec<String> =
+                                            selected.get_untracked().into_iter().collect();
+                                        let cnt = ids.len();
+                                        app.delete_target.set(Some(DeleteTarget {
+                                            ids,
+                                            label: crate::api::fmt_suf(&(cnt), " selected items"),
+                                        }));
+                                    }),
+                                ],
+                            ),
+                        ],
+                    )
+                },
+            );
 
-        vec![
-            el("flex wrap", search_bar_kids),
-            status_banners,
-            results_list,
-            shared_opts,
-            manual_details,
-        ]
-        .into_any()
-    });
-    page_kids.push(add_modal);
+            vec![catalog_body, mass_bar].into_any()
+        });
+    page_kids.push(main_section);
 
     el("page-wrap", page_kids)
 }
@@ -3211,11 +2785,20 @@ fn youtube_workspace(app: AppState) -> AnyView {
                 subtab,
             ),
             el(
-                "flex",
+                "flex wrap g-6",
                 vec![
+                    btn_icon(
+                        "btn sm primary",
+                        IconKind::Plus,
+                        14,
+                        "Find & Add",
+                        move || {
+                            app.open_find_add("");
+                        },
+                    ),
                     input_sig("text", "input-sm", "Add @handle, URL, or UC...", add_ch_in),
                     btn_dyn(
-                        || "btn sm primary",
+                        || "btn sm",
                         move || add_ch_busy.get(),
                         move || {
                             if add_ch_busy.get() {
@@ -3234,12 +2817,13 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                 return;
                             }
                             add_ch_busy.set(true);
+                            let cur_b = app.active_bucket.get_untracked();
+                            let mut payload = json!({ "input": c, "download_enabled": true });
+                            if !cur_b.trim().is_empty() {
+                                payload["bucket_id"] = json!(cur_b);
+                            }
                             spawn_local(async move {
-                                let res = api_post(
-                                    "/api/v1/youtube/channels",
-                                    json!({ "input": c, "download_enabled": true }),
-                                )
-                                .await;
+                                let res = api_post("/api/v1/youtube/channels", payload).await;
                                 let _ = add_ch_busy.try_set(false);
                                 match res {
                                     Ok(v) => {
@@ -3411,39 +2995,89 @@ fn youtube_workspace(app: AppState) -> AnyView {
             el("auto-grid", cards)
         }
         "rss" => {
-            let list = rss_feeds.get();
+            let bf = app.active_bucket.get();
+            let list: Vec<Value> = rss_feeds
+                .get()
+                .into_iter()
+                .filter(|f| bf.is_empty() || s_field(f, &["bucket_id"]) == bf)
+                .collect();
             if list.is_empty() {
-                return empty_state(
-                    "No RSS or podcast feeds",
-                    "Add an RSS/podcast feed URL via Operations or API to track episodes.",
+                return el(
+                    "empty-state stack ai-c g-8",
+                    vec![
+                        strong_t("No RSS or podcast feeds".to_string()),
+                        div_t(
+                            "field-hint",
+                            "Search podcasts by name or paste any RSS feed URL using Find & Add."
+                                .to_string(),
+                        ),
+                        btn_icon(
+                            "btn sm primary",
+                            IconKind::Plus,
+                            14,
+                            "Find & Add",
+                            move || {
+                                app.open_find_add("");
+                            },
+                        ),
+                    ],
                 );
             }
             let cards: Vec<AnyView> = list
                 .into_iter()
                 .map(|f| {
-                    el(
-                        "card",
-                        vec![
-                            strong_cls(
-                                "sensitive-text",
-                                s_field(&f, &["title", "name"]).to_string(),
-                            ),
-                            div_t(
-                                "field-hint trunc",
-                                s_field(&f, &["feed_url", "url", "id"]).to_string(),
-                            ),
-                        ],
-                    )
+                    let fid = s_field(&f, &["id"]).to_string();
+                    let bid = s_field(&f, &["bucket_id"]).to_string();
+                    let b_badge = bucket_badge_view(app, &bid);
+                    let mut card_kids = vec![
+                        el(
+                            "row",
+                            vec![
+                                strong_cls(
+                                    "sensitive-text",
+                                    s_field(&f, &["title", "name"]).to_string(),
+                                ),
+                                b_badge.unwrap_or_else(empty),
+                            ],
+                        ),
+                        div_t(
+                            "field-hint trunc",
+                            s_field(&f, &["feed_url", "url", "id"]).to_string(),
+                        ),
+                    ];
+                    if !fid.is_empty() {
+                        card_kids.push(bucket_select_inline(
+                            app,
+                            bid,
+                            crate::api::fmt_pre("/api/v1/feeds/rss/", &(url_encode(&fid))),
+                        ));
+                    }
+                    el("card", card_kids)
                 })
                 .collect();
             el("auto-grid", cards)
         }
         _ => {
-            let list = channels.get();
+            let bf = app.active_bucket.get();
+            let list: Vec<Value> = channels
+                .get()
+                .into_iter()
+                .filter(|ch| bf.is_empty() || s_field(ch, &["bucket_id"]) == bf)
+                .collect();
             if list.is_empty() {
-                return empty_state(
-                    "No YouTube channels yet",
-                    "Add a @handle, channel URL, or UC... ID above, or connect via Google Sign-In / Takeout CSV.",
+                return el(
+                    "empty-state stack ai-c g-8",
+                    vec![
+                        strong_t("No YouTube channels in this view".to_string()),
+                        div_t(
+                            "field-hint",
+                            "Search YouTube channels by name, paste a @handle/URL, or connect via Google Sign-In."
+                                .to_string(),
+                        ),
+                        btn_icon("btn sm primary", IconKind::Plus, 14, "Find & Add", move || {
+                            app.open_find_add("");
+                        }),
+                    ],
                 );
             }
             let cards: Vec<AnyView> = list
@@ -3454,6 +3088,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                     let handle = s_field(&ch, &["handle", "channel_url", "url"]).to_string();
                     let source = s_field(&ch, &["source"]).to_string();
                     let last_err = s_field(&ch, &["last_error"]).to_string();
+                    let ch_bucket = s_field(&ch, &["bucket_id"]).to_string();
                     let dl_cnt = i_field(&ch, &["downloaded_count"]);
                     let q_cnt = i_field(&ch, &["queued_count"]);
                     let enabled = b_field(&ch, &["download_enabled", "enabled", "auto_download"]);
@@ -3461,6 +3096,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                     let id_t_cmp = id.clone();
                     let id_p = id.clone();
                     let id_p_cmp = id.clone();
+                    let b_badge = bucket_badge_view(app, &ch_bucket);
 
                     let mut card_kids = vec![
                         el(
@@ -3473,9 +3109,15 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                         div_t("field-hint trunc", handle),
                                     ],
                                 ),
-                                status_badge(
-                                    if enabled { "ok" } else { "info" },
-                                    if enabled { "Active" } else { "Paused" }.to_string(),
+                                el(
+                                    "flex g-4 ai-c",
+                                    vec![
+                                        b_badge.unwrap_or_else(empty),
+                                        status_badge(
+                                            if enabled { "ok" } else { "info" },
+                                            if enabled { "Active" } else { "Paused" }.to_string(),
+                                        ),
+                                    ],
                                 ),
                             ],
                         ),
@@ -3498,8 +3140,16 @@ fn youtube_workspace(app: AppState) -> AnyView {
                         card_kids.push(div_t("banner warn", last_err));
                     }
                     card_kids.push(el(
-                        "flex wrap",
+                        "flex wrap ai-c g-6",
                         vec![
+                            bucket_select_inline(
+                                app,
+                                ch_bucket,
+                                crate::api::fmt_pre(
+                                    "/api/v1/youtube/channels/",
+                                    &(url_encode(&id)),
+                                ),
+                            ),
                             btn_dyn(
                                 || "btn xs",
                                 move || toggle_ch_busy.get().as_deref() == Some(id_t_cmp.as_str()),

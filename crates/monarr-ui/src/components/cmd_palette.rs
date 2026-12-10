@@ -26,6 +26,7 @@ enum CmdAction {
     Detail(String),
     TransferInspect(String),
     LiveTvChannel(String),
+    FindAdd(String),
     AddTorrent,
     PauseAllTransfers,
     ResumeAllTransfers,
@@ -338,6 +339,12 @@ pub fn cmd_palette() -> AnyView {
 
         if is_admin {
             all.push(CmdEntry {
+                group: "Media",
+                title: "Find & Add Show, Movie, YouTube or Podcast".to_string(),
+                subtitle: "Search all sources and assign to a Library bucket".to_string(),
+                action: CmdAction::FindAdd(String::new()),
+            });
+            all.push(CmdEntry {
                 group: "BT Action",
                 title: "Add Torrent / Magnet".to_string(),
                 subtitle: "Upload .torrent file or add magnet URI".to_string(),
@@ -470,15 +477,26 @@ pub fn cmd_palette() -> AnyView {
             }
         }
 
-        all.into_iter()
+        let mut out: Vec<CmdEntry> = all
+            .into_iter()
             .filter(|e| {
                 q.is_empty()
                     || e.title.to_ascii_lowercase().contains(&q)
                     || e.subtitle.to_ascii_lowercase().contains(&q)
                     || e.group.to_ascii_lowercase().contains(&q)
             })
-            .take(24)
-            .collect()
+            .take(23)
+            .collect();
+        let raw_q = query.get().trim().to_string();
+        if is_admin && !raw_q.is_empty() {
+            out.push(CmdEntry {
+                group: "Find & Add",
+                title: crate::api::fmt_wrap("Find & Add \"", &raw_q, "\""),
+                subtitle: "Search across TV, Movies, YouTube & Podcasts".to_string(),
+                action: CmdAction::FindAdd(raw_q),
+            });
+        }
+        out
     };
 
     let run_action = move |act: CmdAction| {
@@ -496,6 +514,9 @@ pub fn cmd_palette() -> AnyView {
             CmdAction::LiveTvChannel(id) => {
                 app.livetv_focus_channel.set(Some(id));
                 app.navigate(Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio)));
+            }
+            CmdAction::FindAdd(q) => {
+                app.open_find_add(q);
             }
             CmdAction::AddTorrent => {
                 app.transfer_add_open.set(true);

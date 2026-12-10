@@ -1954,6 +1954,41 @@ pub trait ControlPlane: Send + Sync {
     async fn mcp_audit_list(&self, _limit: usize) -> Result<Value> {
         Ok(serde_json::json!({ "items": [] }))
     }
+
+    // -------------------------------------------------------------------------
+    // Library Buckets & Unified Multi-Source Search / Add
+    // -------------------------------------------------------------------------
+
+    async fn list_buckets(&self) -> Result<Value> {
+        Ok(serde_json::json!({ "buckets": [] }))
+    }
+    async fn create_bucket(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::Internal("buckets not implemented".into()))
+    }
+    async fn update_bucket(&self, _id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::Internal("buckets not implemented".into()))
+    }
+    async fn delete_bucket(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::Internal("buckets not implemented".into()))
+    }
+    async fn catalog_item_buckets(&self) -> Result<std::collections::HashMap<String, String>> {
+        Ok(std::collections::HashMap::new())
+    }
+    async fn update_library_item(&self, _id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::Internal(
+            "library item update not implemented".into(),
+        ))
+    }
+    async fn unified_search(&self, _query: &str, _sources: Option<&str>) -> Result<Value> {
+        Err(MonarrError::Internal(
+            "unified search not implemented".into(),
+        ))
+    }
+    async fn unified_search_add(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::Internal(
+            "unified search add not implemented".into(),
+        ))
+    }
 }
 
 /// Opaque authenticated caller context returned by [`McpHttpBridge::authorize_http_token`]

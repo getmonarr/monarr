@@ -1,3 +1,4 @@
+pub mod buckets;
 pub mod globe;
 pub mod horizon;
 pub mod livetv;
@@ -14,6 +15,10 @@ mod profiles;
 mod schema;
 mod transfers;
 
+pub use buckets::{
+    slugify_bucket_id, validate_bucket_fields, validate_safe_root_path, LibraryBucketPatch,
+    LibraryBucketRow, NewLibraryBucketInput, ALLOWED_BUCKET_COLORS,
+};
 pub use globe::GlobeFlowDeltaRow;
 pub use metadata::{CatalogArtworkRow, MetadataCoverageStats, MetadataSyncStateRow};
 pub use quota::PersistentHourlyQuotaBudget;

@@ -105,6 +105,7 @@ use monarr_web::{WebAppState, WebServerModule};
 mod adapters;
 mod bootstrap;
 mod control;
+mod control_buckets_search;
 mod control_core;
 mod control_ecosystem;
 mod control_media;

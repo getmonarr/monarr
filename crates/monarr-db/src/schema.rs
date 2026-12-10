@@ -41,6 +41,7 @@ const MIGRATION_0030: &str = include_str!("../migrations/0030_transition_service
 const MIGRATION_0031: &str = include_str!("../migrations/0031_livetv_dispatcharr.sql");
 const MIGRATION_0032: &str =
     include_str!("../migrations/0032_audit_timing_bindings_and_indexes.sql");
+const MIGRATION_0033: &str = include_str!("../migrations/0033_library_buckets.sql");
 
 fn validate_sqlite_table_ident(table: &str) -> Result<()> {
     if table.is_empty()
@@ -979,6 +980,75 @@ impl Database {
             return Ok(());
         }
         apply_sql_migration_tx(conn, 32, "migration 0032", MIGRATION_0032)?;
+        if max_version < 33 {
+            return Ok(());
+        }
+        apply_migration_tx(conn, 33, "migration 0033", |tx| {
+            tx.execute_batch(MIGRATION_0033)
+                .map_err(|e| MonarrError::Database(format!("migration 0033 failed: {e}")))?;
+            ensure_table_columns(
+                tx,
+                "migration 0033",
+                "catalog_items",
+                &[(
+                    "bucket_id",
+                    "ALTER TABLE catalog_items ADD COLUMN bucket_id TEXT",
+                )],
+            )?;
+            ensure_table_columns(
+                tx,
+                "migration 0033",
+                "youtube_channels",
+                &[(
+                    "bucket_id",
+                    "ALTER TABLE youtube_channels ADD COLUMN bucket_id TEXT",
+                )],
+            )?;
+            ensure_table_columns(
+                tx,
+                "migration 0033",
+                "rss_feeds",
+                &[(
+                    "bucket_id",
+                    "ALTER TABLE rss_feeds ADD COLUMN bucket_id TEXT",
+                )],
+            )?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_catalog_items_bucket
+                     ON catalog_items(bucket_id);
+                 CREATE INDEX IF NOT EXISTS idx_youtube_channels_bucket
+                     ON youtube_channels(bucket_id);
+                 CREATE INDEX IF NOT EXISTS idx_rss_feeds_bucket
+                     ON rss_feeds(bucket_id);",
+            )
+            .map_err(|e| MonarrError::Database(format!("migration 0033 indexes failed: {e}")))?;
+            let existing_buckets: i64 = tx
+                .query_row("SELECT COUNT(*) FROM library_buckets", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(format!("migration 0033 count failed: {e}")))?;
+            if existing_buckets == 0 {
+                let now = Utc::now().to_rfc3339();
+                tx.execute(
+                    "INSERT OR IGNORE INTO library_buckets (id, name, color, icon, default_root_path, default_quality_profile, sort_order, created_at)
+                     VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6)",
+                    params!["kids-shows", "Kids' Shows", "amber", "sparkles", 10i64, &now],
+                )
+                .map_err(|e| MonarrError::Database(format!("migration 0033 seed kids-shows failed: {e}")))?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO library_buckets (id, name, color, icon, default_root_path, default_quality_profile, sort_order, created_at)
+                     VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6)",
+                    params!["my-channels", "My Channels", "emerald", "tv", 20i64, &now],
+                )
+                .map_err(|e| MonarrError::Database(format!("migration 0033 seed my-channels failed: {e}")))?;
+            }
+            tx.execute(
+                "UPDATE catalog_items
+                 SET bucket_id = 'kids-shows'
+                 WHERE bucket_id IS NULL AND lower(root_path) LIKE '%/kids/%'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(format!("migration 0033 backfill failed: {e}")))?;
+            Ok(())
+        })?;
         Ok(())
     }
 }

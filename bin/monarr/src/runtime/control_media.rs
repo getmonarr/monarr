@@ -8,6 +8,18 @@ impl MonarrRuntime {
         let prov = self.media.provenance_for_item(item_id).await?;
         let mut val =
             serde_json::to_value(prov).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if let Some(item_obj) = val.get_mut("item").and_then(Value::as_object_mut) {
+            let bucket_id = self
+                .db
+                .get_catalog_item_bucket(item_id)
+                .await
+                .ok()
+                .flatten();
+            item_obj.insert(
+                "bucket_id".to_string(),
+                bucket_id.map(Value::String).unwrap_or(Value::Null),
+            );
+        }
         #[cfg(feature = "plex")]
         if let Some(obj) = val.as_object_mut() {
             let plex_item = self

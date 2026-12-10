@@ -324,13 +324,48 @@ impl ControlPlane for MonarrRuntime {
                 }
             }
         }
-        let parsed: AddCatalogRequest = serde_json::from_value(req.clone())
+        let bucket_id = req
+            .get("bucket_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let bucket_row = match bucket_id.as_deref() {
+            Some(bid) => Some(
+                self.db
+                    .get_library_bucket(bid)
+                    .await?
+                    .ok_or_else(|| MonarrError::NotFound(format!("bucket '{bid}' not found")))?,
+            ),
+            None => None,
+        };
+        let mut parsed: AddCatalogRequest = serde_json::from_value(req.clone())
             .map_err(|e| MonarrError::Parse(format!("invalid library item payload: {e}")))?;
+        if parsed.root_path.is_none() {
+            if let Some(ref rp) = bucket_row
+                .as_ref()
+                .and_then(|b| b.default_root_path.clone())
+            {
+                parsed.root_path = Some(std::path::PathBuf::from(rp));
+            }
+        }
+        if parsed.quality_profile.is_none() {
+            if let Some(ref qp) = bucket_row
+                .as_ref()
+                .and_then(|b| b.default_quality_profile.clone())
+            {
+                parsed.quality_profile = Some(qp.clone());
+            }
+        }
         self.gate(Self::media_kind_module(parsed.kind))?;
         let hints: AddItemMetadataHints = serde_json::from_value(req).unwrap_or_default();
         self.ensure_mutations_allowed_for_kind(parsed.kind, "add_library_item")
             .await?;
-        self.media.add_item_with_hints(parsed, hints).await
+        let item = self.media.add_item_with_hints(parsed, hints).await?;
+        if let Some(ref bid) = bucket_id {
+            self.db.set_catalog_item_bucket(&item.id, Some(bid)).await?;
+        }
+        Ok(item)
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
@@ -1335,7 +1370,33 @@ impl ControlPlane for MonarrRuntime {
                 MonarrError::Parse(format!("invalid interactive_search payload: {e}"))
             })?
         };
-        let report = self.media.interactive_search(item_id, parsed).await?;
+        let include_youtube = parsed.include_youtube.unwrap_or(false);
+        let custom_query = parsed.query.clone();
+        let node_id = parsed.node_id.clone();
+        let mut report = self.media.interactive_search(item_id, parsed).await?;
+        #[cfg(feature = "media-feeds")]
+        if report.results.is_empty() || include_youtube {
+            let mut yt_q = custom_query
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| report.item.title.clone());
+            if custom_query.is_none() {
+                if let Some(ref nid) = node_id {
+                    if let Ok(nodes) = self.db.list_catalog_nodes(item_id).await {
+                        if let Some(node) = nodes.into_iter().find(|n| &n.id == nid) {
+                            if !node.title.trim().is_empty()
+                                && !node.title.eq_ignore_ascii_case(&report.item.title)
+                            {
+                                yt_q = format!("{} {}", report.item.title, node.title);
+                            }
+                        }
+                    }
+                }
+            }
+            report.youtube_candidates = self.fetch_interactive_youtube_fallback(&yt_q).await;
+        }
         serde_json::to_value(report).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -2410,6 +2471,11 @@ impl ControlPlane for MonarrRuntime {
         let q = query.get("q").and_then(Value::as_str);
         let download_enabled = query.get("download_enabled").and_then(Value::as_bool);
         let source = query.get("source").and_then(Value::as_str);
+        let bucket_id = query
+            .get("bucket_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let limit = query
             .get("limit")
             .and_then(Value::as_u64)
@@ -2420,9 +2486,21 @@ impl ControlPlane for MonarrRuntime {
             .and_then(Value::as_u64)
             .map(|n| n as usize)
             .unwrap_or(0);
-        self.youtube
+        let mut res = self
+            .youtube
             .list_channels(q, download_enabled, source, limit, offset)
-            .await
+            .await?;
+        if let Some(bf) = bucket_id {
+            if let Some(arr) = res.get_mut("items").and_then(Value::as_array_mut) {
+                arr.retain(|it| it.get("bucket_id").and_then(Value::as_str) == Some(bf));
+                let len = arr.len();
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("count".to_string(), json!(len));
+                    obj.insert("total".to_string(), json!(len));
+                }
+            }
+        }
+        Ok(res)
     }
 
     #[cfg(feature = "media-feeds")]
@@ -4663,5 +4741,38 @@ impl ControlPlane for MonarrRuntime {
     async fn mcp_audit_list(&self, limit: usize) -> Result<Value> {
         let rows = self.db.list_mcp_audit(limit.clamp(1, 200)).await?;
         Ok(json!({ "items": rows }))
+    }
+
+    async fn list_buckets(&self) -> Result<Value> {
+        self.cp_list_buckets().await
+    }
+
+    async fn create_bucket(&self, req: Value) -> Result<Value> {
+        self.cp_create_bucket(req).await
+    }
+
+    async fn update_bucket(&self, id: &str, req: Value) -> Result<Value> {
+        self.cp_update_bucket(id, req).await
+    }
+
+    async fn delete_bucket(&self, id: &str) -> Result<Value> {
+        self.cp_delete_bucket(id).await
+    }
+
+    async fn catalog_item_buckets(&self) -> Result<std::collections::HashMap<String, String>> {
+        self.db.list_catalog_item_buckets().await
+    }
+
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    async fn update_library_item(&self, id: &str, req: Value) -> Result<Value> {
+        self.cp_update_library_item(id, req).await
+    }
+
+    async fn unified_search(&self, query: &str, sources: Option<&str>) -> Result<Value> {
+        self.cp_unified_search(query, sources).await
+    }
+
+    async fn unified_search_add(&self, req: Value) -> Result<Value> {
+        self.cp_unified_search_add(req).await
     }
 }

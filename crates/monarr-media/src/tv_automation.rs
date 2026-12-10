@@ -4252,6 +4252,7 @@ impl MediaManager {
                     season: None,
                     profile: None,
                     user_invoked: Some(true),
+                    ..Default::default()
                 },
             )
             .await?;
@@ -7810,6 +7811,7 @@ impl MediaManager {
                                 season: None,
                                 profile: None,
                                 user_invoked: Some(false),
+                                ..Default::default()
                             },
                         )
                         .await;

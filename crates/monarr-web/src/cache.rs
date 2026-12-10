@@ -281,11 +281,22 @@ impl WebReadCache {
                     .library_artwork_enrichment()
                     .await
                     .unwrap_or_else(|_| json!({ "artwork_mode": "off", "items": {} }));
+                let item_buckets = st.control.catalog_item_buckets().await.unwrap_or_default();
                 let now = chrono::Utc::now();
                 let mut enriched = Vec::with_capacity(items.len());
                 for item in items.iter() {
                     let mut val = enrich_library_item_value(item, now);
                     apply_plex_enrichment_to_value(&mut val, &item.id, &art_enrich);
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "bucket_id".to_string(),
+                            item_buckets
+                                .get(&item.id)
+                                .cloned()
+                                .map(Value::String)
+                                .unwrap_or(Value::Null),
+                        );
+                    }
                     sanitize_unsigned_artwork_urls(&mut val);
                     enriched.push(val);
                 }

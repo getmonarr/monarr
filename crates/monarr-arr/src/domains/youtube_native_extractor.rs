@@ -1101,6 +1101,235 @@ pub async fn search_videos_innertube(
     Ok(parse_innertube_search_response(&val, limit))
 }
 
+fn normalize_yt_thumb(raw: Option<&str>) -> Option<String> {
+    let u = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if u.starts_with("//") {
+        Some(format!("https:{u}"))
+    } else if u.starts_with("http://") {
+        Some(u.replacen("http://", "https://", 1))
+    } else {
+        Some(u.to_string())
+    }
+}
+
+fn collect_search_channels(
+    node: &Value,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<Value>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match node {
+        Value::Object(map) => {
+            if let Some(cr) = map.get("channelRenderer") {
+                if let Some(cid) = cr.get("channelId").and_then(Value::as_str) {
+                    if !cid.is_empty() && seen.insert(cid.to_string()) {
+                        let title =
+                            extract_text(cr.get("title")).unwrap_or_else(|| cid.to_string());
+                        let handle = cr
+                            .pointer("/navigationEndpoint/browseEndpoint/canonicalBaseUrl")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim_start_matches('/').to_string())
+                            .filter(|s| !s.is_empty());
+                        let subs = extract_text(cr.get("subscriberCountText"))
+                            .or_else(|| extract_text(cr.get("videoCountText")));
+                        let subtitle = match (&handle, &subs) {
+                            (Some(h), Some(s)) if h.starts_with('@') => format!("{h} · {s}"),
+                            (Some(h), None) if h.starts_with('@') => h.clone(),
+                            (_, Some(s)) => s.clone(),
+                            _ => "YouTube Channel".to_string(),
+                        };
+                        let overview = extract_text(cr.get("descriptionSnippet"));
+                        let raw_thumb = cr
+                            .pointer("/thumbnail/thumbnails")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.last())
+                            .and_then(|t| t.get("url"))
+                            .and_then(Value::as_str);
+                        let thumbnail_url = normalize_yt_thumb(raw_thumb);
+                        let channel_url = format!("https://www.youtube.com/channel/{cid}");
+                        out.push(json!({
+                            "channel_id": cid,
+                            "title": title,
+                            "subtitle": subtitle,
+                            "handle": handle,
+                            "thumbnail_url": thumbnail_url,
+                            "overview": overview,
+                            "channel_url": channel_url,
+                        }));
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_search_channels(v, seen, out, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_search_channels(v, seen, out, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_channels_from_videos(
+    node: &Value,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<Value>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match node {
+        Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer") {
+                let cid = vr
+                    .pointer("/ownerText/runs/0/navigationEndpoint/browseEndpoint/browseId")
+                    .or_else(|| {
+                        vr.pointer(
+                            "/longBylineText/runs/0/navigationEndpoint/browseEndpoint/browseId",
+                        )
+                    })
+                    .and_then(Value::as_str)
+                    .filter(|s| s.starts_with("UC"));
+                if let Some(cid) = cid {
+                    if seen.insert(cid.to_string()) {
+                        let channel_title = extract_text(
+                            vr.get("ownerText")
+                                .or_else(|| vr.get("longBylineText"))
+                                .or_else(|| vr.get("shortBylineText")),
+                        )
+                        .unwrap_or_else(|| cid.to_string());
+                        let video_title = extract_text(vr.get("title"));
+                        let raw_thumb = vr
+                            .pointer("/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/thumbnail/thumbnails")
+                            .or_else(|| vr.pointer("/thumbnail/thumbnails"))
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.last())
+                            .and_then(|t| t.get("url"))
+                            .and_then(Value::as_str);
+                        let thumbnail_url = normalize_yt_thumb(raw_thumb);
+                        let channel_url = format!("https://www.youtube.com/channel/{cid}");
+                        out.push(json!({
+                            "channel_id": cid,
+                            "title": channel_title,
+                            "subtitle": "YouTube Channel",
+                            "handle": Value::Null,
+                            "thumbnail_url": thumbnail_url,
+                            "overview": video_title,
+                            "channel_url": channel_url,
+                        }));
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_channels_from_videos(v, seen, out, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_channels_from_videos(v, seen, out, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract deduplicated YouTube channels from an InnerTube `/youtubei/v1/search` response.
+pub fn parse_innertube_channel_search_response(val: &Value, limit: usize) -> Vec<Value> {
+    let limit = limit.clamp(1, 10);
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(limit);
+    collect_search_channels(val, &mut seen, &mut out, limit);
+    if out.len() < limit {
+        collect_channels_from_videos(val, &mut seen, &mut out, limit);
+    }
+    out
+}
+
+/// Search YouTube channels via pure-Rust InnerTube `/youtubei/v1/search`.
+pub async fn search_channels_innertube(
+    http: &reqwest::Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let clean_query: String = query
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if clean_query.is_empty() {
+        return Err(MonarrError::Parse("search query cannot be empty".into()));
+    }
+    let limit = limit.clamp(1, 10);
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20241120.01.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "query": clean_query,
+    });
+
+    let mut resp = http
+        .post(INNERTUBE_SEARCH_URL)
+        .header(reqwest::header::USER_AGENT, UA_WEB)
+        .timeout(Duration::from_secs(8))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| MonarrError::Network(format!("youtube channel search failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(MonarrError::Network(format!(
+            "youtube channel search returned HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| MonarrError::Network(format!("youtube channel search read failed: {e}")))?
+    {
+        let remaining = MAX_INNERTUBE_SEARCH_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+
+    let val: Value = serde_json::from_slice(&buf)
+        .map_err(|e| MonarrError::Network(format!("youtube channel search invalid JSON: {e}")))?;
+    Ok(parse_innertube_channel_search_response(&val, limit))
+}
+
 #[allow(dead_code)]
 fn _arc_keepalive(_a: Arc<()>) {}
 
@@ -1291,6 +1520,61 @@ mod tests {
         assert_eq!(
             rows[0]["webpage_url"],
             "https://www.youtube.com/watch?v=RH9qr5iXpIA"
+        );
+    }
+
+    #[test]
+    fn parses_and_deduplicates_innertube_channel_search_results() {
+        let payload = json!({
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "itemSectionRenderer": {
+                                    "contents": [
+                                        {
+                                            "channelRenderer": {
+                                                "channelId": "UC5PYHgAzJ1wLEidB58SK6Xw",
+                                                "title": { "simpleText": "Blippi - Educational Videos for Kids" },
+                                                "subscriberCountText": { "simpleText": "22M subscribers" },
+                                                "descriptionSnippet": { "runs": [{ "text": "Learn with Blippi!" }] },
+                                                "navigationEndpoint": { "browseEndpoint": { "canonicalBaseUrl": "/@Blippi" } },
+                                                "thumbnail": { "thumbnails": [{ "url": "//yt3.ggpht.com/blippi=s176" }] }
+                                            }
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "RH9qr5iXpIA",
+                                                "title": { "runs": [{ "text": "Blippi Visits the Fire Station" }] },
+                                                "ownerText": {
+                                                    "runs": [{
+                                                        "text": "Blippi - Educational Videos for Kids",
+                                                        "navigationEndpoint": { "browseEndpoint": { "browseId": "UC5PYHgAzJ1wLEidB58SK6Xw" } }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let rows = parse_innertube_channel_search_response(&payload, 5);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["channel_id"], "UC5PYHgAzJ1wLEidB58SK6Xw");
+        assert_eq!(rows[0]["title"], "Blippi - Educational Videos for Kids");
+        assert_eq!(rows[0]["subtitle"], "@Blippi · 22M subscribers");
+        assert_eq!(
+            rows[0]["channel_url"],
+            "https://www.youtube.com/channel/UC5PYHgAzJ1wLEidB58SK6Xw"
+        );
+        assert_eq!(
+            rows[0]["thumbnail_url"],
+            "https://yt3.ggpht.com/blippi=s176"
         );
     }
 }

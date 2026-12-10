@@ -749,6 +749,12 @@
   .ops-step .btn {
     min-width: 44px;
   }
+  .bucket-pill,
+  .bucket-add-chip,
+  .bucket-del-btn,
+  .bucket-inline-sel {
+    min-height: 44px;
+  }
   .backdrop {
     padding: 10px;
   }

@@ -530,6 +530,9 @@ pub struct AppState {
     pub display_popover_open: RwSignal<bool>,
     pub detail_target: RwSignal<Option<DetailTarget>>,
     pub isearch_target: RwSignal<Option<ISearchTarget>>,
+    pub find_add_open: RwSignal<Option<String>>,
+    pub buckets: RwSignal<Vec<Value>>,
+    pub active_bucket: RwSignal<String>,
     pub danger_confirm: RwSignal<Option<DangerConfirmReq>>,
     pub delete_target: RwSignal<Option<DeleteTarget>>,
     pub transfer_remove_target: RwSignal<Option<TransferRemoveTarget>>,
@@ -610,6 +613,9 @@ impl AppState {
             display_popover_open: RwSignal::new(false),
             detail_target: RwSignal::new(None),
             isearch_target: RwSignal::new(None),
+            find_add_open: RwSignal::new(None),
+            buckets: RwSignal::new(Vec::new()),
+            active_bucket: RwSignal::new(String::new()),
             danger_confirm: RwSignal::new(None),
             delete_target: RwSignal::new(None),
             transfer_remove_target: RwSignal::new(None),
@@ -755,6 +761,25 @@ impl AppState {
 
     pub fn trigger_refresh(&self) {
         self.refresh_tick.update(|n| *n += 1);
+    }
+
+    pub fn open_find_add(&self, initial_query: impl Into<String>) {
+        self.find_add_open.set(Some(initial_query.into()));
+    }
+
+    pub fn refresh_buckets(&self) {
+        let buckets = self.buckets;
+        crate::api::spawn_req_res(
+            "GET",
+            "/api/v1/buckets".to_string(),
+            None,
+            Box::new(move |res| {
+                if let Ok(v) = res {
+                    let list = crate::api::arr_field(&v, &["buckets", "items"]).to_vec();
+                    let _ = buckets.try_set(list);
+                }
+            }),
+        );
     }
 
     pub fn module_status(&self, id: &str) -> ModuleStatus {

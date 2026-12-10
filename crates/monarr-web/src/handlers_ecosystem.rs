@@ -668,6 +668,7 @@ pub(crate) struct YouTubeChannelsParams {
     q: Option<String>,
     download_enabled: Option<bool>,
     source: Option<String>,
+    bucket_id: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -1039,6 +1040,7 @@ pub(crate) async fn api_youtube_channels_list(
         "q": q.q,
         "download_enabled": q.download_enabled,
         "source": q.source,
+        "bucket_id": q.bucket_id,
         "limit": q.limit.unwrap_or(200).clamp(1, 500),
         "offset": q.offset.unwrap_or(0),
     });

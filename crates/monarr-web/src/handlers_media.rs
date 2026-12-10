@@ -75,6 +75,7 @@ pub(crate) fn enrich_library_item_value(
     if let Some(obj) = val.as_object_mut() {
         obj.insert("availability_state".into(), json!(avail_state));
         obj.insert("effective_release_date".into(), json!(eff_date));
+        obj.entry("bucket_id".to_string()).or_insert(Value::Null);
     }
     sanitize_unsigned_artwork_urls(&mut val);
     val
@@ -160,8 +161,15 @@ pub(crate) struct LibraryParams {
     q: Option<String>,
     availability: Option<String>,
     status: Option<String>,
+    bucket_id: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct UnifiedSearchParams {
+    q: Option<String>,
+    sources: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -267,9 +275,20 @@ pub(crate) async fn api_library_list(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
+    let bucket_filter = p
+        .bucket_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let has_paging = p.offset.is_some() || p.limit.is_some();
 
-    if kind.is_none() && q_needle.is_none() && avail_filter.is_none() && !has_paging {
+    if kind.is_none()
+        && q_needle.is_none()
+        && avail_filter.is_none()
+        && bucket_filter.is_none()
+        && !has_paging
+    {
         return match cache.get_library_full_json(&st).await {
             Ok(bytes) => bytes_json_response((*bytes).clone()),
             Err(e) => monarr_err_response(&e),
@@ -280,10 +299,15 @@ pub(crate) async fn api_library_list(
         Ok(v) => v,
         Err(e) => return monarr_err_response(&e),
     };
+    let item_buckets = st.control.catalog_item_buckets().await.unwrap_or_default();
     let now = chrono::Utc::now();
     let matched: Vec<&CatalogItem> = items
         .iter()
         .filter(|item| kind.is_none_or(|k| item.kind == k))
+        .filter(|item| match bucket_filter.as_deref() {
+            Some(bf) => item_buckets.get(&item.id).map(String::as_str) == Some(bf),
+            None => true,
+        })
         .filter(|item| {
             let Some(ref q) = q_needle else {
                 return true;
@@ -337,6 +361,16 @@ pub(crate) async fn api_library_list(
             .map(|item| {
                 let mut val = enrich_library_item_value(item, now);
                 apply_plex_enrichment_to_value(&mut val, &item.id, &art_enrich);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "bucket_id".to_string(),
+                        item_buckets
+                            .get(&item.id)
+                            .cloned()
+                            .map(Value::String)
+                            .unwrap_or(Value::Null),
+                    );
+                }
                 val
             })
             .collect();
@@ -355,6 +389,16 @@ pub(crate) async fn api_library_list(
             .map(|item| {
                 let mut val = enrich_library_item_value(item, now);
                 apply_plex_enrichment_to_value(&mut val, &item.id, &art_enrich);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "bucket_id".to_string(),
+                        item_buckets
+                            .get(&item.id)
+                            .cloned()
+                            .map(Value::String)
+                            .unwrap_or(Value::Null),
+                    );
+                }
                 val
             })
             .collect();
@@ -379,8 +423,137 @@ pub(crate) async fn api_library_add(
         Ok(item) => {
             cache.invalidate_library_and_wanted().await;
             let mut val = serde_json::to_value(&item).unwrap_or(Value::Null);
+            let buckets = st.control.catalog_item_buckets().await.unwrap_or_default();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "bucket_id".to_string(),
+                    buckets
+                        .get(&item.id)
+                        .cloned()
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                );
+            }
             sanitize_unsigned_artwork_urls(&mut val);
             (StatusCode::CREATED, Json(val)).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
+}
+
+pub(crate) async fn api_library_update(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.update_library_item(&id, body).await {
+        Ok(mut v) => {
+            cache.invalidate_library_and_wanted().await;
+            sanitize_unsigned_artwork_urls(&mut v);
+            Json(v).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
+}
+
+pub(crate) async fn api_buckets_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.list_buckets().await)
+}
+
+pub(crate) async fn api_buckets_create(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.create_bucket(body).await {
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
+}
+
+pub(crate) async fn api_buckets_update(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.update_bucket(&id, body).await {
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
+}
+
+pub(crate) async fn api_buckets_delete(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.delete_bucket(&id).await {
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
+}
+
+pub(crate) async fn api_unified_search(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(p): Query<UnifiedSearchParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let q = p.q.as_deref().map(str::trim).unwrap_or("");
+    if q.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "query 'q' cannot be empty");
+    }
+    json_control_result(st.control.unified_search(q, p.sources.as_deref()).await)
+}
+
+pub(crate) async fn api_unified_search_add(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.unified_search_add(body).await {
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            (StatusCode::CREATED, Json(v)).into_response()
         }
         Err(e) => monarr_err_response(&e),
     }

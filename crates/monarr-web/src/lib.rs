@@ -80,7 +80,8 @@ use crate::handlers_ecosystem::{
 };
 use crate::handlers_media::{
     api_activity_blocklist, api_activity_blocklist_delete, api_activity_history,
-    api_activity_queue, api_artwork_candidates, api_artwork_pin, api_calendar, api_collections,
+    api_activity_queue, api_artwork_candidates, api_artwork_pin, api_buckets_create,
+    api_buckets_delete, api_buckets_list, api_buckets_update, api_calendar, api_collections,
     api_collections_sync_plex, api_hunt_run, api_hygiene_evaluate, api_integrity_scan,
     api_library_add, api_library_discover, api_library_external_id_add, api_library_grab,
     api_library_interactive_search, api_library_list, api_library_node_add,
@@ -101,7 +102,8 @@ use crate::handlers_media::{
     api_retention_rule_delete, api_retention_rule_upsert, api_retention_rules_list,
     api_scoring_explain, api_subtitles_scan, api_transcode_execute, api_transcode_plan,
     api_tv_detail, api_tv_monitor, api_tv_refresh_metadata, api_tv_release_metrics,
-    api_tv_rss_sync, api_wanted_cutoff, api_wanted_missing, api_wanted_unreleased,
+    api_tv_rss_sync, api_unified_search, api_unified_search_add, api_wanted_cutoff,
+    api_wanted_missing, api_wanted_unreleased,
 };
 use crate::handlers_transfers::{
     api_crossseed_btn_hashes, api_guardian_audit, api_guardian_btn_account, api_guardian_btn_intel,
@@ -272,6 +274,16 @@ fn build_router_with_telemetry_live_config_and_livetv(
         )
         .route("/api/v1/indexers/{id}/test", post(api_indexer_test))
         .route("/api/v1/search", get(api_search))
+        .route("/api/v1/search/unified", get(api_unified_search))
+        .route("/api/v1/search/add", post(api_unified_search_add))
+        .route(
+            "/api/v1/buckets",
+            get(api_buckets_list).post(api_buckets_create),
+        )
+        .route(
+            "/api/v1/buckets/{id}",
+            patch(api_buckets_update).delete(api_buckets_delete),
+        )
         .route("/api/v1/transfers", get(api_transfers_list))
         .route("/api/v1/transfers", post(api_transfer_add))
         .route(

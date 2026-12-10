@@ -751,6 +751,7 @@ pub struct AddRssFeedReq {
     pub max_items_keep: Option<u32>,
     pub download_after: Option<DateTime<Utc>>,
     pub poll_interval_secs: Option<u64>,
+    pub bucket_id: Option<String>,
     pub dry_run: bool,
 }
 
@@ -928,6 +929,7 @@ impl RssFeedEngine {
                 max_items_keep: req.max_items_keep,
                 download_after: req.download_after,
                 poll_interval_secs: req.poll_interval_secs.unwrap_or(cfg.rss_poll_interval_secs),
+                bucket_id: req.bucket_id,
             })
             .await?;
 
@@ -948,6 +950,29 @@ impl RssFeedEngine {
     ) -> Result<Value> {
         let (items, total) = self.db.list_rss_feeds(enabled, limit, offset).await?;
         Ok(json!({ "total": total, "count": items.len(), "items": items }))
+    }
+
+    /// SSRF-safe probe of a direct RSS/Atom podcast feed URL for unified search preview.
+    pub async fn probe_feed_for_unified(&self, feed_url: &str) -> Result<Value> {
+        self.validate_url_and_resolved_ips(feed_url).await?;
+        let fetched = self.fetch_feed_xml(feed_url, None, None).await?;
+        let meta = match fetched {
+            RssFetchOutcome::Fetched { body, .. } => {
+                FeedsDomain::parse_feed_with_metadata_inner(&body, self.allow_loopback_in_tests())
+            }
+            RssFetchOutcome::NotModified => ParsedFeedMetadata::default(),
+        };
+        let title = meta
+            .title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| feed_url.to_string());
+        Ok(json!({
+            "title": title,
+            "description": meta.description,
+            "artwork_url": meta.artwork_url,
+            "feed_url": feed_url,
+            "item_count": meta.items.len(),
+        }))
     }
 
     pub async fn update_feed(&self, id: &str, patch: RssFeedPatch) -> Result<RssFeedRow> {

@@ -65,6 +65,7 @@ fn App() -> impl IntoView {
                     app.qbit_drawer_open.set(false);
                     app.qbit_cats_open.set(false);
                     app.isearch_target.set(None);
+                    app.find_add_open.set(None);
                     app.help_ctx.set(None);
                     app.pr_merge_target.set(None);
                     app.detail_target.set(None);

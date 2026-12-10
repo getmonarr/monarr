@@ -1048,6 +1048,7 @@ async fn interactive_search_ranks_candidates_and_explains_rejections() {
                 season: None,
                 profile: None,
                 user_invoked: Some(true),
+                ..Default::default()
             },
         )
         .await
@@ -1055,6 +1056,8 @@ async fn interactive_search_ranks_candidates_and_explains_rejections() {
 
     assert_eq!(report.total_results, 3);
     assert_eq!(report.approved_count, 1);
+    assert_eq!(report.active_indexer_count, 1);
+    assert_eq!(report.queried_indexers, vec!["mock-torznab".to_string()]);
     assert!(report.results[0].approved);
     assert!(report.results[0]
         .candidate

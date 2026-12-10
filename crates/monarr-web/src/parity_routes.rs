@@ -28,7 +28,10 @@ pub fn router() -> Router<WebAppState> {
             "/api/v1/library/{id}/delete-preview",
             get(api_library_delete_preview),
         )
-        .route("/api/v1/library/{id}", delete(api_library_delete))
+        .route(
+            "/api/v1/library/{id}",
+            patch(crate::handlers_media::api_library_update).delete(api_library_delete),
+        )
         .route("/api/v1/library/bulk-delete", post(api_library_bulk_delete))
         .route(
             "/api/v1/library/{id}/files/{file_id}",
@@ -426,6 +429,12 @@ pub fn router() -> Router<WebAppState> {
 #[derive(Debug, Default, Deserialize)]
 struct WallQuery {
     kind: Option<String>,
+    bucket_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RssFeedsQuery {
+    bucket_id: Option<String>,
 }
 
 fn strip_leading_article(title: &str) -> &str {
@@ -518,6 +527,30 @@ async fn api_library_wall(
                 ida.cmp(idb)
             })
         });
+        let item_buckets = st.control.catalog_item_buckets().await.unwrap_or_default();
+        let bucket_filter = q
+            .bucket_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        for item in &mut merged {
+            if let Some(obj) = item.as_object_mut() {
+                let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+                if !obj.contains_key("bucket_id") {
+                    obj.insert(
+                        "bucket_id".to_string(),
+                        item_buckets
+                            .get(id)
+                            .cloned()
+                            .map(Value::String)
+                            .unwrap_or(Value::Null),
+                    );
+                }
+            }
+        }
+        if let Some(bf) = bucket_filter {
+            merged.retain(|item| item.get("bucket_id").and_then(Value::as_str) == Some(bf));
+        }
         let total = merged.len();
         return Json(json!({
             "kind": "all",
@@ -533,7 +566,43 @@ async fn api_library_wall(
             format!("invalid kind '{raw_kind}'"),
         );
     };
-    json_control_result(st.control.list_catalog_wall_items(kind).await)
+    match st.control.list_catalog_wall_items(kind).await {
+        Ok(mut val) => {
+            let item_buckets = st.control.catalog_item_buckets().await.unwrap_or_default();
+            let bucket_filter = q
+                .bucket_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(arr) = val.get_mut("items").and_then(Value::as_array_mut) {
+                for item in arr.iter_mut() {
+                    if let Some(obj) = item.as_object_mut() {
+                        let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+                        if !obj.contains_key("bucket_id") {
+                            obj.insert(
+                                "bucket_id".to_string(),
+                                item_buckets
+                                    .get(id)
+                                    .cloned()
+                                    .map(Value::String)
+                                    .unwrap_or(Value::Null),
+                            );
+                        }
+                    }
+                }
+                if let Some(bf) = bucket_filter {
+                    arr.retain(|item| item.get("bucket_id").and_then(Value::as_str) == Some(bf));
+                }
+                let count = arr.len();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("count".to_string(), json!(count));
+                    obj.insert("total".to_string(), json!(count));
+                }
+            }
+            Json(val).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 async fn api_library_delete_preview(
@@ -1633,11 +1702,35 @@ async fn api_youtube_progress(State(st): State<WebAppState>, headers: HeaderMap)
     json_control_result(st.control.youtube_progress().await)
 }
 
-async fn api_rss_feeds_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+async fn api_rss_feeds_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<RssFeedsQuery>,
+) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.rss_list_feeds().await)
+    let bucket_filter = q
+        .bucket_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match st.control.rss_list_feeds().await {
+        Ok(mut v) => {
+            if let Some(bf) = bucket_filter {
+                if let Some(arr) = v.get_mut("items").and_then(Value::as_array_mut) {
+                    arr.retain(|it| it.get("bucket_id").and_then(Value::as_str) == Some(bf));
+                    let len = arr.len();
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("count".to_string(), json!(len));
+                        obj.insert("total".to_string(), json!(len));
+                    }
+                }
+            }
+            Json(v).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 async fn api_rss_feeds_add(

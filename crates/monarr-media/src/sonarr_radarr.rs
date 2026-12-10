@@ -40,6 +40,20 @@ pub struct InteractiveSearchRequest {
     pub profile: Option<String>,
     #[serde(default)]
     pub user_invoked: Option<bool>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub include_youtube: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YouTubeSearchCandidate {
+    pub video_id: String,
+    pub title: String,
+    pub channel: String,
+    pub duration_secs: Option<u64>,
+    pub thumbnail_url: Option<String>,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +79,12 @@ pub struct InteractiveSearchReport {
     pub results: Vec<InteractiveSearchResultItem>,
     pub errors: BTreeMap<String, String>,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub queried_indexers: Vec<String>,
+    #[serde(default)]
+    pub active_indexer_count: usize,
+    #[serde(default)]
+    pub youtube_candidates: Vec<YouTubeSearchCandidate>,
 }
 
 impl MediaManager {
@@ -246,6 +266,19 @@ impl MediaManager {
             .list_media_file_details_for_item(item_id)
             .await
             .unwrap_or_default();
+        let active_indexer_count = self
+            .indexers
+            .list_status()
+            .await
+            .into_iter()
+            .filter(|i| i.enabled)
+            .count();
+        let custom_query = req
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
 
         match item.kind {
             #[cfg(feature = "tv")]
@@ -273,21 +306,38 @@ impl MediaManager {
                     .await
                     .unwrap_or_default();
 
-                let queries = SonarrDomain::build_sonarr_search_queries(
+                let mut queries = SonarrDomain::build_sonarr_search_queries(
                     &item,
                     target_node,
                     &ids,
                     &scene_mappings,
                 );
+                if let Some(ref cq) = custom_query {
+                    queries.insert(
+                        0,
+                        SearchQuery {
+                            text: Some(cq.clone()),
+                            kind: Some(MediaKind::Tv),
+                            ..Default::default()
+                        },
+                    );
+                }
                 let mut all_candidates = Vec::new();
                 let mut seen_keys = HashSet::new();
                 let mut errors = BTreeMap::new();
+                let mut queried_indexers = Vec::new();
+                let mut seen_indexers = HashSet::new();
                 for q in &queries {
                     if !all_candidates.is_empty() && q.tvdb_id.is_none() && q.text.is_some() {
                         break;
                     }
                     let report = self.indexers.search(q).await;
                     errors.extend(report.errors);
+                    for idx_id in report.queried_indexers {
+                        if seen_indexers.insert(idx_id.clone()) {
+                            queried_indexers.push(idx_id);
+                        }
+                    }
                     for c in report.results {
                         let key = c
                             .info_hash
@@ -393,17 +443,37 @@ impl MediaManager {
                     results,
                     errors,
                     duration_ms: started.elapsed().as_millis() as u64,
+                    queried_indexers,
+                    active_indexer_count,
+                    youtube_candidates: Vec::new(),
                 })
             }
             #[cfg(feature = "movies")]
             MediaKind::Movie => {
                 let meta = RadarrMovieMeta::from_catalog_item(&item);
-                let queries = RadarrDomain::build_radarr_search_queries(&item, &ids, &meta);
+                let mut queries = RadarrDomain::build_radarr_search_queries(&item, &ids, &meta);
+                if let Some(ref cq) = custom_query {
+                    queries.insert(
+                        0,
+                        SearchQuery {
+                            text: Some(cq.clone()),
+                            kind: Some(MediaKind::Movie),
+                            ..Default::default()
+                        },
+                    );
+                }
                 let mut all_candidates = Vec::new();
                 let mut errors = BTreeMap::new();
+                let mut queried_indexers = Vec::new();
+                let mut seen_indexers = HashSet::new();
                 for q in &queries {
                     let report = self.indexers.search(q).await;
                     errors.extend(report.errors);
+                    for idx_id in report.queried_indexers {
+                        if seen_indexers.insert(idx_id.clone()) {
+                            queried_indexers.push(idx_id);
+                        }
+                    }
                     all_candidates.extend(report.results);
                 }
 
@@ -491,6 +561,9 @@ impl MediaManager {
                     results,
                     errors,
                     duration_ms: started.elapsed().as_millis() as u64,
+                    queried_indexers,
+                    active_indexer_count,
+                    youtube_candidates: Vec::new(),
                 })
             }
             _ => {
@@ -537,6 +610,9 @@ impl MediaManager {
                     results,
                     errors: BTreeMap::new(),
                     duration_ms: started.elapsed().as_millis() as u64,
+                    queried_indexers: Vec::new(),
+                    active_indexer_count,
+                    youtube_candidates: Vec::new(),
                 })
             }
         }

@@ -188,6 +188,8 @@ pub struct YouTubeChannelRow {
     pub plex_section_key: Option<String>,
     #[serde(default)]
     pub custom_format_selector: Option<String>,
+    #[serde(default)]
+    pub bucket_id: Option<String>,
 }
 
 fn default_channel_source_kind() -> String {
@@ -220,6 +222,7 @@ pub struct YouTubeChannelPatch {
     pub fanart_url: Option<Option<String>>,
     pub plex_section_key: Option<Option<String>>,
     pub custom_format_selector: Option<Option<String>>,
+    pub bucket_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,6 +360,8 @@ pub struct RssFeedRow {
     pub downloaded_count: u64,
     #[serde(default)]
     pub queued_count: u64,
+    #[serde(default)]
+    pub bucket_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -377,6 +382,7 @@ pub struct NewRssFeedInput {
     pub max_items_keep: Option<u32>,
     pub download_after: Option<DateTime<Utc>>,
     pub poll_interval_secs: u64,
+    pub bucket_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -392,6 +398,7 @@ pub struct RssFeedPatch {
     pub max_items_keep: Option<Option<u32>>,
     pub download_after: Option<Option<DateTime<Utc>>>,
     pub poll_interval_secs: Option<u64>,
+    pub bucket_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -539,6 +546,7 @@ struct RawYouTubeChannel {
     fanart_url: Option<String>,
     plex_section_key: Option<String>,
     custom_format_selector: Option<String>,
+    bucket_id: Option<String>,
 }
 
 fn map_raw_channel_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawYouTubeChannel> {
@@ -587,6 +595,7 @@ fn map_raw_channel_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawYouTubeCh
         fanart_url: row.get(41)?,
         plex_section_key: row.get(42)?,
         custom_format_selector: row.get(43)?,
+        bucket_id: row.get(44)?,
     })
 }
 
@@ -636,6 +645,7 @@ fn build_channel_row(r: RawYouTubeChannel) -> YouTubeChannelRow {
         fanart_url: r.fanart_url,
         plex_section_key: r.plex_section_key,
         custom_format_selector: r.custom_format_selector,
+        bucket_id: r.bucket_id,
     }
 }
 
@@ -769,6 +779,7 @@ type RawRssFeedTuple = (
     String,
     i64,
     i64,
+    Option<String>,
 );
 
 fn map_raw_rss_feed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRssFeedTuple> {
@@ -797,6 +808,7 @@ fn map_raw_rss_feed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRssFeedT
         row.get(21)?,
         row.get(22)?,
         row.get(23)?,
+        row.get(24)?,
     ))
 }
 
@@ -826,6 +838,7 @@ fn build_rss_feed_row(r: RawRssFeedTuple) -> RssFeedRow {
         updated_at: parse_dt(r.21),
         downloaded_count: r.22.max(0) as u64,
         queued_count: r.23.max(0) as u64,
+        bucket_id: r.24,
     }
 }
 
@@ -931,7 +944,7 @@ const CHANNEL_SELECT_COLS: &str = "
     c.video_codec_override, c.audio_format_override, c.folder_template_override,
     c.season_folder_template_override, c.filename_template_override,
     c.episode_numbering_mode, c.download_artwork, c.fanart_url,
-    c.plex_section_key, c.custom_format_selector
+    c.plex_section_key, c.custom_format_selector, c.bucket_id
 ";
 
 const VIDEO_SELECT_COLS: &str = "
@@ -949,7 +962,8 @@ const RSS_FEED_SELECT_COLS: &str = "
     f.download_after, f.poll_interval_secs, f.etag, f.last_modified,
     f.last_polled_at, f.last_error, f.created_at, f.updated_at,
     COALESCE((SELECT COUNT(*) FROM rss_feed_items i WHERE i.feed_id = f.id AND i.status = 'downloaded'), 0),
-    COALESCE((SELECT COUNT(*) FROM rss_feed_items i WHERE i.feed_id = f.id AND i.status IN ('queued', 'downloading')), 0)
+    COALESCE((SELECT COUNT(*) FROM rss_feed_items i WHERE i.feed_id = f.id AND i.status IN ('queued', 'downloading')), 0),
+    f.bucket_id
 ";
 
 const RSS_ITEM_SELECT_COLS: &str = "
@@ -1624,6 +1638,7 @@ impl Database {
             let custom_format_selector = patch
                 .custom_format_selector
                 .unwrap_or(current.custom_format_selector);
+            let bucket_id = patch.bucket_id.unwrap_or(current.bucket_id);
             let now = Utc::now().to_rfc3339();
 
             conn.execute(
@@ -1651,7 +1666,8 @@ impl Database {
                      fanart_url = ?22,
                      plex_section_key = ?23,
                      custom_format_selector = ?24,
-                     updated_at = ?25
+                     bucket_id = ?25,
+                     updated_at = ?26
                  WHERE channel_id = ?1",
                 params![
                     channel_id,
@@ -1678,6 +1694,7 @@ impl Database {
                     fanart_url,
                     plex_section_key,
                     custom_format_selector,
+                    bucket_id,
                     now,
                 ],
             )
@@ -2921,8 +2938,8 @@ impl Database {
                     id, title, feed_url, feed_kind, enabled, preset_id,
                     output_root, folder_template, filename_template,
                     artwork_url, description, retention_days, max_items_keep,
-                    download_after, poll_interval_secs, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)
+                    download_after, poll_interval_secs, bucket_id, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)
                  ON CONFLICT(feed_url) DO UPDATE SET
                     title = CASE WHEN excluded.title != '' THEN excluded.title ELSE rss_feeds.title END,
                     feed_kind = excluded.feed_kind,
@@ -2937,6 +2954,7 @@ impl Database {
                     max_items_keep = COALESCE(excluded.max_items_keep, rss_feeds.max_items_keep),
                     download_after = COALESCE(excluded.download_after, rss_feeds.download_after),
                     poll_interval_secs = excluded.poll_interval_secs,
+                    bucket_id = COALESCE(excluded.bucket_id, rss_feeds.bucket_id),
                     updated_at = excluded.updated_at",
                 params![
                     input.id,
@@ -2954,6 +2972,7 @@ impl Database {
                     input.max_items_keep.map(i64::from),
                     input.download_after.map(|d| d.to_rfc3339()),
                     poll_secs,
+                    input.bucket_id,
                     now,
                 ],
             )
@@ -3063,6 +3082,7 @@ impl Database {
                 .poll_interval_secs
                 .unwrap_or(current.poll_interval_secs)
                 .max(60);
+            let bucket_id = patch.bucket_id.unwrap_or(current.bucket_id);
             let now = Utc::now().to_rfc3339();
             conn.execute(
                 "UPDATE rss_feeds
@@ -3076,7 +3096,8 @@ impl Database {
                      max_items_keep = ?9,
                      download_after = ?10,
                      poll_interval_secs = ?11,
-                     updated_at = ?12
+                     bucket_id = ?12,
+                     updated_at = ?13
                  WHERE id = ?1",
                 params![
                     id,
@@ -3090,6 +3111,7 @@ impl Database {
                     max_items_keep.map(i64::from),
                     download_after.map(|d| d.to_rfc3339()),
                     poll_interval_secs as i64,
+                    bucket_id,
                     now,
                 ],
             )
