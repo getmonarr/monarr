@@ -48,6 +48,15 @@ const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const YOUTUBE_CHANNELS_API: &str = "https://www.googleapis.com/youtube/v3/channels";
 const YOUTUBE_SUBSCRIPTIONS_API: &str = "https://www.googleapis.com/youtube/v3/subscriptions";
+const YOUTUBE_TV_URL: &str = "https://www.youtube.com/tv";
+const YOUTUBE_TV_USER_AGENT: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
+const YOUTUBE_TV_DEVICE_CODE_URL: &str = "https://www.youtube.com/o/oauth2/device/code";
+const YOUTUBE_TV_OAUTH_TOKEN_URL: &str = "https://www.youtube.com/o/oauth2/token";
+const YOUTUBE_TV_OAUTH_SCOPE: &str =
+    "http://gdata.youtube.com https://www.googleapis.com/auth/youtube-paid-content";
+const YOUTUBE_TV_DEVICE_MODEL: &str = "ytlr::";
+const YOUTUBE_TV_DEFAULT_CLIENT_VERSION: &str = "7.20261208.15.00";
+const YOUTUBE_TV_CACHE_TTL_HOURS: i64 = 12;
 const ENV_OAUTH_BROKER_URL: &str = "MONARR_YOUTUBE_OAUTH_BROKER_URL";
 const SETUP_LINK_ENABLE_YOUTUBE_API: &str =
     "https://console.cloud.google.com/apis/library/youtube.googleapis.com";
@@ -69,6 +78,20 @@ const MAX_STDERR_RING_LINES: usize = 32;
 const MAX_STDERR_RING_BYTES: usize = 16 * 1024;
 const MAX_COOKIES_BYTES: usize = 512 * 1024;
 const MAX_TAKEOUT_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YouTubeTvOAuthIdentity {
+    pub client_id: String,
+    pub client_secret: String,
+    pub api_key: Option<String>,
+    pub client_version: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedTvIdentity {
+    identity: YouTubeTvOAuthIdentity,
+    fetched_at: DateTime<Utc>,
+}
 
 #[derive(Debug, Clone)]
 struct PendingWebOAuth {
@@ -239,6 +262,7 @@ pub struct YouTubeEngine {
     memory_budget: ContainerMemoryBudget,
     queue_notify: Arc<Notify>,
     pending_web_oauth: Arc<Mutex<HashMap<String, PendingWebOAuth>>>,
+    tv_oauth_cache: Arc<RwLock<Option<CachedTvIdentity>>>,
     binary_cache: Arc<Mutex<Option<BinaryProbeCache>>>,
     active_downloads: Arc<Mutex<HashSet<String>>>,
     active_progress: Arc<Mutex<HashMap<String, FeedProgressSnapshot>>>,
@@ -292,6 +316,7 @@ impl YouTubeEngine {
             memory_budget,
             queue_notify: Arc::new(Notify::new()),
             pending_web_oauth: Arc::new(Mutex::new(HashMap::new())),
+            tv_oauth_cache: Arc::new(RwLock::new(None)),
             binary_cache: Arc::new(Mutex::new(None)),
             active_downloads: Arc::new(Mutex::new(HashSet::new())),
             active_progress: Arc::new(Mutex::new(HashMap::new())),
@@ -568,7 +593,7 @@ impl YouTubeEngine {
         } else if broker_url.is_some() {
             (String::new(), "broker".to_string())
         } else {
-            (String::new(), "none".to_string())
+            (String::new(), "youtube_tv".to_string())
         };
 
         let cfg_secret = cfg.client_secret.expose_secret().trim().to_string();
@@ -743,13 +768,18 @@ impl YouTubeEngine {
             json!(mask_secret_hint(&creds.client_secret))
         };
         let broker_configured = creds.broker_url.is_some();
-        let ready_for_one_click = !creds.client_id.is_empty() || broker_configured;
+        let ready_for_one_click = true;
         let recommended_flow =
             if !creds.client_id.is_empty() && creds.client_type.as_deref() == Some("web") {
                 "web"
             } else {
                 "device"
             };
+        let active_scope = if creds.credential_source == "youtube_tv" {
+            YOUTUBE_TV_OAUTH_SCOPE
+        } else {
+            YOUTUBE_READONLY_SCOPE
+        };
 
         Ok(json!({
             "engine": engine,
@@ -777,7 +807,7 @@ impl YouTubeEngine {
                 "redirect_uri": creds.redirect_uri,
                 "default_download_enabled": creds.default_download_enabled,
                 "auto_poll_enabled": creds.auto_poll_enabled,
-                "scope": YOUTUBE_READONLY_SCOPE,
+                "scope": active_scope,
                 "accounts": accounts,
             },
             "config": {
@@ -974,59 +1004,156 @@ impl YouTubeEngine {
 
     // ---- OAuth 2.0 Device Flow & Web PKCE Flow ----
 
-    pub async fn start_device_auth(&self) -> Result<Value> {
-        let creds = self.resolve_oauth_creds().await;
-        let (target_url, form, using_broker): (String, Vec<(&str, &str)>, bool) =
-            if !creds.client_id.is_empty() {
-                (
-                    GOOGLE_DEVICE_CODE_URL.to_string(),
-                    vec![
-                        ("client_id", creds.client_id.as_str()),
-                        ("scope", YOUTUBE_READONLY_SCOPE),
-                    ],
-                    false,
-                )
-            } else if let Some(ref broker) = creds.broker_url {
-                (
-                    format!("{broker}/device/start"),
-                    vec![("scope", YOUTUBE_READONLY_SCOPE)],
-                    true,
-                )
-            } else {
-                return Err(MonarrError::Config(
-                    "YouTube OAuth client_id is not configured yet".into(),
-                ));
-            };
+    async fn fetch_youtube_tv_oauth_identity(
+        &self,
+        force_refresh: bool,
+    ) -> Result<YouTubeTvOAuthIdentity> {
+        if !force_refresh {
+            if let Some(ref cached) = *self.tv_oauth_cache.read().await {
+                if Utc::now().signed_duration_since(cached.fetched_at)
+                    < ChronoDuration::hours(YOUTUBE_TV_CACHE_TTL_HOURS)
+                {
+                    return Ok(cached.identity.clone());
+                }
+            }
+        }
 
         let resp = self
             .http
-            .post(&target_url)
-            .form(&form)
+            .get(YOUTUBE_TV_URL)
+            .header(reqwest::header::USER_AGENT, YOUTUBE_TV_USER_AGENT)
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
             .send()
             .await
             .map_err(|e| {
-                MonarrError::Network(format!("google_oauth: device code request failed: {e}"))
+                MonarrError::Network(format!("youtube_tv: failed bootstrapping TV OAuth: {e}"))
             })?;
-
-        let status = resp.status();
-        let mut body: Value = resp.json().await.map_err(|e| {
-            MonarrError::Network(format!("google_oauth: invalid device code JSON: {e}"))
-        })?;
-        if !status.is_success() {
-            let err_code = body.get("error").and_then(Value::as_str).unwrap_or("");
-            let desc = body
-                .get("error_description")
-                .and_then(Value::as_str)
-                .unwrap_or("device code rejected by Google");
-            return Err(MonarrError::Network(diagnose_google_oauth_error(
-                "device",
-                err_code,
-                desc,
-                using_broker || !creds.client_secret.is_empty(),
+        if !resp.status().is_success() {
+            return Err(MonarrError::Network(format!(
+                "youtube_tv: TV bootstrap returned HTTP {}",
+                resp.status()
             )));
         }
-        enrich_device_auth_response(&mut body);
-        Ok(body)
+        let bytes = resp.bytes().await.map_err(|e| {
+            MonarrError::Network(format!("youtube_tv: failed reading TV HTML: {e}"))
+        })?;
+        let html = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_HTML_BODY_BYTES * 8)]);
+        let identity = parse_youtube_tv_oauth_identity(&html)?;
+        *self.tv_oauth_cache.write().await = Some(CachedTvIdentity {
+            identity: identity.clone(),
+            fetched_at: Utc::now(),
+        });
+        Ok(identity)
+    }
+
+    pub async fn start_device_auth(&self) -> Result<Value> {
+        let creds = self.resolve_oauth_creds().await;
+        if !creds.client_id.is_empty() || creds.broker_url.is_some() {
+            let (target_url, form, using_broker): (String, Vec<(&str, &str)>, bool) =
+                if !creds.client_id.is_empty() {
+                    (
+                        GOOGLE_DEVICE_CODE_URL.to_string(),
+                        vec![
+                            ("client_id", creds.client_id.as_str()),
+                            ("scope", YOUTUBE_READONLY_SCOPE),
+                        ],
+                        false,
+                    )
+                } else if let Some(ref broker) = creds.broker_url {
+                    (
+                        format!("{broker}/device/start"),
+                        vec![("scope", YOUTUBE_READONLY_SCOPE)],
+                        true,
+                    )
+                } else {
+                    unreachable!()
+                };
+
+            let resp = self
+                .http
+                .post(&target_url)
+                .form(&form)
+                .send()
+                .await
+                .map_err(|e| {
+                    MonarrError::Network(format!("google_oauth: device code request failed: {e}"))
+                })?;
+
+            let status = resp.status();
+            let mut body: Value = resp.json().await.map_err(|e| {
+                MonarrError::Network(format!("google_oauth: invalid device code JSON: {e}"))
+            })?;
+            let body_error = body
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if !status.is_success() || body_error.is_some() {
+                let err_code = body_error.unwrap_or("");
+                let desc = body
+                    .get("error_description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("device code rejected by Google");
+                return Err(MonarrError::Network(diagnose_google_oauth_error(
+                    "device",
+                    err_code,
+                    desc,
+                    using_broker || !creds.client_secret.is_empty(),
+                )));
+            }
+            enrich_device_auth_response(&mut body);
+            return Ok(body);
+        }
+
+        // Built-in zero-GCP Dynamic YouTube TV Device OAuth flow.
+        let mut tv = self.fetch_youtube_tv_oauth_identity(false).await?;
+        for attempt in 0..2 {
+            let device_id = Uuid::new_v4().to_string();
+            let resp = self
+                .http
+                .post(YOUTUBE_TV_DEVICE_CODE_URL)
+                .header(reqwest::header::USER_AGENT, YOUTUBE_TV_USER_AGENT)
+                .json(&json!({
+                    "client_id": tv.client_id,
+                    "scope": YOUTUBE_TV_OAUTH_SCOPE,
+                    "device_id": device_id,
+                    "device_model": YOUTUBE_TV_DEVICE_MODEL,
+                }))
+                .send()
+                .await
+                .map_err(|e| {
+                    MonarrError::Network(format!("youtube_tv: device code request failed: {e}"))
+                })?;
+            let status = resp.status();
+            let mut body: Value = resp.json().await.map_err(|e| {
+                MonarrError::Network(format!("youtube_tv: invalid device code JSON: {e}"))
+            })?;
+            let body_error = body
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if !status.is_success() || body_error.is_some() {
+                let err_code = body_error.unwrap_or("");
+                if err_code == "invalid_client" && attempt == 0 {
+                    tv = self.fetch_youtube_tv_oauth_identity(true).await?;
+                    continue;
+                }
+                let desc = body
+                    .get("error_description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("device code rejected by YouTube");
+                return Err(MonarrError::Network(diagnose_google_oauth_error(
+                    "device", err_code, desc, true,
+                )));
+            }
+            enrich_device_auth_response(&mut body);
+            return Ok(body);
+        }
+
+        Err(MonarrError::Network(
+            "youtube_tv: failed to obtain device code after refreshing TV identity".into(),
+        ))
     }
 
     pub async fn poll_device_auth(&self, device_code: &str) -> Result<Value> {
@@ -1035,90 +1162,106 @@ impl YouTubeEngine {
             return Err(MonarrError::Config("device_code is required".into()));
         }
         let creds = self.resolve_oauth_creds().await;
-        let (target_url, form, has_secret): (String, Vec<(&str, &str)>, bool) =
-            if !creds.client_id.is_empty() {
-                let mut f: Vec<(&str, &str)> = vec![
-                    ("client_id", creds.client_id.as_str()),
-                    ("device_code", device_code),
-                    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ];
-                if !creds.client_secret.is_empty() {
-                    f.push(("client_secret", creds.client_secret.as_str()));
-                }
-                (
-                    GOOGLE_TOKEN_URL.to_string(),
-                    f,
-                    !creds.client_secret.is_empty(),
-                )
-            } else if let Some(ref broker) = creds.broker_url {
-                (
-                    format!("{broker}/device/poll"),
-                    vec![
+        if !creds.client_id.is_empty() || creds.broker_url.is_some() {
+            let (target_url, form, has_secret): (String, Vec<(&str, &str)>, bool) =
+                if !creds.client_id.is_empty() {
+                    let mut f: Vec<(&str, &str)> = vec![
+                        ("client_id", creds.client_id.as_str()),
                         ("device_code", device_code),
                         ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                    ],
-                    true,
-                )
-            } else {
-                return Err(MonarrError::Config(
-                    "YouTube OAuth client_id is not configured".into(),
-                ));
-            };
+                    ];
+                    if !creds.client_secret.is_empty() {
+                        f.push(("client_secret", creds.client_secret.as_str()));
+                    }
+                    (
+                        GOOGLE_TOKEN_URL.to_string(),
+                        f,
+                        !creds.client_secret.is_empty(),
+                    )
+                } else if let Some(ref broker) = creds.broker_url {
+                    (
+                        format!("{broker}/device/poll"),
+                        vec![
+                            ("device_code", device_code),
+                            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                        ],
+                        true,
+                    )
+                } else {
+                    unreachable!()
+                };
 
-        let resp = self
-            .http
-            .post(&target_url)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| {
-                MonarrError::Network(format!("google_oauth: device token poll failed: {e}"))
+            let resp = self
+                .http
+                .post(&target_url)
+                .form(&form)
+                .send()
+                .await
+                .map_err(|e| {
+                    MonarrError::Network(format!("google_oauth: device token poll failed: {e}"))
+                })?;
+            let status = resp.status();
+            let body: Value = resp.json().await.map_err(|e| {
+                MonarrError::Network(format!("google_oauth: invalid token JSON: {e}"))
             })?;
-        let status = resp.status();
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Network(format!("google_oauth: invalid token JSON: {e}")))?;
 
-        if !status.is_success() {
-            let err_code = body
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown_error");
-            return match err_code {
-                "authorization_pending" => Ok(json!({
-                    "status": "pending",
-                    "slow_down": false,
-                })),
-                "slow_down" => Ok(json!({
-                    "status": "pending",
-                    "slow_down": true,
-                })),
-                "expired_token" => Ok(json!({
-                    "status": "expired",
-                    "error": "Device code expired; start a new sign-in.",
-                })),
-                "access_denied" => Ok(json!({
-                    "status": "denied",
-                    "error": "Authorization was denied. If your Google Cloud OAuth Consent Screen is in Testing mode, add your Google account under Test users.",
-                })),
-                _ => {
-                    let desc = body
-                        .get("error_description")
-                        .and_then(Value::as_str)
-                        .unwrap_or(err_code);
-                    Err(MonarrError::Network(diagnose_google_oauth_error(
-                        "device", err_code, desc, has_secret,
-                    )))
-                }
-            };
+            if let Some(err_resp) =
+                classify_device_poll_response(status.is_success(), &body, has_secret)
+            {
+                return err_resp;
+            }
+
+            let acct = self
+                .persist_token_response(&body, None, YOUTUBE_READONLY_SCOPE)
+                .await?;
+            return Ok(json!({
+                "status": "connected",
+                "account": redact_account(&acct),
+            }));
         }
 
-        let acct = self.persist_token_response(&body, None).await?;
-        Ok(json!({
-            "status": "connected",
-            "account": redact_account(&acct),
-        }))
+        // Built-in zero-GCP Dynamic YouTube TV token poll (note: returns HTTP 200 even on errors).
+        let mut tv = self.fetch_youtube_tv_oauth_identity(false).await?;
+        for attempt in 0..2 {
+            let resp = self
+                .http
+                .post(YOUTUBE_TV_OAUTH_TOKEN_URL)
+                .header(reqwest::header::USER_AGENT, YOUTUBE_TV_USER_AGENT)
+                .json(&json!({
+                    "client_id": tv.client_id,
+                    "client_secret": tv.client_secret,
+                    "code": device_code,
+                    "grant_type": "http://oauth.net/grant_type/device/1.0",
+                }))
+                .send()
+                .await
+                .map_err(|e| {
+                    MonarrError::Network(format!("youtube_tv: device token poll failed: {e}"))
+                })?;
+            let status = resp.status();
+            let body: Value = resp.json().await.map_err(|e| {
+                MonarrError::Network(format!("youtube_tv: invalid token JSON: {e}"))
+            })?;
+            if body.get("error").and_then(Value::as_str) == Some("invalid_client") && attempt == 0 {
+                tv = self.fetch_youtube_tv_oauth_identity(true).await?;
+                continue;
+            }
+            if let Some(err_resp) = classify_device_poll_response(status.is_success(), &body, true)
+            {
+                return err_resp;
+            }
+            let acct = self
+                .persist_token_response(&body, None, YOUTUBE_TV_OAUTH_SCOPE)
+                .await?;
+            return Ok(json!({
+                "status": "connected",
+                "account": redact_account(&acct),
+            }));
+        }
+
+        Err(MonarrError::Network(
+            "youtube_tv: device token poll failed after refreshing TV identity".into(),
+        ))
     }
 
     pub async fn start_web_oauth(&self, requested_redirect_uri: Option<&str>) -> Result<Value> {
@@ -1240,7 +1383,9 @@ impl YouTubeEngine {
             )));
         }
 
-        let acct = self.persist_token_response(&body, None).await?;
+        let acct = self
+            .persist_token_response(&body, None, YOUTUBE_READONLY_SCOPE)
+            .await?;
         Ok(json!({
             "status": "connected",
             "account": redact_account(&acct),
@@ -1427,6 +1572,7 @@ impl YouTubeEngine {
         &self,
         token_json: &Value,
         existing_id: Option<&str>,
+        default_scope: &str,
     ) -> Result<YouTubeOAuthAccountRow> {
         let access_token = token_json
             .get("access_token")
@@ -1447,12 +1593,14 @@ impl YouTubeEngine {
         let scope = token_json
             .get("scope")
             .and_then(Value::as_str)
-            .unwrap_or(YOUTUBE_READONLY_SCOPE)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_scope)
             .to_string();
         let expires_at = Some(Utc::now() + ChronoDuration::seconds(expires_in.max(60)));
 
         let profile = self
-            .fetch_mine_channel_profile(&access_token)
+            .fetch_mine_channel_profile(&access_token, &scope)
             .await
             .ok()
             .flatten();
@@ -1488,7 +1636,11 @@ impl YouTubeEngine {
     async fn fetch_mine_channel_profile(
         &self,
         access_token: &str,
+        scope: &str,
     ) -> Result<Option<MineChannelProfile>> {
+        if is_youtube_tv_scope(scope) {
+            return self.fetch_mine_channel_profile_tv(access_token).await;
+        }
         let resp = self
             .http
             .get(YOUTUBE_CHANNELS_API)
@@ -1537,6 +1689,44 @@ impl YouTubeEngine {
         }))
     }
 
+    async fn fetch_mine_channel_profile_tv(
+        &self,
+        access_token: &str,
+    ) -> Result<Option<MineChannelProfile>> {
+        let tv = self.fetch_youtube_tv_oauth_identity(false).await?;
+        let url = match tv.api_key.as_deref() {
+            Some(k) if !k.is_empty() => {
+                format!("https://www.youtube.com/youtubei/v1/account/account_menu?key={k}")
+            }
+            _ => "https://www.youtube.com/youtubei/v1/account/account_menu".to_string(),
+        };
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(access_token)
+            .header(reqwest::header::USER_AGENT, YOUTUBE_TV_USER_AGENT)
+            .json(&json!({
+                "context": {
+                    "client": {
+                        "clientName": "TVHTML5",
+                        "clientVersion": tv.client_version,
+                        "hl": "en",
+                        "gl": "US",
+                    }
+                }
+            }))
+            .send()
+            .await
+            .map_err(|e| MonarrError::Network(format!("youtube_tv: account_menu failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let body: Value = resp.json().await.map_err(|e| {
+            MonarrError::Network(format!("youtube_tv: invalid account_menu JSON: {e}"))
+        })?;
+        Ok(parse_tv_account_menu_profile(&body))
+    }
+
     async fn get_valid_access_token(&self, acct: &YouTubeOAuthAccountRow) -> Result<String> {
         let needs_refresh = acct
             .token_expires_at
@@ -1558,49 +1748,91 @@ impl YouTubeEngine {
         }
 
         let creds = self.resolve_oauth_creds().await;
-        let (target_url, form): (String, Vec<(&str, &str)>) = if !creds.client_id.is_empty() {
-            let mut f: Vec<(&str, &str)> = vec![
-                ("client_id", creds.client_id.as_str()),
-                ("refresh_token", acct.refresh_token.as_str()),
-                ("grant_type", "refresh_token"),
-            ];
-            if !creds.client_secret.is_empty() {
-                f.push(("client_secret", creds.client_secret.as_str()));
+        let use_tv = is_youtube_tv_scope(&acct.scope)
+            || (creds.client_id.is_empty() && creds.broker_url.is_none());
+
+        let (status, body) = if use_tv {
+            let mut tv = self.fetch_youtube_tv_oauth_identity(false).await?;
+            let mut last = None;
+            for attempt in 0..2 {
+                let resp = self
+                    .http
+                    .post(YOUTUBE_TV_OAUTH_TOKEN_URL)
+                    .header(reqwest::header::USER_AGENT, YOUTUBE_TV_USER_AGENT)
+                    .json(&json!({
+                        "client_id": tv.client_id,
+                        "client_secret": tv.client_secret,
+                        "refresh_token": acct.refresh_token,
+                        "grant_type": "refresh_token",
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        MonarrError::Network(format!("youtube_tv: token refresh failed: {e}"))
+                    })?;
+                let st = resp.status();
+                let b: Value = resp.json().await.map_err(|e| {
+                    MonarrError::Network(format!("youtube_tv: invalid refresh JSON: {e}"))
+                })?;
+                if b.get("error").and_then(Value::as_str) == Some("invalid_client") && attempt == 0
+                {
+                    tv = self.fetch_youtube_tv_oauth_identity(true).await?;
+                    continue;
+                }
+                last = Some((st, b));
+                break;
             }
-            (GOOGLE_TOKEN_URL.to_string(), f)
-        } else if let Some(ref broker) = creds.broker_url {
-            (
-                format!("{broker}/token/refresh"),
-                vec![
+            last.ok_or_else(|| {
+                MonarrError::Network(
+                    "youtube_tv: token refresh failed after refreshing TV identity".into(),
+                )
+            })?
+        } else {
+            let (target_url, form): (String, Vec<(&str, &str)>) = if !creds.client_id.is_empty() {
+                let mut f: Vec<(&str, &str)> = vec![
+                    ("client_id", creds.client_id.as_str()),
                     ("refresh_token", acct.refresh_token.as_str()),
                     ("grant_type", "refresh_token"),
-                ],
-            )
-        } else {
-            return Err(MonarrError::Config(
-                "YouTube OAuth client_id is not configured".into(),
-            ));
+                ];
+                if !creds.client_secret.is_empty() {
+                    f.push(("client_secret", creds.client_secret.as_str()));
+                }
+                (GOOGLE_TOKEN_URL.to_string(), f)
+            } else if let Some(ref broker) = creds.broker_url {
+                (
+                    format!("{broker}/token/refresh"),
+                    vec![
+                        ("refresh_token", acct.refresh_token.as_str()),
+                        ("grant_type", "refresh_token"),
+                    ],
+                )
+            } else {
+                unreachable!()
+            };
+
+            let resp = self
+                .http
+                .post(&target_url)
+                .form(&form)
+                .send()
+                .await
+                .map_err(|e| {
+                    MonarrError::Network(format!("google_oauth: token refresh failed: {e}"))
+                })?;
+            let st = resp.status();
+            let b: Value = resp.json().await.map_err(|e| {
+                MonarrError::Network(format!("google_oauth: invalid refresh JSON: {e}"))
+            })?;
+            (st, b)
         };
 
-        let resp = self
-            .http
-            .post(&target_url)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| {
-                MonarrError::Network(format!("google_oauth: token refresh failed: {e}"))
-            })?;
-        let status = resp.status();
-        let body: Value = resp.json().await.map_err(|e| {
-            MonarrError::Network(format!("google_oauth: invalid refresh JSON: {e}"))
-        })?;
-
-        if !status.is_success() {
-            let err_code = body
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("refresh_failed");
+        let body_error = body
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if !status.is_success() || body_error.is_some() {
+            let err_code = body_error.unwrap_or("refresh_failed");
             let msg = body
                 .get("error_description")
                 .and_then(Value::as_str)
@@ -1666,50 +1898,57 @@ impl YouTubeEngine {
         let access_token = self.get_valid_access_token(&acct).await?;
         let creds = self.resolve_oauth_creds().await;
 
-        let mut subs = Vec::new();
-        let mut page_token: Option<String> = None;
-        for _ in 0..100 {
-            let mut req = self
-                .http
-                .get(YOUTUBE_SUBSCRIPTIONS_API)
-                .bearer_auth(&access_token)
-                .query(&[("part", "snippet"), ("mine", "true"), ("maxResults", "50")]);
-            if let Some(ref pt) = page_token {
-                req = req.query(&[("pageToken", pt.as_str())]);
-            }
-            let resp = req.send().await.map_err(|e| {
-                MonarrError::Network(format!("youtube_api: subscriptions.list failed: {e}"))
-            })?;
-            let status = resp.status();
-            let body: Value = resp.json().await.map_err(|e| {
-                MonarrError::Network(format!("youtube_api: invalid subscriptions.list JSON: {e}"))
-            })?;
-            if !status.is_success() {
-                let msg = body
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("YouTube API returned an error");
-                let _ = self
-                    .db
-                    .mark_youtube_oauth_status(&acct.id, "error", Some(msg), None)
-                    .await;
-                return Err(MonarrError::Network(format!("youtube_api: {msg}")));
-            }
+        let subs = if is_youtube_tv_scope(&acct.scope) {
+            self.fetch_tv_subscriptions(&acct.id, &access_token).await?
+        } else {
+            let mut list = Vec::new();
+            let mut page_token: Option<String> = None;
+            for _ in 0..100 {
+                let mut req = self
+                    .http
+                    .get(YOUTUBE_SUBSCRIPTIONS_API)
+                    .bearer_auth(&access_token)
+                    .query(&[("part", "snippet"), ("mine", "true"), ("maxResults", "50")]);
+                if let Some(ref pt) = page_token {
+                    req = req.query(&[("pageToken", pt.as_str())]);
+                }
+                let resp = req.send().await.map_err(|e| {
+                    MonarrError::Network(format!("youtube_api: subscriptions.list failed: {e}"))
+                })?;
+                let status = resp.status();
+                let body: Value = resp.json().await.map_err(|e| {
+                    MonarrError::Network(format!(
+                        "youtube_api: invalid subscriptions.list JSON: {e}"
+                    ))
+                })?;
+                if !status.is_success() {
+                    let msg = body
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("YouTube API returned an error");
+                    let _ = self
+                        .db
+                        .mark_youtube_oauth_status(&acct.id, "error", Some(msg), None)
+                        .await;
+                    return Err(MonarrError::Network(format!("youtube_api: {msg}")));
+                }
 
-            if let Some(items) = body.get("items").and_then(Value::as_array) {
-                for item in items {
-                    if let Some(parsed) = parse_subscription_item(item) {
-                        subs.push(parsed);
+                if let Some(items) = body.get("items").and_then(Value::as_array) {
+                    for item in items {
+                        if let Some(parsed) = parse_subscription_item(item) {
+                            list.push(parsed);
+                        }
                     }
                 }
-            }
 
-            match body.get("nextPageToken").and_then(Value::as_str) {
-                Some(tok) if !tok.is_empty() => page_token = Some(tok.to_string()),
-                _ => break,
+                match body.get("nextPageToken").and_then(Value::as_str) {
+                    Some(tok) if !tok.is_empty() => page_token = Some(tok.to_string()),
+                    _ => break,
+                }
             }
-        }
+            list
+        };
 
         let summary = self
             .db
@@ -1731,6 +1970,112 @@ impl YouTubeEngine {
             "default_download_enabled": creds.default_download_enabled,
             "summary": summary,
         }))
+    }
+
+    /// Fetch subscribed channels via InnerTube `FEchannels` using the YouTube TV OAuth bearer token.
+    /// Safety invariant: this token is used strictly for lightweight browse/account_menu calls,
+    /// NEVER for video downloads.
+    async fn fetch_tv_subscriptions(
+        &self,
+        account_id: &str,
+        access_token: &str,
+    ) -> Result<Vec<OAuthSubscriptionInput>> {
+        let tv = self.fetch_youtube_tv_oauth_identity(false).await?;
+        let browse_url = match tv.api_key.as_deref() {
+            Some(k) if !k.is_empty() => {
+                format!("https://www.youtube.com/youtubei/v1/browse?key={k}")
+            }
+            _ => "https://www.youtube.com/youtubei/v1/browse".to_string(),
+        };
+
+        let clients = [
+            ("TVHTML5", tv.client_version.as_str(), YOUTUBE_TV_USER_AGENT),
+            (
+                "WEB",
+                "2.20261208.00.00",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ),
+        ];
+
+        for (client_name, client_version, user_agent) in clients {
+            let mut subs = Vec::new();
+            let mut seen = HashSet::new();
+            let mut continuation: Option<String> = None;
+
+            for page in 0..30 {
+                let payload = if let Some(ref tok) = continuation {
+                    json!({
+                        "context": {
+                            "client": {
+                                "clientName": client_name,
+                                "clientVersion": client_version,
+                                "hl": "en",
+                                "gl": "US",
+                            }
+                        },
+                        "continuation": tok,
+                    })
+                } else {
+                    json!({
+                        "context": {
+                            "client": {
+                                "clientName": client_name,
+                                "clientVersion": client_version,
+                                "hl": "en",
+                                "gl": "US",
+                            }
+                        },
+                        "browseId": "FEchannels",
+                    })
+                };
+
+                let resp = self
+                    .http
+                    .post(&browse_url)
+                    .bearer_auth(access_token)
+                    .header(reqwest::header::USER_AGENT, user_agent)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        MonarrError::Network(format!("youtube_tv: FEchannels browse failed: {e}"))
+                    })?;
+                let status = resp.status();
+                let body: Value = resp.json().await.map_err(|e| {
+                    MonarrError::Network(format!("youtube_tv: invalid FEchannels JSON: {e}"))
+                })?;
+                if !status.is_success() {
+                    if page == 0 && client_name == "TVHTML5" {
+                        break;
+                    }
+                    let msg = body
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("YouTube InnerTube browse returned an error");
+                    let _ = self
+                        .db
+                        .mark_youtube_oauth_status(account_id, "error", Some(msg), None)
+                        .await;
+                    return Err(MonarrError::Network(format!("youtube_tv: {msg}")));
+                }
+
+                let mut next_token = None;
+                collect_channel_renderers(&body, &mut subs, &mut seen, &mut next_token);
+                match next_token {
+                    Some(t) if !t.is_empty() && continuation.as_deref() != Some(t.as_str()) => {
+                        continuation = Some(t);
+                    }
+                    _ => break,
+                }
+            }
+
+            if !subs.is_empty() {
+                return Ok(subs);
+            }
+        }
+
+        Ok(Vec::new())
     }
 
     // ---- Channels & Selection ----
@@ -4500,6 +4845,195 @@ fn build_google_auth_url(
     )
 }
 
+fn is_youtube_tv_scope(scope: &str) -> bool {
+    scope.contains("gdata.youtube.com")
+}
+
+/// Extract YouTube TV OAuth runtime bootstrap identity (`client_id`, `client_secret`,
+/// `INNERTUBE_API_KEY`, `INNERTUBE_CLIENT_VERSION`) from `https://www.youtube.com/tv` HTML.
+pub fn parse_youtube_tv_oauth_identity(html: &str) -> Result<YouTubeTvOAuthIdentity> {
+    let re = Regex::new(
+        r#""?clientId"?\s*:\s*"([0-9]+-[a-zA-Z0-9_-]+\.apps\.googleusercontent\.com)"\s*,\s*"?[a-zA-Z_$][a-zA-Z0-9_$]*"?\s*:\s*"([^"]+)""#,
+    )
+    .map_err(|e| MonarrError::Internal(format!("invalid TV identity regex: {e}")))?;
+    let caps = re.captures(html).ok_or_else(|| {
+        MonarrError::Parse(
+            "youtube_tv: could not locate dynamic OAuth clientId/secret in TV bootstrap HTML"
+                .into(),
+        )
+    })?;
+    let client_id = caps
+        .get(1)
+        .map(|m| m.as_str().trim().to_string())
+        .unwrap_or_default();
+    let client_secret = caps
+        .get(2)
+        .map(|m| m.as_str().trim().to_string())
+        .unwrap_or_default();
+    if client_id.is_empty() || client_secret.is_empty() {
+        return Err(MonarrError::Parse(
+            "youtube_tv: extracted empty OAuth clientId or secret".into(),
+        ));
+    }
+    let api_key = extract_ytcfg_str(html, "INNERTUBE_API_KEY");
+    let client_version = extract_ytcfg_str(html, "INNERTUBE_CLIENT_VERSION")
+        .unwrap_or_else(|| YOUTUBE_TV_DEFAULT_CLIENT_VERSION.to_string());
+    Ok(YouTubeTvOAuthIdentity {
+        client_id,
+        client_secret,
+        api_key,
+        client_version,
+    })
+}
+
+/// Classify a device token poll HTTP response. Checks `body.get("error")` BEFORE `http_success`
+/// because `youtube.com/o/oauth2/token` returns HTTP 200 even for `authorization_pending` /
+/// `slow_down` / `expired_token` / `access_denied`.
+/// Returns `None` when the response represents a valid token payload.
+pub fn classify_device_poll_response(
+    http_success: bool,
+    body: &Value,
+    has_secret: bool,
+) -> Option<Result<Value>> {
+    let body_error = body
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if http_success && body_error.is_none() {
+        return None;
+    }
+    let err_code = body_error.unwrap_or("unknown_error");
+    let out = match err_code {
+        "authorization_pending" => Ok(json!({
+            "status": "pending",
+            "slow_down": false,
+        })),
+        "slow_down" => Ok(json!({
+            "status": "pending",
+            "slow_down": true,
+        })),
+        "expired_token" => Ok(json!({
+            "status": "expired",
+            "error": "Device code expired; start a new sign-in.",
+        })),
+        "access_denied" => Ok(json!({
+            "status": "denied",
+            "error": "Authorization was denied. Click Sign in again to retry.",
+        })),
+        _ => {
+            let desc = body
+                .get("error_description")
+                .and_then(Value::as_str)
+                .unwrap_or(err_code);
+            Err(MonarrError::Network(diagnose_google_oauth_error(
+                "device", err_code, desc, has_secret,
+            )))
+        }
+    };
+    Some(out)
+}
+
+fn extract_yt_text(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    if let Some(s) = v.get("simpleText").and_then(Value::as_str) {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(runs) = v.get("runs").and_then(Value::as_array) {
+        let joined: String = runs
+            .iter()
+            .filter_map(|r| r.get("text").and_then(Value::as_str))
+            .collect();
+        let t = joined.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+fn extract_yt_last_thumbnail(val: Option<&Value>) -> Option<String> {
+    val?.get("thumbnails")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| {
+            if u.starts_with("//") {
+                format!("https:{u}")
+            } else {
+                u.to_string()
+            }
+        })
+}
+
+fn find_account_header_obj(val: &Value) -> Option<&serde_json::Map<String, Value>> {
+    match val {
+        Value::Array(arr) => arr.iter().find_map(find_account_header_obj),
+        Value::Object(map) => {
+            for key in [
+                "activeAccountHeaderRenderer",
+                "googleAccountHeaderRenderer",
+                "accountItemRenderer",
+            ] {
+                if let Some(obj) = map.get(key).and_then(Value::as_object) {
+                    return Some(obj);
+                }
+            }
+            map.values().find_map(find_account_header_obj)
+        }
+        _ => None,
+    }
+}
+
+/// Extract signed-in channel profile from an InnerTube `/youtubei/v1/account/account_menu` response.
+fn parse_tv_account_menu_profile(body: &Value) -> Option<MineChannelProfile> {
+    let hdr = find_account_header_obj(body)?;
+    let title = extract_yt_text(hdr.get("accountName"))
+        .or_else(|| extract_yt_text(hdr.get("name")))
+        .unwrap_or_else(|| "YouTube Account".to_string());
+    let handle = extract_yt_text(hdr.get("channelHandle"))
+        .or_else(|| extract_yt_text(hdr.get("email")))
+        .filter(|s| !s.is_empty());
+    let thumbnail_url = extract_yt_last_thumbnail(hdr.get("accountPhoto"));
+    let channel_id = hdr
+        .get("manageAccountTitle")
+        .and_then(|m| m.get("runs"))
+        .and_then(Value::as_array)
+        .and_then(|r| r.first())
+        .and_then(|x| x.get("navigationEndpoint"))
+        .and_then(|n| n.get("browseEndpoint"))
+        .and_then(|b| b.get("browseId"))
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("UC"))
+        .map(str::to_string)
+        .or_else(|| {
+            handle.as_ref().map(|h| {
+                let clean: String = h
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .collect();
+                if clean.is_empty() {
+                    "tv-account".to_string()
+                } else {
+                    format!("tv-{clean}")
+                }
+            })
+        })
+        .unwrap_or_else(|| "tv-account".to_string());
+    Some(MineChannelProfile {
+        channel_id,
+        title,
+        handle,
+        thumbnail_url,
+    })
+}
+
 /// Fail-closed check ensuring a Google device verification URL is HTTPS on `google.com` or `*.google.com`.
 pub fn is_trusted_google_verification_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw.trim()) else {
@@ -5236,6 +5770,75 @@ fn extract_ytcfg_str(html: &str, key: &str) -> Option<String> {
     }
 }
 
+fn extract_channel_from_renderer(
+    cr: &serde_json::Map<String, Value>,
+    out: &mut Vec<OAuthSubscriptionInput>,
+    seen: &mut HashSet<String>,
+) {
+    let browse_ep = cr
+        .get("navigationEndpoint")
+        .and_then(|n| n.get("browseEndpoint"))
+        .or_else(|| {
+            cr.get("onSelectCommand")
+                .and_then(|n| n.get("browseEndpoint"))
+        });
+
+    let cid = cr
+        .get("channelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("UC"))
+        .or_else(|| {
+            browse_ep
+                .and_then(|b| b.get("browseId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.starts_with("UC"))
+        });
+
+    let Some(cid) = cid else {
+        return;
+    };
+    if !seen.insert(cid.to_string()) {
+        return;
+    }
+
+    let title = extract_yt_text(cr.get("title"))
+        .or_else(|| extract_yt_text(cr.get("formattedTitle")))
+        .or_else(|| {
+            cr.get("metadata")
+                .and_then(|m| m.get("tileMetadataRenderer"))
+                .and_then(|r| extract_yt_text(r.get("title")))
+        })
+        .unwrap_or_else(|| cid.to_string());
+
+    let handle = browse_ep
+        .and_then(|b| b.get("canonicalBaseUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(|u| u.strip_prefix('/'))
+        .filter(|u| u.starts_with('@'))
+        .map(str::to_string);
+
+    let thumbnail_url = extract_yt_last_thumbnail(cr.get("thumbnail")).or_else(|| {
+        cr.get("header")
+            .and_then(|h| h.get("tileHeaderRenderer"))
+            .and_then(|r| extract_yt_last_thumbnail(r.get("thumbnail")))
+    });
+
+    let description = extract_yt_text(cr.get("descriptionSnippet"));
+
+    out.push(OAuthSubscriptionInput {
+        channel_id: cid.to_string(),
+        title,
+        handle,
+        channel_url: format!("https://www.youtube.com/channel/{cid}"),
+        thumbnail_url,
+        description,
+        subscribed_at: None,
+    });
+}
+
 fn collect_channel_renderers(
     val: &Value,
     out: &mut Vec<OAuthSubscriptionInput>,
@@ -5249,91 +5852,38 @@ fn collect_channel_renderers(
             }
         }
         Value::Object(map) => {
-            if let Some(cr) = map.get("channelRenderer").and_then(Value::as_object) {
-                if let Some(cid) = cr
-                    .get("channelId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| s.starts_with("UC"))
-                {
-                    if seen.insert(cid.to_string()) {
-                        let title = cr
-                            .get("title")
-                            .and_then(|t| {
-                                t.get("simpleText").and_then(Value::as_str).or_else(|| {
-                                    t.get("runs")
-                                        .and_then(Value::as_array)
-                                        .and_then(|r| r.first())
-                                        .and_then(|x| x.get("text"))
-                                        .and_then(Value::as_str)
-                                })
-                            })
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(cid)
-                            .to_string();
-
-                        let canon = cr
-                            .get("navigationEndpoint")
-                            .and_then(|n| n.get("browseEndpoint"))
-                            .and_then(|b| b.get("canonicalBaseUrl"))
-                            .and_then(Value::as_str)
-                            .map(str::trim);
-                        let handle = canon
-                            .and_then(|u| u.strip_prefix('/'))
-                            .filter(|u| u.starts_with('@'))
-                            .map(str::to_string);
-
-                        let thumbnail_url = cr
-                            .get("thumbnail")
-                            .and_then(|t| t.get("thumbnails"))
-                            .and_then(Value::as_array)
-                            .and_then(|arr| arr.last())
-                            .and_then(|t| t.get("url"))
-                            .and_then(Value::as_str)
-                            .map(|u| {
-                                if u.starts_with("//") {
-                                    format!("https:{u}")
-                                } else {
-                                    u.to_string()
-                                }
-                            });
-
-                        let description = cr
-                            .get("descriptionSnippet")
-                            .and_then(|d| d.get("runs"))
-                            .and_then(Value::as_array)
-                            .map(|runs| {
-                                runs.iter()
-                                    .filter_map(|r| r.get("text").and_then(Value::as_str))
-                                    .collect::<String>()
-                            })
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-
-                        out.push(OAuthSubscriptionInput {
-                            channel_id: cid.to_string(),
-                            title,
-                            handle,
-                            channel_url: format!("https://www.youtube.com/channel/{cid}"),
-                            thumbnail_url,
-                            description,
-                            subscribed_at: None,
-                        });
-                    }
+            for key in [
+                "channelRenderer",
+                "gridChannelRenderer",
+                "compactChannelRenderer",
+                "tileRenderer",
+                "guideEntryRenderer",
+            ] {
+                if let Some(cr) = map.get(key).and_then(Value::as_object) {
+                    extract_channel_from_renderer(cr, out, seen);
                 }
             }
             if next_token.is_none() {
-                if let Some(tok) = map
+                let tok = map
                     .get("continuationItemRenderer")
                     .and_then(|c| c.get("continuationEndpoint"))
                     .and_then(|e| e.get("continuationCommand"))
                     .and_then(|cmd| cmd.get("token"))
                     .and_then(Value::as_str)
+                    .or_else(|| {
+                        map.get("nextContinuationData")
+                            .and_then(|c| c.get("continuation"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| {
+                        map.get("reloadContinuationData")
+                            .and_then(|c| c.get("continuation"))
+                            .and_then(Value::as_str)
+                    })
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    *next_token = Some(tok.to_string());
+                    .filter(|s| !s.is_empty());
+                if let Some(t) = tok {
+                    *next_token = Some(t.to_string());
                 }
             }
             for v in map.values() {
@@ -9422,7 +9972,8 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
 
         let st_unconfigured = engine.status().await.unwrap();
         let oauth_u = &st_unconfigured["oauth"];
-        assert_eq!(oauth_u["ready_for_one_click"], false);
+        assert_eq!(oauth_u["ready_for_one_click"], true);
+        assert_eq!(oauth_u["credential_source"], "youtube_tv");
         assert_eq!(oauth_u["broker_configured"], false);
         assert_eq!(oauth_u["recommended_flow"], "device");
         assert_eq!(
@@ -9439,7 +9990,7 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
             SETUP_LINK_TAKEOUT_YOUTUBE
         );
 
-        // Saving a TV/Device client_secret JSON makes ready_for_one_click=true with recommended_flow="device".
+        // Saving a TV/Device client_secret JSON overrides to BYO vault with recommended_flow="device".
         engine
             .save_oauth_config(OAuthConfigSaveReq {
                 client_json: Some(
@@ -9452,6 +10003,7 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
             .unwrap();
         let st_device = engine.status().await.unwrap();
         assert_eq!(st_device["oauth"]["ready_for_one_click"], true);
+        assert_eq!(st_device["oauth"]["credential_source"], "config");
         assert_eq!(st_device["oauth"]["recommended_flow"], "device");
         assert_eq!(st_device["oauth"]["client_type"], "device");
 
@@ -9470,5 +10022,136 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
         assert_eq!(st_web["oauth"]["ready_for_one_click"], true);
         assert_eq!(st_web["oauth"]["recommended_flow"], "web");
         assert_eq!(st_web["oauth"]["client_type"], "web");
+    }
+
+    #[test]
+    fn youtube_tv_html_identity_parser_extracts_dynamic_creds() {
+        let html = r#"
+            <script>
+            ytcfg.set({"INNERTUBE_API_KEY":"fake-api-key-123","INNERTUBE_CLIENT_VERSION":"7.20261208.15.00","INNERTUBE_CLIENT_NAME":"TVHTML5"});
+            var auth = {clientId:"123456789-testtvclient.apps.googleusercontent.com",jU:"test-tv-secret-placeholder"};
+            </script>
+        "#;
+        let id = parse_youtube_tv_oauth_identity(html).unwrap();
+        assert_eq!(
+            id.client_id,
+            "123456789-testtvclient.apps.googleusercontent.com"
+        );
+        assert_eq!(id.client_secret, "test-tv-secret-placeholder");
+        assert_eq!(id.api_key.as_deref(), Some("fake-api-key-123"));
+        assert_eq!(id.client_version, "7.20261208.15.00");
+
+        assert!(parse_youtube_tv_oauth_identity("<html>no creds</html>").is_err());
+    }
+
+    #[test]
+    fn device_poll_handles_http_200_error_bodies() {
+        // youtube.com/o/oauth2/token returns HTTP 200 even on authorization_pending / slow_down / etc.
+        let pending = classify_device_poll_response(
+            true,
+            &json!({"error": "authorization_pending", "error_description": "Precondition Required"}),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(pending["slow_down"], false);
+
+        let slow = classify_device_poll_response(true, &json!({"error": "slow_down"}), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(slow["status"], "pending");
+        assert_eq!(slow["slow_down"], true);
+
+        let expired = classify_device_poll_response(true, &json!({"error": "expired_token"}), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(expired["status"], "expired");
+
+        let denied = classify_device_poll_response(true, &json!({"error": "access_denied"}), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(denied["status"], "denied");
+
+        // Valid token response returns None (proceed to persist_token_response).
+        assert!(classify_device_poll_response(
+            true,
+            &json!({"access_token": "ya29.test", "expires_in": 3600}),
+            true
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn tv_account_menu_and_fechannels_parsers_extract_profile_and_subscriptions() {
+        let menu = json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "header": {
+                                "activeAccountHeaderRenderer": {
+                                    "accountName": {"simpleText": "Alex"},
+                                    "channelHandle": {"simpleText": "@alex_tv"},
+                                    "accountPhoto": {"thumbnails": [{"url": "//yt3.ggpht.com/avatar.jpg"}]}
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        });
+        let profile = parse_tv_account_menu_profile(&menu).unwrap();
+        assert_eq!(profile.title, "Alex");
+        assert_eq!(profile.handle.as_deref(), Some("@alex_tv"));
+        assert_eq!(
+            profile.thumbnail_url.as_deref(),
+            Some("https://yt3.ggpht.com/avatar.jpg")
+        );
+
+        let fechannels = json!({
+            "contents": {
+                "tvBrowseRenderer": {
+                    "items": [
+                        {
+                            "gridChannelRenderer": {
+                                "channelId": "UC1111111111111111111111",
+                                "title": {"simpleText": "Channel One"},
+                                "navigationEndpoint": {"browseEndpoint": {"browseId": "UC1111111111111111111111", "canonicalBaseUrl": "/@chanone"}},
+                                "thumbnail": {"thumbnails": [{"url": "//yt3.ggpht.com/one.jpg"}]}
+                            }
+                        },
+                        {
+                            "tileRenderer": {
+                                "onSelectCommand": {"browseEndpoint": {"browseId": "UC2222222222222222222222", "canonicalBaseUrl": "/@chantwo"}},
+                                "metadata": {"tileMetadataRenderer": {"title": {"simpleText": "Channel Two"}}},
+                                "header": {"tileHeaderRenderer": {"thumbnail": {"thumbnails": [{"url": "https://yt3.ggpht.com/two.jpg"}]}}}
+                            }
+                        },
+                        {
+                            "guideEntryRenderer": {
+                                "formattedTitle": {"simpleText": "Channel Three"},
+                                "navigationEndpoint": {"browseEndpoint": {"browseId": "UC3333333333333333333333"}}
+                            }
+                        }
+                    ],
+                    "continuations": [
+                        {"nextContinuationData": {"continuation": "next-page-token-42"}}
+                    ]
+                }
+            }
+        });
+        let mut subs = Vec::new();
+        let mut seen = HashSet::new();
+        let mut next = None;
+        collect_channel_renderers(&fechannels, &mut subs, &mut seen, &mut next);
+        assert_eq!(subs.len(), 3);
+        assert_eq!(subs[0].channel_id, "UC1111111111111111111111");
+        assert_eq!(subs[0].handle.as_deref(), Some("@chanone"));
+        assert_eq!(subs[1].channel_id, "UC2222222222222222222222");
+        assert_eq!(subs[1].title, "Channel Two");
+        assert_eq!(subs[2].channel_id, "UC3333333333333333333333");
+        assert_eq!(subs[2].title, "Channel Three");
+        assert_eq!(next.as_deref(), Some("next-page-token-42"));
     }
 }

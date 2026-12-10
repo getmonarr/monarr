@@ -1694,8 +1694,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
     let rss_feeds = RwSignal::new(Vec::<Value>::new());
     let subtab = RwSignal::new("channels".to_string());
     let show_connect = RwSignal::new(false);
-    let more_options_open = RwSignal::new(false);
-    let manual_creds_open = RwSignal::new(false);
+    let custom_oauth_open = RwSignal::new(false);
 
     let grab_url = RwSignal::new(String::new());
     let grab_quality = RwSignal::new(String::new());
@@ -1999,9 +1998,9 @@ fn youtube_workspace(app: AppState) -> AnyView {
                         || false,
                         move || {
                             if show_connect.get() {
-                                "Hide Setup".to_string()
+                                "Hide Options".to_string()
                             } else {
-                                "Connect & Options".to_string()
+                                "More Options".to_string()
                             }
                         },
                         move || show_connect.update(|v| *v = !*v),
@@ -2479,13 +2478,6 @@ fn youtube_workspace(app: AppState) -> AnyView {
     let trigger_one_click_signin = move || {
         let st = yt_status.get_untracked();
         let oa = st.get("oauth").cloned().unwrap_or(Value::Null);
-        let ready = b_field(&oa, &["ready_for_one_click"])
-            || b_field(&oa, &["client_id_configured"])
-            || b_field(&oa, &["broker_configured"]);
-        if !ready {
-            show_connect.set(true);
-            return;
-        }
         let origin_info = classify_youtube_oauth_origin();
         let client_type = s_field(&oa, &["client_type"]);
         let broker_cfg = b_field(&oa, &["broker_configured"]);
@@ -2507,9 +2499,6 @@ fn youtube_workspace(app: AppState) -> AnyView {
         let st = yt_status.get();
         let oa = st.get("oauth").cloned().unwrap_or(Value::Null);
         let accounts = arr_field(&oa, &["accounts"]).to_vec();
-        let ready = b_field(&oa, &["ready_for_one_click"])
-            || b_field(&oa, &["client_id_configured"])
-            || b_field(&oa, &["broker_configured"]);
         let flow_active = !device_box.get().is_null() || web_oauth_waiting.get();
 
         if !accounts.is_empty() {
@@ -2553,9 +2542,9 @@ fn youtube_workspace(app: AppState) -> AnyView {
                         meta_kids.push(div_t("banner warn", last_err));
                     }
                     el(
-                        "card row",
+                        "card yt-hero",
                         vec![
-                            el("mw-0 f-1 stack", meta_kids),
+                            el("yt-hero-copy stack", meta_kids),
                             el(
                                 "flex wrap g-8",
                                 vec![
@@ -2574,7 +2563,6 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                         },
                                     ),
                                     btn("btn sm", "More options", move || {
-                                        more_options_open.set(true);
                                         show_connect.update(|v| *v = !*v);
                                     }),
                                     btn_dyn(
@@ -2626,18 +2614,15 @@ fn youtube_workspace(app: AppState) -> AnyView {
             return empty();
         }
 
-        let subtitle = if ready {
-            "1-click Google sign-in — opens Google's approval screen with your code pre-filled and auto-syncs your subscriptions."
-        } else {
-            "Sign in with Google to auto-sync your YouTube subscriptions straight into Monarr."
-        };
         let busy_now = move || device_start_busy.get() || web_oauth_busy.get();
 
         view! {
             <div class="card yt-hero">
                 <div class="yt-hero-copy">
                     <div class="card-title">"Connect YouTube Account"</div>
-                    <div class="field-hint">{subtitle}</div>
+                    <div class="field-hint">
+                        "1-click Google sign-in — opens Google's approval screen with your code pre-filled and auto-syncs your subscriptions."
+                    </div>
                 </div>
                 <div class="flex wrap ai-c g-8">
                     <button
@@ -2658,8 +2643,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                         </span>
                     </button>
                     {btn("btn sm ghost", "More options", move || {
-                        show_connect.set(true);
-                        more_options_open.set(true);
+                        show_connect.update(|v| *v = !*v);
                     })}
                 </div>
             </div>
@@ -2797,10 +2781,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
             dyn_v(move || {
                 let st = yt_status.get();
                 let oa = st.get("oauth").cloned().unwrap_or(Value::Null);
-                let cid_configured = b_field(&oa, &["client_id_configured"]);
                 let broker_configured = b_field(&oa, &["broker_configured"]);
-                let ready =
-                    b_field(&oa, &["ready_for_one_click"]) || cid_configured || broker_configured;
                 let sec_configured = b_field(&oa, &["client_secret_configured"]);
                 let sec_hint = s_field(&oa, &["client_secret_hint"]).to_string();
                 let cred_src = s_field(&oa, &["credential_source"]).to_string();
@@ -2819,88 +2800,116 @@ fn youtube_workspace(app: AppState) -> AnyView {
                 let redir_copy = redirect_uri.clone();
                 let redir_disp = redirect_uri.clone();
 
-                let json_uploader = move |auto_launch: bool| {
-                    view! {
-                        <div class="file-drop-row subbox">
-                            <div class="row g-8">
-                                <input
-                                    type="file"
-                                    accept=".json,application/json"
-                                    on:change=move |ev| {
-                                        if let Some(input) = ev
-                                            .target()
-                                            .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
-                                        {
-                                            if let Some(file) = input.files().and_then(|fl| fl.get(0)) {
-                                                let fname = file.name();
-                                                if file.size() > 262_144.0 {
-                                                    app.toast("warn", "OAuth JSON file is too large (max 256 KiB).");
-                                                } else {
-                                                    oauth_save_busy.set(true);
-                                                    spawn_local(async move {
-                                                        let text_res = JsFuture::from(file.text()).await;
-                                                        let Ok(js_txt) = text_res else {
-                                                            let _ = oauth_save_busy.try_set(false);
-                                                            app.toast("danger", "Failed to read OAuth JSON file.");
-                                                            return;
-                                                        };
-                                                        let raw = js_txt.as_string().unwrap_or_default();
-                                                        let res = api_post(
-                                                            "/api/v1/youtube/oauth/config",
-                                                            json!({ "client_json": raw }),
-                                                        )
-                                                        .await;
-                                                        let _ = oauth_save_busy.try_set(false);
-                                                        match res {
-                                                            Ok(_) => {
-                                                                let _ = oauth_json_lbl.try_set(fname);
-                                                                let _ = oauth_sec.try_set(String::new());
-                                                                app.toast(
-                                                                    "ok",
-                                                                    if auto_launch {
-                                                                        "Saved OAuth app in Vault — starting Google Sign-In..."
-                                                                    } else {
-                                                                        "Saved OAuth app in Vault"
-                                                                    },
-                                                                );
-                                                                app.trigger_refresh();
-                                                                if auto_launch {
-                                                                    launch_device_flow(None);
-                                                                }
-                                                            }
-                                                            Err(e) => app.toast("danger", e.to_string()),
-                                                        }
-                                                    });
-                                                }
-                                            }
-                                            input.set_value("");
-                                        }
-                                    }
-                                />
-                                <span class="field-hint">
-                                    {move || {
-                                        let lbl = oauth_json_lbl.get();
-                                        if lbl.is_empty() {
-                                            "Drop or select client_secret_*.json".to_string()
-                                        } else {
-                                            crate::api::fmt_pre("Imported: ", &(lbl))
-                                        }
-                                    }}
-                                </span>
-                            </div>
-                        </div>
-                    }
-                    .into_any()
+                let mode_badge = match cred_src.as_str() {
+                    "youtube_tv" | "none" | "" => "Built-in 1-Click OAuth",
+                    "broker" => "Broker OAuth",
+                    _ if broker_configured => "Broker OAuth",
+                    _ => "Custom Google Cloud App",
+                };
+                let client_type_badge = match client_type.as_str() {
+                    "web" => Some("Web App Client"),
+                    "device" => Some("TV / Device Client"),
+                    "installed" => Some("Desktop / Installed"),
+                    _ => None,
                 };
 
-                let manual_creds_form = move |auto_launch: bool| {
-                    let save_lbl = if auto_launch {
-                        "Save & Sign in with Google →"
-                    } else {
-                        "Save Credentials"
-                    };
-                    view! {
-                        <div class="stack mt-8">
+                let custom_oauth_details = view! {
+                    <details
+                        class="subbox stack"
+                        prop:open=move || custom_oauth_open.get()
+                    >
+                        <summary
+                            class="row ptr fw-600 fs-13"
+                            on:click=move |ev| {
+                                ev.prevent_default();
+                                custom_oauth_open.update(|v| *v = !*v);
+                            }
+                        >
+                            <span>"Custom Google Cloud OAuth App (Optional Override)"</span>
+                            <span class="flex wrap g-6">
+                                {status_badge("ok", mode_badge.to_string())}
+                                {client_type_badge.map(|t| status_badge("info", t.to_string()))}
+                                {sec_configured.then(|| status_badge("info", crate::api::fmt_pre("Secret: ", &(sec_hint))))}
+                            </span>
+                        </summary>
+                        <div class="stack mt-10">
+                            <div class="field-hint">
+                                "Not needed for normal use — Monarr's built-in 1-click sign-in works out of the box. Use this only if you want to supply your own Google Cloud OAuth credentials."
+                            </div>
+                            <div class="flex wrap g-6">
+                                <a class="btn xs ghost" href=enable_api_url target="_blank" rel="noopener noreferrer">"Enable YouTube API ↗"</a>
+                                <a class="btn xs ghost" href=create_client_url target="_blank" rel="noopener noreferrer">"Create OAuth Client ↗"</a>
+                                <a class="btn xs ghost" href=test_users_url target="_blank" rel="noopener noreferrer">"Test Users ↗"</a>
+                            </div>
+                            {browser_oauth_ok.then(|| view! {
+                                <div class="subbox row">
+                                    <div class="mw-0 f-1">
+                                        <div class="field-label">"Authorized Redirect URI (Web Application client only)"</div>
+                                        <div class="mono trunc fs-12">{redir_disp}</div>
+                                    </div>
+                                    {btn("btn xs", "Copy URI", move || {
+                                        copy_to_clipboard(app, redir_copy.clone(), "Redirect URI copied");
+                                    })}
+                                </div>
+                            })}
+                            <div class="file-drop-row subbox">
+                                <div class="row g-8">
+                                    <input
+                                        type="file"
+                                        accept=".json,application/json"
+                                        on:change=move |ev| {
+                                            if let Some(input) = ev
+                                                .target()
+                                                .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                            {
+                                                if let Some(file) = input.files().and_then(|fl| fl.get(0)) {
+                                                    let fname = file.name();
+                                                    if file.size() > 262_144.0 {
+                                                        app.toast("warn", "OAuth JSON file is too large (max 256 KiB).");
+                                                    } else {
+                                                        oauth_save_busy.set(true);
+                                                        spawn_local(async move {
+                                                            let text_res = JsFuture::from(file.text()).await;
+                                                            let Ok(js_txt) = text_res else {
+                                                                let _ = oauth_save_busy.try_set(false);
+                                                                app.toast("danger", "Failed to read OAuth JSON file.");
+                                                                return;
+                                                            };
+                                                            let raw = js_txt.as_string().unwrap_or_default();
+                                                            let res = api_post(
+                                                                "/api/v1/youtube/oauth/config",
+                                                                json!({ "client_json": raw }),
+                                                            )
+                                                            .await;
+                                                            let _ = oauth_save_busy.try_set(false);
+                                                            match res {
+                                                                Ok(_) => {
+                                                                    let _ = oauth_json_lbl.try_set(fname);
+                                                                    let _ = oauth_sec.try_set(String::new());
+                                                                    app.toast("ok", "Saved custom OAuth app in Vault");
+                                                                    app.trigger_refresh();
+                                                                }
+                                                                Err(e) => app.toast("danger", e.to_string()),
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                                input.set_value("");
+                                            }
+                                        }
+                                    />
+                                    <span class="field-hint">
+                                        {move || {
+                                            let lbl = oauth_json_lbl.get();
+                                            if lbl.is_empty() {
+                                                "Upload Google Cloud client_secret_*.json".to_string()
+                                            } else {
+                                                crate::api::fmt_pre("Imported: ", &(lbl))
+                                            }
+                                        }}
+                                    </span>
+                                </div>
+                            </div>
                             <div class="two-col">
                                 {input_sig("text", "", "Google OAuth Client ID", oauth_cid)}
                                 {input_sig(
@@ -2922,7 +2931,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                         if oauth_save_busy.get() {
                                             "Saving...".to_string()
                                         } else {
-                                            save_lbl.to_string()
+                                            "Save Custom Credentials".to_string()
                                         }
                                     },
                                     move || {
@@ -2935,11 +2944,6 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                             app.toast("warn", "Enter your Google OAuth Client ID.");
                                             return;
                                         }
-                                        let popup = if auto_launch {
-                                            open_google_popup_sync()
-                                        } else {
-                                            None
-                                        };
                                         oauth_save_busy.set(true);
                                         spawn_local(async move {
                                             let mut payload = json!({ "client_id": cid });
@@ -2955,182 +2959,40 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                             match res {
                                                 Ok(_) => {
                                                     let _ = oauth_sec.try_set(String::new());
-                                                    app.toast("ok", "OAuth credentials sealed in Vault");
+                                                    app.toast("ok", "Custom OAuth credentials sealed in Vault");
                                                     app.trigger_refresh();
-                                                    if auto_launch {
-                                                        launch_device_flow(popup);
-                                                    }
                                                 }
-                                                Err(e) => {
-                                                    if let Some(w) = popup {
-                                                        let _ = w.close();
-                                                    }
-                                                    app.toast("danger", e.to_string());
-                                                }
+                                                Err(e) => app.toast("danger", e.to_string()),
                                             }
                                         });
                                     },
                                 )}
                             </div>
                         </div>
-                    }
-                    .into_any()
-                };
+                    </details>
+                }
+                .into_any();
 
-                let guided_setup = (!ready).then(|| {
-                    let client_hint = if !browser_oauth_ok {
-                        "Choose 'TVs and Limited Input devices' (no Redirect URI needed), then click Download JSON."
-                    } else {
-                        "Choose 'TVs and Limited Input devices' (recommended, no Redirect URI needed) or 'Web application', then Download JSON."
-                    };
-                    let r_cp = redir_copy.clone();
-                    let r_disp = redir_disp.clone();
-                    view! {
-                        <div class="stack">
-                            <div class="field-hint">
-                                "Self-hosted LAN servers need a free personal Google OAuth Client ID (1-time 60-second setup). Click each button below — no searching required."
-                            </div>
-                            <div class="yt-step-grid">
-                                <div class="yt-step">
-                                    <div class="yt-step-head">
-                                        <span class="yt-step-num">"1"</span>
-                                        <span>"Enable YouTube API"</span>
-                                    </div>
-                                    <div class="field-hint">
-                                        "Turn on YouTube Data API v3 in your Google Cloud project."
-                                    </div>
-                                    <a
-                                        class="btn sm"
-                                        href=enable_api_url.clone()
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                    >
-                                        "Open YouTube API ↗"
-                                    </a>
-                                </div>
-                                <div class="yt-step">
-                                    <div class="yt-step-head">
-                                        <span class="yt-step-num">"2"</span>
-                                        <span>"Create TV / Device Client"</span>
-                                    </div>
-                                    <div class="field-hint">{client_hint}</div>
-                                    <div class="flex wrap g-6">
-                                        <a
-                                            class="btn sm"
-                                            href=create_client_url.clone()
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                        >
-                                            "Create OAuth Client ↗"
-                                        </a>
-                                        <a
-                                            class="btn sm ghost"
-                                            href=test_users_url.clone()
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                        >
-                                            "Add Test User ↗"
-                                        </a>
-                                    </div>
-                                </div>
-                                <div class="yt-step">
-                                    <div class="yt-step-head">
-                                        <span class="yt-step-num">"3"</span>
-                                        <span>"Drop JSON to Sign In"</span>
-                                    </div>
-                                    <div class="field-hint">
-                                        "Saves securely in Monarr's AES-256-GCM Vault and immediately starts Google Sign-In."
-                                    </div>
-                                    {json_uploader(true)}
-                                </div>
-                            </div>
-                            {browser_oauth_ok.then(|| view! {
-                                <div class="subbox row">
-                                    <div class="mw-0 f-1">
-                                        <div class="field-label">"Authorized Redirect URI (Web Application client only)"</div>
-                                        <div class="mono trunc fs-12">{r_disp}</div>
-                                    </div>
-                                    {btn("btn xs", "Copy URI", move || {
-                                        copy_to_clipboard(app, r_cp.clone(), "Redirect URI copied");
-                                    })}
-                                </div>
-                            })}
-                            <details
-                                class="subbox"
-                                prop:open=move || manual_creds_open.get()
-                            >
-                                <summary
-                                    class="ptr fw-600 fs-12"
-                                    on:click=move |ev| {
-                                        ev.prevent_default();
-                                        manual_creds_open.update(|v| *v = !*v);
-                                    }
-                                >
-                                    "Or enter Client ID & Secret manually"
-                                </summary>
-                                {manual_creds_form(true)}
-                            </details>
-                        </div>
-                    }
-                    .into_any()
-                });
-
-                let custom_oauth_override = ready.then(|| {
-                    let client_type_badge = match client_type.as_str() {
-                        "web" => Some("Web App Client"),
-                        "device" => Some("TV / Device Client"),
-                        "installed" => Some("Desktop / Installed"),
-                        _ => None,
-                    };
-                    view! {
-                        <div class="subbox stack">
-                            <div class="row">
-                                <strong>"Use your own Google Cloud OAuth app"</strong>
-                                <span class="flex wrap g-6">
-                                    {status_badge("ok", if broker_configured { "Broker Ready" } else { "Client Ready" }.to_string())}
-                                    {client_type_badge.map(|t| status_badge("info", t.to_string()))}
-                                    {sec_configured.then(|| status_badge("info", crate::api::fmt_pre("Secret: ", &(sec_hint))))}
-                                    {(!cred_src.is_empty() && cred_src != "none").then(|| status_badge("", cred_src.clone()))}
-                                </span>
-                            </div>
-                            <div class="flex wrap g-6">
-                                <a class="btn xs ghost" href=enable_api_url.clone() target="_blank" rel="noopener noreferrer">"Enable YouTube API ↗"</a>
-                                <a class="btn xs ghost" href=create_client_url.clone() target="_blank" rel="noopener noreferrer">"Create OAuth Client ↗"</a>
-                                <a class="btn xs ghost" href=test_users_url.clone() target="_blank" rel="noopener noreferrer">"Test Users ↗"</a>
-                            </div>
-                            {json_uploader(false)}
-                            {manual_creds_form(false)}
-                        </div>
-                    }
-                    .into_any()
-                });
-
-                let more_options = view! {
-                    <details
-                        class="subbox stack"
-                        prop:open=move || more_options_open.get() || ready
-                    >
-                        <summary
-                            class="row ptr fw-600 fs-13"
-                            on:click=move |ev| {
-                                ev.prevent_default();
-                                more_options_open.update(|v| *v = !*v);
-                            }
-                        >
-                            <span>"More options / Advanced (Google Takeout, Cookies.txt, Custom OAuth App)"</span>
-                        </summary>
-                        <div class="stack mt-10">
+                el(
+                    "card stack",
+                    vec![
+                        card_head(
+                            "More Options / Advanced",
+                            "Alternative import via Google Takeout, optional Cookies.txt for members-only videos, or custom OAuth credentials.",
+                            vec![btn("btn sm", "Hide", move || show_connect.set(false))],
+                        ),
+                        view! {
                             <div class="subbox stack">
                                 <div class="row">
                                     <div>
-                                        <strong>"Import via Google Takeout (30s, zero Google Cloud)"</strong>
+                                        <strong>"Import via Google Takeout"</strong>
                                         <div class="field-hint">
-                                            "Export your YouTube subscriptions CSV from Google Takeout and drop it here."
+                                            "Export your YouTube subscriptions CSV/OPML from Google Takeout and drop it here."
                                         </div>
                                     </div>
                                     <a
                                         class="btn sm"
-                                        href=takeout_url.clone()
+                                        href=takeout_url
                                         target="_blank"
                                         rel="noopener noreferrer"
                                     >
@@ -3197,7 +3059,9 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                     )}
                                 </div>
                             </div>
-
+                        }
+                        .into_any(),
+                        view! {
                             <div class="subbox stack">
                                 <strong>"Cookies.txt (age-restricted & members-only videos)"</strong>
                                 <div class="field-hint">
@@ -3324,34 +3188,11 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                     ))}
                                 </div>
                             </div>
-
-                            {custom_oauth_override}
-                        </div>
-                    </details>
-                }
-                .into_any();
-
-                let title = if ready {
-                    "YouTube Connect & Advanced Options"
-                } else {
-                    "Quick 1-Time Google OAuth Setup"
-                };
-                let subtitle = if ready {
-                    "Import via Google Takeout, seal Cookies.txt, or configure a custom Google Cloud OAuth app."
-                } else {
-                    "Follow the 3 direct links below — as soon as you drop your JSON, Google Sign-In starts automatically."
-                };
-
-                let mut kids = vec![card_head(
-                    title,
-                    subtitle,
-                    vec![btn("btn sm", "Hide", move || show_connect.set(false))],
-                )];
-                if let Some(g) = guided_setup {
-                    kids.push(g);
-                }
-                kids.push(more_options);
-                el("card stack", kids)
+                        }
+                        .into_any(),
+                        custom_oauth_details,
+                    ],
+                )
             })
         },
     );
