@@ -121,7 +121,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
-rand = "0.8"
+rand = "0.10"
 uuid = { version = ">=1.16, <1.19", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
