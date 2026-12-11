@@ -607,6 +607,26 @@ fn consume_valid_ws_ticket(req: &axum::extract::Request, method: &Method, path: 
     })
 }
 
+fn is_livetv_watch_ticket_request(method: &Method, path: &str, query: Option<&str>) -> bool {
+    if *method != Method::GET && *method != Method::HEAD {
+        return false;
+    }
+    let valid_path = if let Some(rest) = path.strip_prefix("/api/v1/livetv/channels/") {
+        rest.strip_suffix("/watch")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    } else if let Some(rest) = path.strip_prefix("/api/v1/livetv/vod/") {
+        rest.strip_suffix("/watch")
+            .or_else(|| rest.strip_suffix("/download"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    } else {
+        false
+    };
+    if !valid_path {
+        return false;
+    }
+    extract_query_param(query, "wt").is_some_and(|wt| wt.starts_with("wt_") && wt.len() > 16)
+}
+
 /// Session + RBAC middleware layered inside `local_lan_auth_middleware`.
 ///
 /// - Strips any client-supplied internal session header.
@@ -671,6 +691,7 @@ pub(crate) async fn session_rbac_middleware(
     let is_self_authed = is_self_authed_external_route(eff_cfg, &method, &path);
     let is_compat_key = is_compat_api_key_route(&path);
     let is_media_path = path == "/media" || path.starts_with("/media/");
+    let is_livetv_watch_ticket = is_livetv_watch_ticket_request(&method, &path, req.uri().query());
 
     if principal.is_none() && has_lan_bypass {
         principal = Some(AuthPrincipal::lan_bypass());
@@ -699,7 +720,8 @@ pub(crate) async fn session_rbac_middleware(
                     if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
                         req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
                     }
-                } else if !is_public && !is_self_authed && !is_media_path {
+                } else if !is_public && !is_self_authed && !is_media_path && !is_livetv_watch_ticket
+                {
                     return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
                 }
             }
@@ -717,7 +739,7 @@ pub(crate) async fn session_rbac_middleware(
                     path = %path,
                     "seerr_auth_check failed; failing closed with 503"
                 );
-                if !is_public && !is_self_authed {
+                if !is_public && !is_self_authed && !is_livetv_watch_ticket {
                     return json_err(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "authentication backend unavailable",
@@ -744,6 +766,7 @@ pub(crate) async fn session_rbac_middleware(
             && !is_self_authed
             && !is_compat_key
             && !is_media_path
+            && !is_livetv_watch_ticket
         {
             return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
         }
@@ -761,7 +784,7 @@ pub(crate) async fn session_rbac_middleware(
                 "forbidden: admin role required for this endpoint",
             );
         }
-        if p.kind == "session" && p.is_admin {
+        if p.is_admin {
             if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
                 req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
             }

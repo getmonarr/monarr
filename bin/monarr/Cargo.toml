@@ -50,6 +50,7 @@ nas-mediacenter = [
     "policy-sync",
     "requests",
     "retention",
+    "live-tv",
     "plex",
     "horizon",
     "web",

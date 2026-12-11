@@ -4,11 +4,13 @@
 //! dependencies on other Layer-2 sibling crates and `#![forbid(unsafe_code)]`.
 
 pub mod curation;
+pub mod dvr;
 pub mod epg;
 pub mod ingest;
 pub mod logos;
 pub mod protocols;
 pub mod proxy;
+pub mod vod;
 
 use crate::curation::{apply_curation_rules, is_adult_group_name, preview_curation_rules, slugify};
 use crate::epg::matcher::{apply_automatch, preview_automatch};
@@ -37,7 +39,7 @@ use monarr_db::livetv::{
     encrypt_livetv_stream_url, LiveTvChannelFilter, LiveTvChannelGroupRow,
     LiveTvChannelProfileItemRow, LiveTvChannelProfileRow, LiveTvChannelRow, LiveTvChannelStreamRow,
     LiveTvClientTokenRow, LiveTvCurationRuleRow, LiveTvEpgSourceRow, LiveTvSourceRow,
-    LiveTvStreamFilter, LiveTvStreamProfileRow, LiveTvStreamRow,
+    LiveTvStreamFilter, LiveTvStreamProfileRow, LiveTvStreamRow, LiveTvVodFilter,
 };
 use monarr_db::Database;
 use monarr_kernel::{
@@ -71,6 +73,9 @@ pub struct LiveTvEngine {
     hub: Arc<StreamHub>,
     logos: LogoService,
     jellyfin_auth_token: Option<SecretString>,
+    movie_root: PathBuf,
+    tv_root: PathBuf,
+    staging_dir: PathBuf,
 }
 
 impl LiveTvEngine {
@@ -102,6 +107,9 @@ impl LiveTvEngine {
                 LogoService::new(&fallback, cfg.logo_cache_max_mb, &vault, http.clone())
                     .expect("fallback LogoService dir")
             });
+        let movie_root = data_dir.join("media").join("movies");
+        let tv_root = data_dir.join("media").join("tv");
+        let staging_dir = data_dir.join("staging");
         Self {
             cfg,
             data_dir,
@@ -114,7 +122,35 @@ impl LiveTvEngine {
             hub,
             logos,
             jellyfin_auth_token: None,
+            movie_root,
+            tv_root,
+            staging_dir,
         }
+    }
+
+    /// Configure canonical library/staging directories for native DVR and on-demand IPTV VOD downloads.
+    pub fn with_media_roots(
+        mut self,
+        movie_root: PathBuf,
+        tv_root: PathBuf,
+        staging_dir: PathBuf,
+    ) -> Self {
+        self.movie_root = movie_root;
+        self.tv_root = tv_root;
+        self.staging_dir = staging_dir;
+        self
+    }
+
+    pub fn movie_root(&self) -> &PathBuf {
+        &self.movie_root
+    }
+
+    pub fn tv_root(&self) -> &PathBuf {
+        &self.tv_root
+    }
+
+    pub fn staging_dir(&self) -> &PathBuf {
+        &self.staging_dir
     }
 
     /// Configure an optional server-side Jellyfin API auth token (for `/LiveTv/*` requests
@@ -177,6 +213,36 @@ impl LiveTvEngine {
     /// Downstream protocol router (`/hdhr/*`, `/xc/*`, `/livetv/*`) mounted by `bin/monarr`.
     pub fn protocol_router(&self) -> Router {
         protocols::build_protocol_router(self.clone())
+    }
+
+    /// Admin-authenticated web `<video>` fMP4 player & browser download router
+    /// (`/api/v1/livetv/channels/{id}/watch`, `/api/v1/livetv/vod/{id}/{watch,download}`).
+    pub fn admin_stream_router(
+        &self,
+        session_hdr_name: &'static str,
+        session_hdr_nonce: &'static str,
+    ) -> Router {
+        proxy::web_player::admin_stream_router(self.clone(), session_hdr_name, session_hdr_nonce)
+    }
+
+    /// Mint a 10-minute Vault-HMAC `wt_` query grant scoped to `(scope, id)` for `<video>`/`<a download>`.
+    pub async fn livetv_mint_watch_ticket(&self, req: Value) -> Result<Value> {
+        let scope = opt_nonempty_str(req.get("scope"))
+            .ok_or_else(|| MonarrError::Parse("missing watch ticket scope".into()))?;
+        if !matches!(scope.as_str(), "channel" | "vod" | "vod_download") {
+            return Err(MonarrError::Parse(format!(
+                "invalid watch ticket scope '{scope}' (expected 'channel', 'vod', or 'vod_download')"
+            )));
+        }
+        let resource_id = opt_nonempty_str(req.get("id"))
+            .ok_or_else(|| MonarrError::Parse("missing watch ticket resource id".into()))?;
+        let token = self.hub.mint_web_watch_token(&scope, &resource_id)?;
+        Ok(json!({
+            "wt": token,
+            "scope": scope,
+            "id": resource_id,
+            "expires_in_secs": 600,
+        }))
     }
 
     /// Optional Jellyfin-compatible Live TV router (`/LiveTv/*`) merged under `/media`.
@@ -262,6 +328,12 @@ impl LiveTvEngine {
                 last_sync_at: Some(now.to_string()),
                 last_sync_streams: 0,
                 last_error: None,
+                sync_vod: false,
+                sync_series: false,
+                filter_vod_categories_json: "[]".into(),
+                filter_series_categories_json: "[]".into(),
+                dvr_preempt_live: true,
+                default_stream_format: "ts".into(),
                 created_at: now.to_string(),
                 updated_at: now.to_string(),
             })
@@ -624,6 +696,38 @@ impl LiveTvEngine {
                 .unwrap_or_else(|| "[]".into())
         };
 
+        let filter_vod_categories_json = if let Some(fg) = req.get("filter_vod_categories") {
+            serde_json::to_string(fg).unwrap_or_else(|_| "[]".into())
+        } else if let Some(s) = req
+            .get("filter_vod_categories_json")
+            .and_then(Value::as_str)
+        {
+            s.to_string()
+        } else {
+            existing
+                .as_ref()
+                .map(|e| e.filter_vod_categories_json.clone())
+                .unwrap_or_else(|| "[]".into())
+        };
+        let filter_series_categories_json = if let Some(fg) = req.get("filter_series_categories") {
+            serde_json::to_string(fg).unwrap_or_else(|_| "[]".into())
+        } else if let Some(s) = req
+            .get("filter_series_categories_json")
+            .and_then(Value::as_str)
+        {
+            s.to_string()
+        } else {
+            existing
+                .as_ref()
+                .map(|e| e.filter_series_categories_json.clone())
+                .unwrap_or_else(|| "[]".into())
+        };
+        let default_stream_format = opt_nonempty_str(req.get("default_stream_format"))
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "ts" | "m3u8"))
+            .or_else(|| existing.as_ref().map(|e| e.default_stream_format.clone()))
+            .unwrap_or_else(|| "ts".into());
+
         let row = LiveTvSourceRow {
             id: id.clone(),
             name,
@@ -668,15 +772,30 @@ impl LiveTvEngine {
                     existing
                         .as_ref()
                         .map(|e| e.max_streams_cap)
-                        .unwrap_or(25_000)
+                        .unwrap_or(100_000)
                 })
-                .clamp(1, 200_000),
+                .clamp(1, 500_000),
             account_status: existing.as_ref().and_then(|e| e.account_status.clone()),
             account_expires_at: existing.as_ref().and_then(|e| e.account_expires_at),
             upstream_max_conns: existing.as_ref().and_then(|e| e.upstream_max_conns),
             last_sync_at: existing.as_ref().and_then(|e| e.last_sync_at.clone()),
             last_sync_streams: existing.as_ref().map(|e| e.last_sync_streams).unwrap_or(0),
             last_error: existing.as_ref().and_then(|e| e.last_error.clone()),
+            sync_vod: req
+                .get("sync_vod")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.sync_vod)),
+            sync_series: req
+                .get("sync_series")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.sync_series)),
+            filter_vod_categories_json,
+            filter_series_categories_json,
+            dvr_preempt_live: req
+                .get("dvr_preempt_live")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.dvr_preempt_live)),
+            default_stream_format,
             created_at: existing
                 .as_ref()
                 .map(|e| e.created_at.clone())
@@ -715,6 +834,14 @@ impl LiveTvEngine {
         )
         .await?;
         serde_json::to_value(summary).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    pub async fn livetv_probe_source(&self, req: Value) -> Result<Value> {
+        ingest::onboarding::probe_provider(self, req).await
+    }
+
+    pub async fn livetv_onboard_source(&self, req: Value) -> Result<Value> {
+        ingest::onboarding::onboard_source(self, req).await
     }
 
     pub async fn livetv_list_stream_profiles(&self) -> Result<Value> {
@@ -1967,6 +2094,8 @@ impl LiveTvEngine {
     pub async fn livetv_vod_mappings(&self, query: Value) -> Result<Value> {
         let source_id = opt_nonempty_str(query.get("source_id"));
         let vod_kind = opt_nonempty_str(query.get("vod_kind"));
+        let category_name = opt_nonempty_str(query.get("category_name"));
+        let search = opt_nonempty_str(query.get("search"));
         let limit = query
             .get("limit")
             .and_then(Value::as_u64)
@@ -1979,13 +2108,24 @@ impl LiveTvEngine {
             .unwrap_or(0);
         let page = self
             .db
-            .list_livetv_vod_mappings(source_id.as_deref(), vod_kind.as_deref(), limit, offset)
+            .list_livetv_vod_mappings_filtered(LiveTvVodFilter {
+                source_id,
+                vod_kind,
+                category_name,
+                search,
+                limit,
+                offset,
+            })
             .await?;
         serde_json::to_value(page).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     pub async fn livetv_vod_sync(&self, req: Value) -> Result<Value> {
         let target_source_id = opt_nonempty_str(req.get("source_id"));
+        let background = req
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let sources = self.db.list_livetv_sources().await?;
         let mut results = Vec::new();
         for src in sources
@@ -1997,17 +2137,30 @@ impl LiveTvEngine {
                     continue;
                 }
             }
-            let summary = sync_source_with_allowed_roots(
-                &self.db,
-                &self.vault,
-                &self.http,
-                &self.events,
-                &self.data_dir,
-                &self.cfg.allowed_local_roots,
-                &src,
-            )
-            .await?;
-            results.push(summary);
+            if background {
+                let started = ingest::onboarding::spawn_background_vod_sync(self, src.clone());
+                results.push(json!({
+                    "source_id": src.id,
+                    "source_name": src.name,
+                    "background_started": started,
+                }));
+            } else {
+                let (vod, series, warn_opt) = ingest::xtream::sync_xtream_vod_and_series(
+                    &self.db,
+                    &self.vault,
+                    &self.http,
+                    &self.data_dir,
+                    &src,
+                )
+                .await?;
+                results.push(json!({
+                    "source_id": src.id,
+                    "source_name": src.name,
+                    "vod_synced": vod,
+                    "series_synced": series,
+                    "warning": warn_opt,
+                }));
+            }
         }
         Ok(json!({ "synced": results }))
     }
@@ -2154,6 +2307,7 @@ impl Module for LiveTvEngine {
         if let Err(e) = self.migrate_legacy_kv_channels().await {
             warn!(error = %e, "legacy kv_settings['livetv_channels'] migration warning");
         }
+        dvr::recover_interrupted_dvr_and_vod(self).await;
 
         let device_id = self
             .db
@@ -2201,15 +2355,25 @@ impl Module for LiveTvEngine {
             }
         });
 
-        // 1 Hz active-only LiveTvTelemetryTick publisher.
+        // 1 Hz active-only LiveTvTelemetryTick publisher + 15s DVR + 5s VOD queue ticks.
         let mut telemetry_tick = tokio::time::interval(Duration::from_secs(1));
         telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut dvr_tick = tokio::time::interval(Duration::from_secs(15));
+        dvr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut vod_dl_tick = tokio::time::interval(Duration::from_secs(5));
+        vod_dl_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = telemetry_tick.tick() => {
                     self.hub.publish_telemetry_tick_if_active().await;
+                }
+                _ = dvr_tick.tick() => {
+                    self.run_dvr_tick(&cancel).await;
+                }
+                _ = vod_dl_tick.tick() => {
+                    self.run_vod_download_tick(&cancel).await;
                 }
             }
         }

@@ -449,6 +449,7 @@ async fn serve_live_stream(
         is_admin: false,
         requested_session_id,
         owner_key,
+        priority: 0,
     };
 
     match engine

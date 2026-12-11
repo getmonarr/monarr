@@ -906,6 +906,7 @@ async fn xc_live_stream(
         is_admin: false,
         requested_session_id: None,
         owner_key: Some(format!("tok:{}", tok.id)),
+        priority: 0,
     };
 
     match engine
@@ -1045,6 +1046,7 @@ async fn proxy_xc_vod(
         is_admin: false,
         requested_session_id: None,
         owner_key: Some(format!("tok:{}", tok.id)),
+        priority: 0,
     };
     let channel_id = format!("vod:{vod_kind}:{}", mapping.external_id);
     proxy_passthrough_http(
@@ -1291,6 +1293,7 @@ async fn xc_timeshift_stream(
         is_admin: false,
         requested_session_id: None,
         owner_key: Some(format!("tok:{}", tok.id)),
+        priority: 0,
     };
     proxy_passthrough_http(
         &engine,

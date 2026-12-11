@@ -375,6 +375,20 @@ pub enum MonarrEvent {
         total_bitrate_bps: u64,
         at: DateTime<Utc>,
     },
+    LiveTvDvrCompleted {
+        recording_id: String,
+        title: String,
+        target_kind: String,
+        output_path: String,
+        at: DateTime<Utc>,
+    },
+    LiveTvVodDownloaded {
+        download_id: String,
+        title: String,
+        vod_kind: String,
+        output_path: String,
+        at: DateTime<Utc>,
+    },
     TransferDelta {
         instance_id: String,
         updated: Vec<TransferInfo>,

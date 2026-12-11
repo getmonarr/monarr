@@ -2442,6 +2442,41 @@ pub struct LiveTvModuleConfig {
     /// beyond `<data_dir>/imports`.
     #[serde(default)]
     pub allowed_local_roots: Vec<PathBuf>,
+    /// Optional explicit output directory for finished DVR recordings.
+    /// When unset, recordings default to `<tv_root>/../LiveTV-DVR` (or `<data_dir>/dvr`).
+    #[serde(default)]
+    pub dvr_output_dir: Option<PathBuf>,
+    /// Output container format for finished DVR recordings (`mkv` | `mp4` | `ts`).
+    #[serde(default = "default_livetv_dvr_remux_format")]
+    pub dvr_remux_format: String,
+    /// Allow scheduled DVR recordings to preempt the oldest non-DVR live viewer when provider slots are full.
+    #[serde(default = "default_true")]
+    pub dvr_preempt_live_viewers: bool,
+    /// Default minutes to start recording before scheduled programme start.
+    #[serde(default = "default_livetv_dvr_pre_pad_mins")]
+    pub dvr_default_pre_pad_mins: i64,
+    /// Default minutes to keep recording after scheduled programme end.
+    #[serde(default = "default_livetv_dvr_post_pad_mins")]
+    pub dvr_default_post_pad_mins: i64,
+    /// Optional override root directory for downloaded IPTV VOD files.
+    /// When unset, movies go under `media.movie_root` and series episodes under `media.tv_root`.
+    #[serde(default)]
+    pub vod_download_dir: Option<PathBuf>,
+    /// Automatically refresh the corresponding Plex library section after DVR/VOD downloads complete.
+    #[serde(default = "default_true")]
+    pub vod_auto_plex_scan: bool,
+}
+
+fn default_livetv_dvr_remux_format() -> String {
+    "mkv".to_string()
+}
+
+fn default_livetv_dvr_pre_pad_mins() -> i64 {
+    2
+}
+
+fn default_livetv_dvr_post_pad_mins() -> i64 {
+    5
 }
 
 fn default_livetv_epg_refresh_secs() -> u64 {
@@ -2505,6 +2540,13 @@ impl Default for LiveTvModuleConfig {
             hw_accel: HwAccelMode::None,
             plex_dvr_reload_on_epg_sync: false,
             allowed_local_roots: Vec::new(),
+            dvr_output_dir: None,
+            dvr_remux_format: default_livetv_dvr_remux_format(),
+            dvr_preempt_live_viewers: true,
+            dvr_default_pre_pad_mins: default_livetv_dvr_pre_pad_mins(),
+            dvr_default_post_pad_mins: default_livetv_dvr_post_pad_mins(),
+            vod_download_dir: None,
+            vod_auto_plex_scan: true,
         }
     }
 }

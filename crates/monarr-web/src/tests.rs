@@ -10747,6 +10747,54 @@ async fn livetv_legacy_and_additive_admin_routes_delegate_to_control_plane() {
         async fn livetv_vod_sync(&self, req: Value) -> Result<Value> {
             Ok(json!({ "route": "vod_sync", "req": req }))
         }
+        async fn livetv_probe_source(&self, req: Value) -> Result<Value> {
+            Ok(json!({ "route": "probe_source", "req": req }))
+        }
+        async fn livetv_onboard_source(&self, req: Value) -> Result<Value> {
+            Ok(json!({ "route": "onboard_source", "req": req }))
+        }
+        async fn livetv_mint_watch_ticket(&self, req: Value) -> Result<Value> {
+            Ok(json!({ "route": "watch_ticket", "req": req }))
+        }
+        async fn livetv_dvr_list_recordings(&self, query: Value) -> Result<Value> {
+            Ok(json!({ "route": "dvr_list_recordings", "query": query }))
+        }
+        async fn livetv_dvr_schedule_recording(&self, req: Value) -> Result<Value> {
+            Ok(json!({ "route": "dvr_schedule_recording", "req": req }))
+        }
+        async fn livetv_dvr_stop_recording(&self, id: &str) -> Result<Value> {
+            Ok(json!({ "route": "dvr_stop_recording", "id": id }))
+        }
+        async fn livetv_dvr_delete_recording(&self, id: &str, delete_file: bool) -> Result<Value> {
+            Ok(json!({ "route": "dvr_delete_recording", "id": id, "delete_file": delete_file }))
+        }
+        async fn livetv_dvr_list_rules(&self) -> Result<Value> {
+            Ok(json!({ "route": "dvr_list_rules" }))
+        }
+        async fn livetv_dvr_upsert_rule(&self, req: Value) -> Result<Value> {
+            Ok(json!({ "route": "dvr_upsert_rule", "req": req }))
+        }
+        async fn livetv_dvr_delete_rule(&self, id: &str) -> Result<Value> {
+            Ok(json!({ "route": "dvr_delete_rule", "id": id }))
+        }
+        async fn livetv_vod_categories(&self, query: Value) -> Result<Value> {
+            Ok(json!({ "route": "vod_categories", "query": query }))
+        }
+        async fn livetv_vod_series_info(&self, vod_id: &str) -> Result<Value> {
+            Ok(json!({ "route": "vod_series_info", "vod_id": vod_id }))
+        }
+        async fn livetv_vod_queue_download(&self, req: Value) -> Result<Value> {
+            Ok(json!({ "route": "vod_queue_download", "req": req }))
+        }
+        async fn livetv_vod_list_downloads(&self, query: Value) -> Result<Value> {
+            Ok(json!({ "route": "vod_list_downloads", "query": query }))
+        }
+        async fn livetv_vod_cancel_download(&self, id: &str) -> Result<Value> {
+            Ok(json!({ "route": "vod_cancel_download", "id": id }))
+        }
+        async fn livetv_vod_delete_download(&self, id: &str, delete_file: bool) -> Result<Value> {
+            Ok(json!({ "route": "vod_delete_download", "id": id, "delete_file": delete_file }))
+        }
     }
 
     let app = build_router(
@@ -11091,6 +11139,97 @@ async fn livetv_legacy_and_additive_admin_routes_delegate_to_control_plane() {
             "vod_mappings",
         ),
         ("POST", "/api/v1/livetv/vod/sync", None, "vod_sync"),
+        (
+            "POST",
+            "/api/v1/livetv/sources/probe",
+            Some(json!({"kind":"xtream"})),
+            "probe_source",
+        ),
+        (
+            "POST",
+            "/api/v1/livetv/sources/onboard",
+            Some(json!({"name":"P1"})),
+            "onboard_source",
+        ),
+        (
+            "POST",
+            "/api/v1/livetv/watch-ticket",
+            Some(json!({"scope":"channel","id":"ch-1"})),
+            "watch_ticket",
+        ),
+        (
+            "GET",
+            "/api/v1/livetv/dvr/recordings",
+            None,
+            "dvr_list_recordings",
+        ),
+        (
+            "POST",
+            "/api/v1/livetv/dvr/recordings",
+            Some(json!({"channel_id":"ch-1","record_now":true})),
+            "dvr_schedule_recording",
+        ),
+        (
+            "POST",
+            "/api/v1/livetv/dvr/recordings/dvr-1/stop",
+            None,
+            "dvr_stop_recording",
+        ),
+        (
+            "DELETE",
+            "/api/v1/livetv/dvr/recordings/dvr-1?delete_file=true",
+            None,
+            "dvr_delete_recording",
+        ),
+        ("GET", "/api/v1/livetv/dvr/rules", None, "dvr_list_rules"),
+        (
+            "POST",
+            "/api/v1/livetv/dvr/rules",
+            Some(json!({"name":"News","title_regex":"News"})),
+            "dvr_upsert_rule",
+        ),
+        (
+            "DELETE",
+            "/api/v1/livetv/dvr/rules/r-1",
+            None,
+            "dvr_delete_rule",
+        ),
+        (
+            "GET",
+            "/api/v1/livetv/vod/categories?vod_kind=movie",
+            None,
+            "vod_categories",
+        ),
+        (
+            "GET",
+            "/api/v1/livetv/vod/v-1/episodes",
+            None,
+            "vod_series_info",
+        ),
+        (
+            "GET",
+            "/api/v1/livetv/vod/downloads",
+            None,
+            "vod_list_downloads",
+        ),
+        (
+            "POST",
+            "/api/v1/livetv/vod/downloads",
+            Some(json!({"vod_id":"v-1"})),
+            "vod_queue_download",
+        ),
+        (
+            "POST",
+            "/api/v1/livetv/vod/downloads/dl-1/cancel",
+            None,
+            "vod_cancel_download",
+        ),
+        (
+            "DELETE",
+            "/api/v1/livetv/vod/downloads/dl-1?delete_file=true",
+            None,
+            "vod_delete_download",
+        ),
     ];
 
     for (method, uri, body, expected_route) in checks {
@@ -11120,6 +11259,161 @@ async fn livetv_legacy_and_additive_admin_routes_delegate_to_control_plane() {
             .is_some_and(|ct| ct.starts_with("text/event-stream")),
         "expected text/event-stream content-type"
     );
+}
+
+#[tokio::test]
+async fn livetv_watch_router_enforces_fail_closed_auth_header_stripping_and_wt_passthrough() {
+    struct AuthUsersControl;
+    #[async_trait]
+    impl ControlPlane for AuthUsersControl {
+        async fn require_module_enabled(&self, id: ModuleId) -> Result<()> {
+            if id == ModuleId::LiveTv {
+                Ok(())
+            } else {
+                Err(MonarrError::ModuleNotCompiled(id))
+            }
+        }
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            vec![]
+        }
+        async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+            Ok(ModuleDescriptor {
+                id,
+                display_name: "m".into(),
+                description: "d".into(),
+                compiled: true,
+                enabled,
+                state: ModuleState::Running,
+                last_error: None,
+            })
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn seerr_auth_check(&self) -> Result<Value> {
+            Ok(json!({ "users_total": 1, "setup_required": false }))
+        }
+        async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+            match token {
+                "admin-sess" => Ok(json!({
+                    "valid": true,
+                    "user": { "id": "u-adm", "username": "adm", "role": "admin", "is_admin": true }
+                })),
+                "viewer-sess" => Ok(json!({
+                    "valid": true,
+                    "user": { "id": "u-view", "username": "view", "role": "user", "is_admin": false }
+                })),
+                _ => Ok(json!({ "valid": false })),
+            }
+        }
+    }
+
+    let (hdr_name, hdr_nonce) = internal_session_auth_header();
+    let mock_watch_router = Router::new()
+        .route(
+            "/api/v1/livetv/channels/{id}/watch",
+            get(move |headers: HeaderMap| async move {
+                let has_sess_nonce = headers
+                    .get(hdr_name)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v == hdr_nonce);
+                if has_sess_nonce {
+                    StatusCode::OK.into_response()
+                } else {
+                    StatusCode::UNAUTHORIZED.into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/livetv/vod/{id}/watch",
+            get(
+                |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >,
+                 headers: HeaderMap| async move {
+                    let has_sess = headers.contains_key(crate::auth::INTERNAL_SESSION_AUTH_HEADER);
+                    let has_wt = q.get("wt").is_some_and(|w| w.starts_with("wt_"));
+                    if has_sess || has_wt {
+                        StatusCode::OK.into_response()
+                    } else {
+                        StatusCode::UNAUTHORIZED.into_response()
+                    }
+                },
+            ),
+        );
+
+    let app = build_router_with_livetv(
+        WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("admin-secret")),
+                ..Default::default()
+            },
+            control: Arc::new(AuthUsersControl),
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+        Some(mock_watch_router),
+    );
+    let peer: SocketAddr = "203.0.113.20:55555".parse().unwrap();
+
+    // 1. Spoofed internal session header must be stripped -> 401
+    let mut r_spoof = Request::builder()
+        .uri("/api/v1/livetv/channels/ch-1/watch")
+        .header(hdr_name, hdr_nonce)
+        .body(Body::empty())
+        .unwrap();
+    r_spoof.extensions_mut().insert(ConnectInfo(peer));
+    assert_eq!(
+        app.clone().oneshot(r_spoof).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 2. Non-admin cookie -> 403
+    let mut r_non_admin = Request::builder()
+        .uri("/api/v1/livetv/channels/ch-1/watch")
+        .header(header::COOKIE, "monarr_session=viewer-sess")
+        .body(Body::empty())
+        .unwrap();
+    r_non_admin.extensions_mut().insert(ConnectInfo(peer));
+    assert_eq!(
+        app.clone().oneshot(r_non_admin).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 3. Admin bearer + Admin session cookie -> receive internal nonce -> 200
+    for mut req in [
+        Request::builder()
+            .uri("/api/v1/livetv/channels/ch-1/watch")
+            .header(header::AUTHORIZATION, "Bearer admin-secret")
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .uri("/api/v1/livetv/channels/ch-1/watch")
+            .header(header::COOKIE, "monarr_session=admin-sess")
+            .body(Body::empty())
+            .unwrap(),
+    ] {
+        req.extensions_mut().insert(ConnectInfo(peer));
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+
+    // 4. Unauthenticated watch-ticket passthrough reaches watch handler -> 200 (handler verifies HMAC)
+    let mut r_wt = Request::builder()
+        .uri("/api/v1/livetv/vod/v-1/watch?wt=wt_valid_signed_ticket_123456")
+        .body(Body::empty())
+        .unwrap();
+    r_wt.extensions_mut().insert(ConnectInfo(peer));
+    assert_eq!(app.oneshot(r_wt).await.unwrap().status(), StatusCode::OK);
 }
 
 #[tokio::test]

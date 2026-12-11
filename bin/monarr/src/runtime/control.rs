@@ -1277,6 +1277,124 @@ impl ControlPlane for MonarrRuntime {
         self.livetv.livetv_vod_sync(req).await
     }
 
+    #[cfg(feature = "live-tv")]
+    async fn livetv_probe_source(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.livetv.livetv_probe_source(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_onboard_source(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_onboard_source")
+            .await?;
+        self.livetv.livetv_onboard_source(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_mint_watch_ticket(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.livetv.livetv_mint_watch_ticket(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_dvr_list_recordings(&self, query: Value) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.livetv.livetv_dvr_list_recordings(query).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_dvr_schedule_recording(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_dvr_schedule_recording")
+            .await?;
+        self.livetv.livetv_dvr_schedule_recording(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_dvr_stop_recording(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_dvr_stop_recording")
+            .await?;
+        self.livetv.livetv_dvr_stop_recording(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_dvr_delete_recording(&self, id: &str, delete_file: bool) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_dvr_delete_recording")
+            .await?;
+        self.livetv
+            .livetv_dvr_delete_recording(id, delete_file)
+            .await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_dvr_list_rules(&self) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.livetv.livetv_dvr_list_rules().await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_dvr_upsert_rule(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_dvr_upsert_rule")
+            .await?;
+        self.livetv.livetv_dvr_upsert_rule(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_dvr_delete_rule(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_dvr_delete_rule")
+            .await?;
+        self.livetv.livetv_dvr_delete_rule(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_vod_categories(&self, query: Value) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.livetv.livetv_vod_categories(query).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_vod_series_info(&self, vod_id: &str) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.livetv.livetv_vod_series_info(vod_id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_vod_queue_download(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_vod_queue_download")
+            .await?;
+        self.livetv.livetv_vod_queue_download(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_vod_list_downloads(&self, query: Value) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.livetv.livetv_vod_list_downloads(query).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_vod_cancel_download(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_vod_cancel_download")
+            .await?;
+        self.livetv.livetv_vod_cancel_download(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_vod_delete_download(&self, id: &str, delete_file: bool) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_vod_delete_download")
+            .await?;
+        self.livetv
+            .livetv_vod_delete_download(id, delete_file)
+            .await
+    }
+
     // -------------------------------------------------------------------------
     // Sonarr v4 & Radarr v5 fidelity surface
     // -------------------------------------------------------------------------

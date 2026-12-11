@@ -1875,8 +1875,8 @@ async fn phase2_module_counts_and_live_http_endpoints_match_profile() {
     );
     #[cfg(all(feature = "nas-mediacenter", not(feature = "full")))]
     assert_eq!(
-        _compiled_count, 17,
-        "nas-mediacenter build must compile exactly 17 ModuleIds"
+        _compiled_count, 18,
+        "nas-mediacenter build must compile exactly 18 ModuleIds"
     );
 
     #[cfg(feature = "web")]

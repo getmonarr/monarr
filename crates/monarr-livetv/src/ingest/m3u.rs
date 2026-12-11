@@ -495,6 +495,7 @@ pub async fn sync_m3u_source_with_allowed_roots(
         account_expires_at: None,
         upstream_max_conns: None,
         duration_ms: started.elapsed().as_millis() as u64,
+        warning: None,
     })
 }
 

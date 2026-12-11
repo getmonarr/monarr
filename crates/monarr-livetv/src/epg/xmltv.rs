@@ -564,7 +564,7 @@ fn stream_parse_xmltv<R: BufRead>(
                                 && start_ts < future_cutoff
                                 && stop_ts > start_ts;
                             let allowed = matched_filter.is_none_or(|set| {
-                                set.is_empty() || set.contains(&ch_xmltv.to_ascii_lowercase())
+                                !set.is_empty() && set.contains(&ch_xmltv.to_ascii_lowercase())
                             });
                             if in_window && allowed {
                                 let ec_id = deterministic_epg_channel_id(epg_source_id, &ch_xmltv);
@@ -751,23 +751,25 @@ fn stream_parse_xmltv<R: BufRead>(
                     if let Some(xid) = cur_chan_id.take() {
                         let ec_id = deterministic_epg_channel_id(epg_source_id, &xid);
                         let disp = cur_chan_display.take().unwrap_or_else(|| xid.clone());
-                        let norm = normalize_callsign(&disp);
-                        seen_channel_ids.insert(ec_id.clone());
-                        chan_batch.push(LiveTvEpgChannelRow {
-                            id: ec_id,
-                            epg_source_id: epg_source_id.to_string(),
-                            xmltv_id: xid,
-                            display_name: disp,
-                            normalized_name: norm,
-                            icon_url_hint: cur_chan_icon.take(),
-                        });
-                        channels_seen += 1;
-                        if chan_batch.len() >= EPG_UPSERT_CHUNK_SIZE {
-                            let send_ch = std::mem::take(&mut chan_batch);
-                            tx.blocking_send(EpgBatchMsg::Channels(send_ch))
-                                .map_err(|_| {
-                                    MonarrError::Internal("EPG consumer dropped".into())
-                                })?;
+                        let icon = cur_chan_icon.take();
+                        if seen_channel_ids.insert(ec_id.clone()) {
+                            let norm = normalize_callsign(&disp);
+                            chan_batch.push(LiveTvEpgChannelRow {
+                                id: ec_id,
+                                epg_source_id: epg_source_id.to_string(),
+                                xmltv_id: xid,
+                                display_name: disp,
+                                normalized_name: norm,
+                                icon_url_hint: icon,
+                            });
+                            channels_seen += 1;
+                            if chan_batch.len() >= EPG_UPSERT_CHUNK_SIZE {
+                                let send_ch = std::mem::take(&mut chan_batch);
+                                tx.blocking_send(EpgBatchMsg::Channels(send_ch))
+                                    .map_err(|_| {
+                                        MonarrError::Internal("EPG consumer dropped".into())
+                                    })?;
+                            }
                         }
                     }
                 } else if tag == "programme" {
@@ -861,5 +863,106 @@ mod tests {
         assert_ne!(p1, p2);
         assert_eq!(p1.parent(), Some(dir));
         assert!(!p1.file_name().unwrap().to_string_lossy().contains(".."));
+    }
+
+    #[test]
+    fn ingest_matched_only_with_empty_channel_filter_catalogs_channels_and_skips_programmes() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tv>
+  <channel id="ESPN.us"><display-name>ESPN</display-name></channel>
+  <channel id="CNN.us"><display-name>CNN</display-name></channel>
+  <programme start="20261211120000 +0000" stop="20261211130000 +0000" channel="ESPN.us">
+    <title>SportsCenter</title>
+  </programme>
+  <programme start="20261211120000 +0000" stop="20261211130000 +0000" channel="CNN.us">
+    <title>Newsroom</title>
+  </programme>
+</tv>"#;
+        let empty_filter = HashSet::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (channels_seen, progs_seen) = stream_parse_xmltv(
+            BufReader::new(Cursor::new(xml.as_bytes())),
+            "epg-1",
+            0,
+            i64::MAX,
+            Some(&empty_filter),
+            &tx,
+        )
+        .unwrap();
+        drop(tx);
+        let mut ch_count = 0usize;
+        let mut prog_count = 0usize;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                EpgBatchMsg::Channels(v) => ch_count += v.len(),
+                EpgBatchMsg::Programmes(v) => prog_count += v.len(),
+            }
+        }
+        assert_eq!(channels_seen, 2);
+        assert_eq!(ch_count, 2);
+        assert_eq!(progs_seen, 0);
+        assert_eq!(prog_count, 0);
+    }
+
+    #[tokio::test]
+    async fn xmltv_ingest_handles_case_variant_duplicate_channels_and_resync_casing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("epg.db")).unwrap();
+        let now = Utc::now().to_rfc3339();
+        db.upsert_livetv_epg_source(&LiveTvEpgSourceRow {
+            id: "epg-dup".into(),
+            name: "Dup EPG".into(),
+            kind: "xmltv_file".into(),
+            source_id: None,
+            vault_secret_key: None,
+            url_hint: None,
+            etag: None,
+            last_modified: None,
+            ingest_matched_only: false,
+            allow_private_ip: false,
+            refresh_interval_secs: 21600,
+            retention_future_hours: 168,
+            retention_past_hours: 4,
+            priority: 100,
+            enabled: true,
+            last_sync_at: None,
+            last_channel_count: 0,
+            last_programme_count: 0,
+            last_error: None,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let p = dir.path().join("guide.xml");
+        let xml1 = format!(
+            "<?xml version=\"1.0\"?><tv>\
+             <channel id=\"FOX.us\"><display-name>FOX</display-name></channel>\
+             <channel id=\"fox.us\"><display-name>fox</display-name></channel>\
+             <programme start=\"{start}\" stop=\"{stop}\" channel=\"FOX.us\"><title>Show A</title></programme>\
+             </tv>",
+            start = (Utc::now() - chrono::Duration::minutes(10)).format("%Y%m%d%H%M%S +0000"),
+            stop = (Utc::now() + chrono::Duration::minutes(50)).format("%Y%m%d%H%M%S +0000"),
+        );
+        std::fs::write(&p, xml1).unwrap();
+        let src = db.get_livetv_epg_source("epg-dup").await.unwrap().unwrap();
+        let res1 = ingest_xmltv_file(&db, &src, &p).await.unwrap();
+        assert_eq!(res1.channels_seen, 1);
+        assert_eq!(res1.programmes_upserted, 1);
+
+        // Re-sync with swapped casing across syncs (`fox.us` -> `FOX.us` collision on primary key `id`).
+        let xml2 = format!(
+            "<?xml version=\"1.0\"?><tv>\
+             <channel id=\"fox.us\"><display-name>FOX Renamed</display-name></channel>\
+             <programme start=\"{start}\" stop=\"{stop}\" channel=\"fox.us\"><title>Show B</title></programme>\
+             </tv>",
+            start = (Utc::now() - chrono::Duration::minutes(10)).format("%Y%m%d%H%M%S +0000"),
+            stop = (Utc::now() + chrono::Duration::minutes(50)).format("%Y%m%d%H%M%S +0000"),
+        );
+        std::fs::write(&p, xml2).unwrap();
+        let res2 = ingest_xmltv_file(&db, &src, &p).await.unwrap();
+        assert_eq!(res2.channels_seen, 1);
+        assert_eq!(res2.programmes_upserted, 1);
     }
 }

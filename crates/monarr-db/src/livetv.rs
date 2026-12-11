@@ -51,6 +51,18 @@ pub fn decrypt_livetv_stream_url(
     vault_key.open_with_aad(aad.as_bytes(), ciphertext, nonce)
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
+fn default_empty_json_arr() -> String {
+    "[]".to_string()
+}
+
+fn default_ts_fmt() -> String {
+    "ts".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveTvSourceRow {
     pub id: String,
@@ -72,6 +84,18 @@ pub struct LiveTvSourceRow {
     pub last_sync_at: Option<String>,
     pub last_sync_streams: i64,
     pub last_error: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub sync_vod: bool,
+    #[serde(default = "default_true_bool")]
+    pub sync_series: bool,
+    #[serde(default = "default_empty_json_arr")]
+    pub filter_vod_categories_json: String,
+    #[serde(default = "default_empty_json_arr")]
+    pub filter_series_categories_json: String,
+    #[serde(default = "default_true_bool")]
+    pub dvr_preempt_live: bool,
+    #[serde(default = "default_ts_fmt")]
+    pub default_stream_format: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -336,6 +360,83 @@ pub struct LiveTvStreamFilter {
     pub offset: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveTvVodFilter {
+    pub source_id: Option<String>,
+    pub vod_kind: Option<String>,
+    pub category_name: Option<String>,
+    pub search: Option<String>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTvVodCategoryCount {
+    pub category_name: String,
+    pub item_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTvDvrRecordingRow {
+    pub id: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub epg_programme_id: Option<i64>,
+    pub rule_id: Option<String>,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub category: Option<String>,
+    pub kind: String,
+    pub target_kind: String,
+    pub start_utc: i64,
+    pub stop_utc: i64,
+    pub pre_pad_mins: i64,
+    pub post_pad_mins: i64,
+    pub status: String,
+    pub temp_ts_path: Option<String>,
+    pub output_path: Option<String>,
+    pub bytes_written: i64,
+    pub error_msg: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTvDvrRuleRow {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub channel_id: Option<String>,
+    pub title_regex: String,
+    pub category_filter: Option<String>,
+    pub pre_pad_mins: i64,
+    pub post_pad_mins: i64,
+    pub target_kind: String,
+    pub keep_latest_n: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTvVodDownloadRow {
+    pub id: String,
+    pub mapping_id: String,
+    pub source_id: String,
+    pub vod_kind: String,
+    pub external_id: String,
+    pub title: String,
+    pub season_num: Option<i64>,
+    pub episode_num: Option<i64>,
+    pub container_ext: Option<String>,
+    pub status: String,
+    pub bytes_downloaded: i64,
+    pub total_bytes: Option<i64>,
+    pub output_path: Option<String>,
+    pub error_msg: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveTvPage<T> {
     pub items: Vec<T>,
@@ -365,8 +466,14 @@ fn map_source(row: &Row<'_>) -> rusqlite::Result<LiveTvSourceRow> {
         last_sync_at: row.get(16)?,
         last_sync_streams: row.get(17)?,
         last_error: row.get(18)?,
-        created_at: row.get(19)?,
-        updated_at: row.get(20)?,
+        sync_vod: row.get::<_, i64>(19)? != 0,
+        sync_series: row.get::<_, i64>(20)? != 0,
+        filter_vod_categories_json: row.get(21)?,
+        filter_series_categories_json: row.get(22)?,
+        dvr_preempt_live: row.get::<_, i64>(23)? != 0,
+        default_stream_format: row.get(24)?,
+        created_at: row.get(25)?,
+        updated_at: row.get(26)?,
     })
 }
 
@@ -592,7 +699,8 @@ fn map_vod_mapping(row: &Row<'_>) -> rusqlite::Result<LiveTvVodMappingRow> {
 const SOURCE_COLS: &str = "id, name, kind, enabled, priority, host_hint, vault_secret_key, \
     user_agent, max_connections, allow_private_ip, refresh_interval_secs, filter_groups_json, \
     max_streams_cap, account_status, account_expires_at, upstream_max_conns, last_sync_at, \
-    last_sync_streams, last_error, created_at, updated_at";
+    last_sync_streams, last_error, sync_vod, sync_series, filter_vod_categories_json, \
+    filter_series_categories_json, dvr_preempt_live, default_stream_format, created_at, updated_at";
 
 const STREAM_PROFILE_COLS: &str = "id, name, kind, output_format, audio_codec, \
     hw_accel_override, ffmpeg_args_json, user_agent_override, startup_timeout_secs, \
@@ -694,8 +802,10 @@ impl Database {
                     id, name, kind, enabled, priority, host_hint, vault_secret_key, user_agent,
                     max_connections, allow_private_ip, refresh_interval_secs, filter_groups_json,
                     max_streams_cap, account_status, account_expires_at, upstream_max_conns,
-                    last_sync_at, last_sync_streams, last_error, created_at, updated_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                    last_sync_at, last_sync_streams, last_error, sync_vod, sync_series,
+                    filter_vod_categories_json, filter_series_categories_json, dvr_preempt_live,
+                    default_stream_format, created_at, updated_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     kind = excluded.kind,
@@ -715,6 +825,12 @@ impl Database {
                     last_sync_at = excluded.last_sync_at,
                     last_sync_streams = excluded.last_sync_streams,
                     last_error = excluded.last_error,
+                    sync_vod = excluded.sync_vod,
+                    sync_series = excluded.sync_series,
+                    filter_vod_categories_json = excluded.filter_vod_categories_json,
+                    filter_series_categories_json = excluded.filter_series_categories_json,
+                    dvr_preempt_live = excluded.dvr_preempt_live,
+                    default_stream_format = excluded.default_stream_format,
                     updated_at = excluded.updated_at",
                 params![
                     row.id,
@@ -736,6 +852,12 @@ impl Database {
                     row.last_sync_at,
                     row.last_sync_streams,
                     row.last_error,
+                    i64::from(row.sync_vod),
+                    i64::from(row.sync_series),
+                    row.filter_vod_categories_json,
+                    row.filter_series_categories_json,
+                    i64::from(row.dvr_preempt_live),
+                    row.default_stream_format,
                     row.created_at,
                     row.updated_at,
                 ],
@@ -2052,6 +2174,11 @@ impl Database {
                                 "INSERT INTO livetv_epg_channels (
                                     id, epg_source_id, xmltv_id, display_name, normalized_name, icon_url_hint
                                  ) VALUES (?1,?2,?3,?4,?5,?6)
+                                 ON CONFLICT(id) DO UPDATE SET
+                                    xmltv_id = excluded.xmltv_id,
+                                    display_name = excluded.display_name,
+                                    normalized_name = excluded.normalized_name,
+                                    icon_url_hint = COALESCE(excluded.icon_url_hint, livetv_epg_channels.icon_url_hint)
                                  ON CONFLICT(epg_source_id, xmltv_id) DO UPDATE SET
                                     display_name = excluded.display_name,
                                     normalized_name = excluded.normalized_name,
@@ -2779,6 +2906,684 @@ impl Database {
         })
         .await
     }
+
+    pub async fn get_livetv_vod_mapping(&self, id: &str) -> Result<Option<LiveTvVodMappingRow>> {
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, source_id, stream_id, vod_kind, external_id, title, year, tmdb_id,
+                        catalog_item_id, category_name, container_ext, metadata_json, enabled,
+                        created_at, updated_at
+                 FROM livetv_vod_mappings
+                 WHERE id = ?1",
+                params![id],
+                map_vod_mapping,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn list_livetv_vod_mappings_filtered(
+        &self,
+        filter: LiveTvVodFilter,
+    ) -> Result<LiveTvPage<LiveTvVodMappingRow>> {
+        let limit = if filter.limit == 0 {
+            100
+        } else {
+            filter.limit.min(500)
+        };
+        let offset = filter.offset;
+        self.with_conn(move |conn| {
+            let mut where_parts = vec!["enabled = 1".to_string()];
+            let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(sid) = filter
+                .source_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                dyn_params.push(rusqlite::types::Value::Text(sid.to_string()));
+                where_parts.push(format!("source_id = ?{}", dyn_params.len()));
+            }
+            if let Some(k) = filter
+                .vod_kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                dyn_params.push(rusqlite::types::Value::Text(k.to_string()));
+                where_parts.push(format!("vod_kind = ?{}", dyn_params.len()));
+            }
+            if let Some(cat) = filter
+                .category_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                dyn_params.push(rusqlite::types::Value::Text(cat.to_string()));
+                where_parts.push(format!(
+                    "category_name = ?{} COLLATE NOCASE",
+                    dyn_params.len()
+                ));
+            }
+            if let Some(q) = filter
+                .search
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let pat = format!("%{}%", q.to_ascii_lowercase());
+                dyn_params.push(rusqlite::types::Value::Text(pat));
+                let idx = dyn_params.len();
+                where_parts.push(format!(
+                    "(LOWER(title) LIKE ?{idx} OR LOWER(COALESCE(category_name, '')) LIKE ?{idx})"
+                ));
+            }
+            let where_sql = where_parts.join(" AND ");
+            let total: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM livetv_vod_mappings WHERE {where_sql}"),
+                    rusqlite::params_from_iter(dyn_params.iter()),
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            let mut page_params = dyn_params;
+            page_params.push(rusqlite::types::Value::Integer(limit as i64));
+            let lim_idx = page_params.len();
+            page_params.push(rusqlite::types::Value::Integer(offset as i64));
+            let off_idx = page_params.len();
+
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT id, source_id, stream_id, vod_kind, external_id, title, year, tmdb_id,
+                            catalog_item_id, category_name, container_ext, metadata_json, enabled,
+                            created_at, updated_at
+                     FROM livetv_vod_mappings
+                     WHERE {where_sql}
+                     ORDER BY title COLLATE NOCASE ASC
+                     LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+                ))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(page_params.iter()),
+                    map_vod_mapping,
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut items = Vec::new();
+            for r in rows {
+                items.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(LiveTvPage {
+                items,
+                total: usize::try_from(total).unwrap_or(0),
+                limit,
+                offset,
+            })
+        })
+        .await
+    }
+
+    pub async fn list_livetv_vod_categories(
+        &self,
+        source_id: Option<&str>,
+        vod_kind: Option<&str>,
+    ) -> Result<Vec<LiveTvVodCategoryCount>> {
+        let source_id = source_id.map(str::to_string);
+        let vod_kind = vod_kind.map(str::to_string);
+        self.with_conn(move |conn| {
+            let mut where_parts = vec![
+                "enabled = 1".to_string(),
+                "category_name IS NOT NULL".to_string(),
+                "TRIM(category_name) != ''".to_string(),
+            ];
+            let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(sid) = source_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                dyn_params.push(rusqlite::types::Value::Text(sid.to_string()));
+                where_parts.push(format!("source_id = ?{}", dyn_params.len()));
+            }
+            if let Some(k) = vod_kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                dyn_params.push(rusqlite::types::Value::Text(k.to_string()));
+                where_parts.push(format!("vod_kind = ?{}", dyn_params.len()));
+            }
+            let where_sql = where_parts.join(" AND ");
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT category_name, COUNT(*)
+                     FROM livetv_vod_mappings
+                     WHERE {where_sql}
+                     GROUP BY category_name
+                     ORDER BY category_name COLLATE NOCASE ASC"
+                ))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(dyn_params.iter()), |r| {
+                    let cnt: i64 = r.get(1)?;
+                    Ok(LiveTvVodCategoryCount {
+                        category_name: r.get(0)?,
+                        item_count: usize::try_from(cnt).unwrap_or(0),
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn get_livetv_epg_programme_by_id(
+        &self,
+        id: i64,
+    ) -> Result<Option<LiveTvEpgProgrammeRow>> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                &format!("SELECT {EPG_PROGRAMME_COLS} FROM livetv_epg_programmes WHERE id = ?1"),
+                params![id],
+                map_epg_programme,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    // -------------------------------------------------------------------------
+    // Native DVR Recordings & Recurring Rules
+    // -------------------------------------------------------------------------
+
+    pub async fn list_livetv_dvr_recordings(
+        &self,
+        status: Option<&str>,
+    ) -> Result<Vec<LiveTvDvrRecordingRow>> {
+        let status = status.map(str::to_string);
+        self.with_conn(move |conn| {
+            let mut sql = "SELECT id, channel_id, channel_name, epg_programme_id, rule_id, title,
+                                  subtitle, category, kind, target_kind, start_utc, stop_utc,
+                                  pre_pad_mins, post_pad_mins, status, temp_ts_path, output_path,
+                                  bytes_written, error_msg, created_at, updated_at
+                           FROM livetv_dvr_recordings"
+                .to_string();
+            let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(st) = status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                dyn_params.push(rusqlite::types::Value::Text(st.to_string()));
+                sql.push_str(" WHERE status = ?1");
+            }
+            sql.push_str(" ORDER BY start_utc DESC, created_at DESC LIMIT 500");
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(dyn_params.iter()),
+                    map_dvr_recording,
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn get_livetv_dvr_recording(
+        &self,
+        id: &str,
+    ) -> Result<Option<LiveTvDvrRecordingRow>> {
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, channel_id, channel_name, epg_programme_id, rule_id, title,
+                        subtitle, category, kind, target_kind, start_utc, stop_utc,
+                        pre_pad_mins, post_pad_mins, status, temp_ts_path, output_path,
+                        bytes_written, error_msg, created_at, updated_at
+                 FROM livetv_dvr_recordings WHERE id = ?1",
+                params![id],
+                map_dvr_recording,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn upsert_livetv_dvr_recording(&self, row: &LiveTvDvrRecordingRow) -> Result<()> {
+        let row = row.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO livetv_dvr_recordings (
+                    id, channel_id, channel_name, epg_programme_id, rule_id, title, subtitle,
+                    category, kind, target_kind, start_utc, stop_utc, pre_pad_mins, post_pad_mins,
+                    status, temp_ts_path, output_path, bytes_written, error_msg, created_at, updated_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                 ON CONFLICT(id) DO UPDATE SET
+                    channel_id = excluded.channel_id,
+                    channel_name = excluded.channel_name,
+                    epg_programme_id = excluded.epg_programme_id,
+                    rule_id = excluded.rule_id,
+                    title = excluded.title,
+                    subtitle = excluded.subtitle,
+                    category = excluded.category,
+                    kind = excluded.kind,
+                    target_kind = excluded.target_kind,
+                    start_utc = excluded.start_utc,
+                    stop_utc = excluded.stop_utc,
+                    pre_pad_mins = excluded.pre_pad_mins,
+                    post_pad_mins = excluded.post_pad_mins,
+                    status = excluded.status,
+                    temp_ts_path = excluded.temp_ts_path,
+                    output_path = excluded.output_path,
+                    bytes_written = excluded.bytes_written,
+                    error_msg = excluded.error_msg,
+                    updated_at = excluded.updated_at",
+                params![
+                    row.id,
+                    row.channel_id,
+                    row.channel_name,
+                    row.epg_programme_id,
+                    row.rule_id,
+                    row.title,
+                    row.subtitle,
+                    row.category,
+                    row.kind,
+                    row.target_kind,
+                    row.start_utc,
+                    row.stop_utc,
+                    row.pre_pad_mins,
+                    row.post_pad_mins,
+                    row.status,
+                    row.temp_ts_path,
+                    row.output_path,
+                    row.bytes_written,
+                    row.error_msg,
+                    row.created_at,
+                    row.updated_at,
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn update_livetv_dvr_recording_progress(
+        &self,
+        id: &str,
+        status: &str,
+        temp_ts_path: Option<String>,
+        output_path: Option<String>,
+        bytes_written: i64,
+        error_msg: Option<String>,
+    ) -> Result<()> {
+        let id = id.to_string();
+        let status = status.to_string();
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE livetv_dvr_recordings
+                 SET status = ?2,
+                     temp_ts_path = COALESCE(?3, temp_ts_path),
+                     output_path = COALESCE(?4, output_path),
+                     bytes_written = ?5,
+                     error_msg = ?6,
+                     updated_at = ?7
+                 WHERE id = ?1",
+                params![
+                    id,
+                    status,
+                    temp_ts_path,
+                    output_path,
+                    bytes_written,
+                    error_msg,
+                    now
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_livetv_dvr_recording(&self, id: &str) -> Result<bool> {
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM livetv_dvr_recordings WHERE id = ?1",
+                    params![id],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    pub async fn list_livetv_dvr_rules(&self) -> Result<Vec<LiveTvDvrRuleRow>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, name, enabled, channel_id, title_regex, category_filter,
+                            pre_pad_mins, post_pad_mins, target_kind, keep_latest_n,
+                            created_at, updated_at
+                     FROM livetv_dvr_rules
+                     ORDER BY name COLLATE NOCASE ASC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], map_dvr_rule)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn upsert_livetv_dvr_rule(&self, row: &LiveTvDvrRuleRow) -> Result<()> {
+        let row = row.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO livetv_dvr_rules (
+                    id, name, enabled, channel_id, title_regex, category_filter,
+                    pre_pad_mins, post_pad_mins, target_kind, keep_latest_n,
+                    created_at, updated_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    enabled = excluded.enabled,
+                    channel_id = excluded.channel_id,
+                    title_regex = excluded.title_regex,
+                    category_filter = excluded.category_filter,
+                    pre_pad_mins = excluded.pre_pad_mins,
+                    post_pad_mins = excluded.post_pad_mins,
+                    target_kind = excluded.target_kind,
+                    keep_latest_n = excluded.keep_latest_n,
+                    updated_at = excluded.updated_at",
+                params![
+                    row.id,
+                    row.name,
+                    i64::from(row.enabled),
+                    row.channel_id,
+                    row.title_regex,
+                    row.category_filter,
+                    row.pre_pad_mins,
+                    row.post_pad_mins,
+                    row.target_kind,
+                    row.keep_latest_n,
+                    row.created_at,
+                    row.updated_at,
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_livetv_dvr_rule(&self, id: &str) -> Result<bool> {
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            let n = conn
+                .execute("DELETE FROM livetv_dvr_rules WHERE id = ?1", params![id])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    // -------------------------------------------------------------------------
+    // On-Demand VOD Downloads Queue
+    // -------------------------------------------------------------------------
+
+    pub async fn list_livetv_vod_downloads(
+        &self,
+        status: Option<&str>,
+    ) -> Result<Vec<LiveTvVodDownloadRow>> {
+        let status = status.map(str::to_string);
+        self.with_conn(move |conn| {
+            let mut sql = "SELECT id, mapping_id, source_id, vod_kind, external_id, title,
+                                  season_num, episode_num, container_ext, status, bytes_downloaded,
+                                  total_bytes, output_path, error_msg, created_at, updated_at
+                           FROM livetv_vod_downloads"
+                .to_string();
+            let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(st) = status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                dyn_params.push(rusqlite::types::Value::Text(st.to_string()));
+                sql.push_str(" WHERE status = ?1");
+            }
+            sql.push_str(" ORDER BY created_at DESC LIMIT 200");
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(dyn_params.iter()),
+                    map_vod_download,
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn get_livetv_vod_download(&self, id: &str) -> Result<Option<LiveTvVodDownloadRow>> {
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, mapping_id, source_id, vod_kind, external_id, title,
+                        season_num, episode_num, container_ext, status, bytes_downloaded,
+                        total_bytes, output_path, error_msg, created_at, updated_at
+                 FROM livetv_vod_downloads WHERE id = ?1",
+                params![id],
+                map_vod_download,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn insert_livetv_vod_download(&self, row: &LiveTvVodDownloadRow) -> Result<()> {
+        let row = row.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO livetv_vod_downloads (
+                    id, mapping_id, source_id, vod_kind, external_id, title,
+                    season_num, episode_num, container_ext, status, bytes_downloaded,
+                    total_bytes, output_path, error_msg, created_at, updated_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                params![
+                    row.id,
+                    row.mapping_id,
+                    row.source_id,
+                    row.vod_kind,
+                    row.external_id,
+                    row.title,
+                    row.season_num,
+                    row.episode_num,
+                    row.container_ext,
+                    row.status,
+                    row.bytes_downloaded,
+                    row.total_bytes,
+                    row.output_path,
+                    row.error_msg,
+                    row.created_at,
+                    row.updated_at,
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn update_livetv_vod_download_progress(
+        &self,
+        id: &str,
+        status: &str,
+        bytes_downloaded: i64,
+        total_bytes: Option<i64>,
+        output_path: Option<String>,
+        error_msg: Option<String>,
+    ) -> Result<()> {
+        let id = id.to_string();
+        let status = status.to_string();
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE livetv_vod_downloads
+                 SET status = ?2,
+                     bytes_downloaded = ?3,
+                     total_bytes = COALESCE(?4, total_bytes),
+                     output_path = COALESCE(?5, output_path),
+                     error_msg = ?6,
+                     updated_at = ?7
+                 WHERE id = ?1",
+                params![
+                    id,
+                    status,
+                    bytes_downloaded,
+                    total_bytes,
+                    output_path,
+                    error_msg,
+                    now
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_livetv_vod_download(&self, id: &str) -> Result<bool> {
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM livetv_vod_downloads WHERE id = ?1",
+                    params![id],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    /// Mark any in-progress DVR or VOD jobs interrupted by an abrupt process stop as `failed`
+    /// and return any partial temp `.ts` paths from interrupted DVR jobs for cleanup.
+    pub async fn fail_interrupted_livetv_dvr_and_vod_jobs(&self) -> Result<Vec<String>> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT temp_ts_path FROM livetv_dvr_recordings
+                     WHERE status IN ('recording', 'remuxing') AND temp_ts_path IS NOT NULL",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let paths = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .filter_map(|r| r.ok())
+                .collect::<Vec<_>>();
+            conn.execute(
+                "UPDATE livetv_dvr_recordings
+                 SET status = 'failed', error_msg = 'interrupted by restart', updated_at = ?1
+                 WHERE status IN ('recording', 'remuxing')",
+                params![now],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "UPDATE livetv_vod_downloads
+                 SET status = 'failed', error_msg = 'interrupted by restart', updated_at = ?1
+                 WHERE status IN ('downloading', 'importing')",
+                params![now],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(paths)
+        })
+        .await
+    }
+}
+
+fn map_dvr_recording(row: &Row<'_>) -> rusqlite::Result<LiveTvDvrRecordingRow> {
+    Ok(LiveTvDvrRecordingRow {
+        id: row.get(0)?,
+        channel_id: row.get(1)?,
+        channel_name: row.get(2)?,
+        epg_programme_id: row.get(3)?,
+        rule_id: row.get(4)?,
+        title: row.get(5)?,
+        subtitle: row.get(6)?,
+        category: row.get(7)?,
+        kind: row.get(8)?,
+        target_kind: row.get(9)?,
+        start_utc: row.get(10)?,
+        stop_utc: row.get(11)?,
+        pre_pad_mins: row.get(12)?,
+        post_pad_mins: row.get(13)?,
+        status: row.get(14)?,
+        temp_ts_path: row.get(15)?,
+        output_path: row.get(16)?,
+        bytes_written: row.get(17)?,
+        error_msg: row.get(18)?,
+        created_at: row.get(19)?,
+        updated_at: row.get(20)?,
+    })
+}
+
+fn map_dvr_rule(row: &Row<'_>) -> rusqlite::Result<LiveTvDvrRuleRow> {
+    Ok(LiveTvDvrRuleRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        enabled: row.get::<_, i64>(2)? != 0,
+        channel_id: row.get(3)?,
+        title_regex: row.get(4)?,
+        category_filter: row.get(5)?,
+        pre_pad_mins: row.get(6)?,
+        post_pad_mins: row.get(7)?,
+        target_kind: row.get(8)?,
+        keep_latest_n: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
+}
+
+fn map_vod_download(row: &Row<'_>) -> rusqlite::Result<LiveTvVodDownloadRow> {
+    Ok(LiveTvVodDownloadRow {
+        id: row.get(0)?,
+        mapping_id: row.get(1)?,
+        source_id: row.get(2)?,
+        vod_kind: row.get(3)?,
+        external_id: row.get(4)?,
+        title: row.get(5)?,
+        season_num: row.get(6)?,
+        episode_num: row.get(7)?,
+        container_ext: row.get(8)?,
+        status: row.get(9)?,
+        bytes_downloaded: row.get(10)?,
+        total_bytes: row.get(11)?,
+        output_path: row.get(12)?,
+        error_msg: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
+    })
 }
 
 #[cfg(test)]
@@ -2858,6 +3663,12 @@ mod tests {
                 last_sync_at: None,
                 last_sync_streams: 0,
                 last_error: None,
+                sync_vod: true,
+                sync_series: true,
+                filter_vod_categories_json: "[]".into(),
+                filter_series_categories_json: "[]".into(),
+                dvr_preempt_live: true,
+                default_stream_format: "ts".into(),
                 created_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -3216,6 +4027,12 @@ mod tests {
             last_sync_at: None,
             last_sync_streams: 0,
             last_error: None,
+            sync_vod: true,
+            sync_series: true,
+            filter_vod_categories_json: "[]".into(),
+            filter_series_categories_json: "[]".into(),
+            dvr_preempt_live: true,
+            default_stream_format: "ts".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })

@@ -807,6 +807,11 @@ impl MonarrRuntime {
                 admission.clone(),
                 memory_monitor,
                 events.clone(),
+            )
+            .with_media_roots(
+                cfg.media.movie_root.clone(),
+                cfg.media.tv_root.clone(),
+                cfg.storage.staging_dir.clone(),
             );
             match engine.migrate_legacy_kv_channels().await {
                 Ok(migrated) if migrated > 0 => {
@@ -1188,6 +1193,66 @@ impl MonarrRuntime {
                                         }
                                     }
                                 }
+                                Ok(monarr_core::MonarrEvent::LiveTvDvrCompleted {
+                                    recording_id,
+                                    target_kind,
+                                    output_path,
+                                    ..
+                                }) => {
+                                    let should_scan = {
+                                        let guard = epg_cfg.read().await;
+                                        guard.modules.is_enabled(ModuleId::Plex)
+                                            && guard.arr.live_tv.vod_auto_plex_scan
+                                    };
+                                    if should_scan {
+                                        let kind = if target_kind.eq_ignore_ascii_case("movie") {
+                                            monarr_core::MediaKind::Movie
+                                        } else {
+                                            monarr_core::MediaKind::Tv
+                                        };
+                                        epg_plex
+                                            .enqueue_import_scan(
+                                                kind,
+                                                std::path::Path::new(&output_path),
+                                            )
+                                            .await;
+                                        tracing::info!(
+                                            recording_id = %recording_id,
+                                            path = %output_path,
+                                            "enqueued Plex library scan after DVR recording"
+                                        );
+                                    }
+                                }
+                                Ok(monarr_core::MonarrEvent::LiveTvVodDownloaded {
+                                    download_id,
+                                    vod_kind,
+                                    output_path,
+                                    ..
+                                }) => {
+                                    let should_scan = {
+                                        let guard = epg_cfg.read().await;
+                                        guard.modules.is_enabled(ModuleId::Plex)
+                                            && guard.arr.live_tv.vod_auto_plex_scan
+                                    };
+                                    if should_scan {
+                                        let kind = if vod_kind.eq_ignore_ascii_case("movie") {
+                                            monarr_core::MediaKind::Movie
+                                        } else {
+                                            monarr_core::MediaKind::Tv
+                                        };
+                                        epg_plex
+                                            .enqueue_import_scan(
+                                                kind,
+                                                std::path::Path::new(&output_path),
+                                            )
+                                            .await;
+                                        tracing::info!(
+                                            download_id = %download_id,
+                                            path = %output_path,
+                                            "enqueued Plex library scan after IPTV VOD download"
+                                        );
+                                    }
+                                }
                                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             }
@@ -1214,7 +1279,15 @@ impl MonarrRuntime {
             let media_router = None;
 
             #[cfg(feature = "live-tv")]
-            let livetv_router = Some(runtime.livetv.protocol_router());
+            let livetv_router = {
+                let (hdr_name, hdr_nonce) = monarr_web::internal_session_auth_header();
+                Some(
+                    runtime
+                        .livetv
+                        .protocol_router()
+                        .merge(runtime.livetv.admin_stream_router(hdr_name, hdr_nonce)),
+                )
+            };
             #[cfg(not(feature = "live-tv"))]
             let livetv_router = None;
 

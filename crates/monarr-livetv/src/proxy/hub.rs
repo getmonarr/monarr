@@ -53,6 +53,10 @@ pub struct ClientSessionInfo {
     pub started_at: DateTime<Utc>,
     pub bytes_sent: u64,
     pub lag_events: u64,
+    #[serde(default)]
+    pub priority: u8,
+    #[serde(default)]
+    pub source_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,7 +96,7 @@ pub struct ProviderSlotStatus {
     pub available: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ClientConnectMeta {
     pub token_id: Option<String>,
     pub client_name: String,
@@ -102,6 +106,14 @@ pub struct ClientConnectMeta {
     pub is_admin: bool,
     pub requested_session_id: Option<String>,
     pub owner_key: Option<String>,
+    pub priority: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebWatchGrant {
+    pub sc: String,
+    pub id: String,
+    pub exp: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,6 +260,148 @@ impl StreamHub {
             jf_streams: Arc::new(RwLock::new(HashMap::new())),
             telemetry_tx,
         }
+    }
+
+    /// Mint a 10-minute Vault-HMAC watch/download grant (`wt_...`) scoped to `(scope, resource_id)`
+    /// so browser `<video>` / `<a download>` requests never embed long-lived `web.auth_token`.
+    pub fn mint_web_watch_token(&self, scope: &str, resource_id: &str) -> Result<String> {
+        let grant = WebWatchGrant {
+            sc: scope.to_string(),
+            id: resource_id.to_string(),
+            exp: Utc::now().timestamp().saturating_add(600),
+        };
+        let payload_json = serde_json::to_vec(&grant)
+            .map_err(|e| MonarrError::Internal(format!("serialize web watch grant: {e}")))?;
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload_json);
+        let pepper = derive_livetv_pepper(&self.vault);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, pepper.as_slice());
+        let msg = format!("monarr-web-watch-v1:{payload_b64}");
+        let sig = hmac::sign(&key, msg.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
+        Ok(format!("wt_{payload_b64}.{sig_b64}"))
+    }
+
+    pub fn verify_web_watch_token(
+        &self,
+        raw_token: &str,
+        expected_scope: &str,
+        expected_resource_id: &str,
+    ) -> bool {
+        let Some(body) = raw_token.trim().strip_prefix("wt_") else {
+            return false;
+        };
+        let Some((payload_b64, sig_b64)) = body.split_once('.') else {
+            return false;
+        };
+        let Ok(sig_bytes) = URL_SAFE_NO_PAD.decode(sig_b64) else {
+            return false;
+        };
+        let pepper = derive_livetv_pepper(&self.vault);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, pepper.as_slice());
+        let msg = format!("monarr-web-watch-v1:{payload_b64}");
+        if hmac::verify(&key, msg.as_bytes(), &sig_bytes).is_err() {
+            return false;
+        }
+        let Ok(payload_bytes) = URL_SAFE_NO_PAD.decode(payload_b64) else {
+            return false;
+        };
+        let Ok(grant) = serde_json::from_slice::<WebWatchGrant>(&payload_bytes) else {
+            return false;
+        };
+        grant.exp > Utc::now().timestamp()
+            && grant.sc == expected_scope
+            && grant.id == expected_resource_id
+    }
+
+    pub fn has_available_provider_slot(&self, source_id: &str, max_connections: usize) -> bool {
+        self.get_or_create_provider_sem(source_id, max_connections.max(1))
+            .available_permits()
+            > 0
+    }
+
+    /// Preempt the oldest non-DVR (`priority < 10`) active viewer/passthrough session on `source_id`
+    /// so scheduled DVR recordings can reclaim an upstream slot immediately.
+    pub async fn preempt_lowest_priority_for_source(&self, source_id: &str) -> Option<String> {
+        let clients_snapshot: Vec<ActiveClientEntry> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .values()
+                .map(|e| ActiveClientEntry {
+                    info: e.info.clone(),
+                    owner_key: e.owner_key.clone(),
+                    bytes_sent: Arc::clone(&e.bytes_sent),
+                    lag_events: Arc::clone(&e.lag_events),
+                    kick: e.kick.clone(),
+                })
+                .collect()
+        };
+
+        // 1. Prefer kicking oldest non-DVR passthrough stream bound directly to `source_id`.
+        let mut pt_candidates: Vec<&ActiveClientEntry> = clients_snapshot
+            .iter()
+            .filter(|c| c.info.priority < 10 && c.info.source_id.as_deref() == Some(source_id))
+            .collect();
+        pt_candidates.sort_by_key(|c| c.info.started_at);
+        if let Some(victim) = pt_candidates.first() {
+            victim.kick.cancel();
+            self.events.publish(MonarrEvent::LiveTvSessionChanged {
+                channel_id: victim.info.channel_id.clone(),
+                channel_name: victim.info.channel_name.clone(),
+                client_session_id: victim.info.client_session_id.clone(),
+                action: "preempted_by_dvr".into(),
+                client_count: 0,
+                at: Utc::now(),
+            });
+            return Some(victim.info.client_session_id.clone());
+        }
+
+        // 2. Otherwise pick oldest ChannelSession active on `source_id` that has NO DVR clients (`priority >= 10`).
+        let mut session_candidates: Vec<((String, String), Arc<ChannelSession>)> = {
+            let map = self.sessions.read().await;
+            map.iter()
+                .filter_map(|(k, sess)| {
+                    let active_src = sess
+                        .active_source_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if active_src.as_deref() == Some(source_id) {
+                        Some((k.clone(), Arc::clone(sess)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        session_candidates.sort_by_key(|(_, sess)| sess.started_at);
+
+        for ((ch_id, prof_id), sess) in session_candidates {
+            let session_clients: Vec<&ActiveClientEntry> = clients_snapshot
+                .iter()
+                .filter(|c| c.info.channel_id == ch_id && c.info.profile_id == prof_id)
+                .collect();
+            if session_clients.iter().any(|c| c.info.priority >= 10) {
+                continue;
+            }
+            for c in &session_clients {
+                c.kick.cancel();
+            }
+            let _ = sess.ctrl_tx.send(SessionControlCmd::Shutdown);
+            self.events.publish(MonarrEvent::LiveTvSessionChanged {
+                channel_id: ch_id.clone(),
+                channel_name: sess.channel_name.clone(),
+                client_session_id: session_clients
+                    .first()
+                    .map(|c| c.info.client_session_id.clone())
+                    .unwrap_or_else(|| ch_id.clone()),
+                action: "preempted_by_dvr".into(),
+                client_count: 0,
+                at: Utc::now(),
+            });
+            return Some(ch_id);
+        }
+
+        None
     }
 
     pub async fn register_jf_live_stream(
@@ -415,6 +569,8 @@ impl StreamHub {
                         started_at: Utc::now(),
                         bytes_sent: 0,
                         lag_events: 0,
+                        priority: client.priority,
+                        source_id: Some(source_id.to_string()),
                     },
                     owner_key: client.owner_key.clone(),
                     bytes_sent: Arc::clone(&bytes_sent),
@@ -559,6 +715,8 @@ impl StreamHub {
                         started_at: Utc::now(),
                         bytes_sent: 0,
                         lag_events: 0,
+                        priority: client.priority,
+                        source_id: None,
                     },
                     owner_key: client.owner_key.clone(),
                     bytes_sent: Arc::clone(&bytes_sent),

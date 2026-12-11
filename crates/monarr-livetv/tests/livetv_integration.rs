@@ -346,6 +346,12 @@ async fn proxy_fanout_semaphore_slow_client_eviction_and_stall_failover() {
             last_sync_at: None,
             last_sync_streams: 2,
             last_error: None,
+            sync_vod: true,
+            sync_series: true,
+            filter_vod_categories_json: "[]".into(),
+            filter_series_categories_json: "[]".into(),
+            dvr_preempt_live: true,
+            default_stream_format: "ts".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -466,6 +472,7 @@ async fn proxy_fanout_semaphore_slow_client_eviction_and_stall_failover() {
         is_admin: false,
         requested_session_id: None,
         owner_key: None,
+        priority: 0,
     };
     let SubscribeOutcome::Stream(mut fast_client) = engine
         .hub()
@@ -1658,6 +1665,12 @@ async fn jellyfin_livetv_auth_tokens_scope_tokenized_stream_and_owner_close() {
             last_sync_at: None,
             last_sync_streams: 0,
             last_error: None,
+            sync_vod: true,
+            sync_series: true,
+            filter_vod_categories_json: "[]".into(),
+            filter_series_categories_json: "[]".into(),
+            dvr_preempt_live: true,
+            default_stream_format: "ts".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -2276,6 +2289,12 @@ async fn xc_timeshift_validates_params_encodes_and_blocks_origin_mismatch() {
             last_sync_at: None,
             last_sync_streams: 0,
             last_error: None,
+            sync_vod: true,
+            sync_series: true,
+            filter_vod_categories_json: "[]".into(),
+            filter_series_categories_json: "[]".into(),
+            dvr_preempt_live: true,
+            default_stream_format: "ts".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -2748,6 +2767,12 @@ async fn ffmpeg_transcode_hls_disk_bytes_transitions_hub_session_to_streaming() 
             last_sync_at: None,
             last_sync_streams: 0,
             last_error: None,
+            sync_vod: true,
+            sync_series: true,
+            filter_vod_categories_json: "[]".into(),
+            filter_series_categories_json: "[]".into(),
+            dvr_preempt_live: true,
+            default_stream_format: "ts".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -2861,6 +2886,7 @@ async fn ffmpeg_transcode_hls_disk_bytes_transitions_hub_session_to_streaming() 
                 is_admin: false,
                 requested_session_id: None,
                 owner_key: None,
+                priority: 0,
             },
         )
         .await
@@ -2899,4 +2925,838 @@ async fn ffmpeg_transcode_hls_disk_bytes_transitions_hub_session_to_streaming() 
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn onboarding_probe_and_curate_enforces_plex_480_cap_and_links_epg() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let app = axum::Router::new()
+            .route(
+                "/player_api.php",
+                axum::routing::get(|axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    match q.get("action").map(String::as_str) {
+                        None => axum::Json(json!({
+                            "user_info": {
+                                "auth": 1,
+                                "status": "Active",
+                                "exp_date": "1893456000",
+                                "max_connections": "2",
+                                "is_trial": "1",
+                                "allowed_output_formats": ["ts", "m3u8"]
+                            }
+                        })).into_response(),
+                        Some("get_live_categories") => axum::Json(json!([
+                            { "category_id": "10", "category_name": "USA Entertainment" },
+                            { "category_id": "20", "category_name": "Adult XXX" }
+                        ])).into_response(),
+                        Some("get_vod_categories") => axum::Json(json!([
+                            { "category_id": "30", "category_name": "Movies" }
+                        ])).into_response(),
+                        Some("get_series_categories") => axum::Json(json!([
+                            { "category_id": "40", "category_name": "Shows" }
+                        ])).into_response(),
+                        Some("get_live_streams") => {
+                            let mut items = Vec::with_capacity(600);
+                            for i in 1..=520 {
+                                items.push(json!({
+                                    "stream_id": i,
+                                    "name": format!("USA Channel {i}"),
+                                    "category_id": "10",
+                                    "epg_channel_id": if i <= 2 { Some("us1.epg") } else { None },
+                                    "num": i
+                                }));
+                            }
+                            for i in 521..=550 {
+                                items.push(json!({
+                                    "stream_id": i,
+                                    "name": format!("Adult Ch {i}"),
+                                    "category_id": "20",
+                                    "num": i
+                                }));
+                            }
+                            axum::Json(Value::Array(items)).into_response()
+                        }
+                        Some("get_vod_streams") => axum::Json(json!([
+                            { "stream_id": 7001, "name": "Test VOD Movie (2024)", "category_id": "30", "container_extension": "mp4" }
+                        ])).into_response(),
+                        Some("get_series") => axum::Json(json!([
+                            { "series_id": 8001, "name": "Test Series (2025)", "category_id": "40" }
+                        ])).into_response(),
+                        _ => axum::Json(json!([])).into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/xmltv.php",
+                axum::routing::get(|| async {
+                    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tv>
+  <channel id="us1.epg"><display-name>USA Channel 1</display-name></channel>
+  <programme start="20260101000000 +0000" stop="20280101000000 +0000" channel="us1.epg">
+    <title>Mock News Live</title>
+  </programme>
+</tv>"#;
+                    ([(header::CONTENT_TYPE, "application/xml")], xml)
+                }),
+            );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    use axum::response::IntoResponse;
+    let dir = tempdir().unwrap();
+    let engine = build_test_engine(LiveTvModuleConfig::default(), dir.path());
+    let base = format!("http://{addr}");
+
+    let probe = engine
+        .livetv_probe_source(json!({
+            "kind": "xtream",
+            "server_url": base,
+            "username": "u1",
+            "password": "p1",
+            "allow_private_ip": true
+        }))
+        .await
+        .unwrap();
+    assert_eq!(probe["total_live_streams"], 550);
+    assert_eq!(probe["account"]["upstream_max_conns"], 2);
+    assert_eq!(probe["live_categories"].as_array().unwrap().len(), 2);
+
+    let onboarded = engine
+        .livetv_onboard_source(json!({
+            "name": "Mock Provider",
+            "kind": "xtream",
+            "server_url": base,
+            "username": "u1",
+            "password": "p1",
+            "allow_private_ip": true,
+            "selected_live_categories": ["USA Entertainment"],
+            "create_plex_profile": true,
+            "max_channels_cap": 480,
+            "auto_create_epg": true,
+            "sync_epg_now": true,
+            "sync_vod": false,
+            "sync_series": false
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(onboarded["channels_curated"], 480);
+    assert_eq!(onboarded["channels_skipped_by_cap"], 40);
+    assert_eq!(onboarded["plex_limit_warning"], false);
+    assert!(onboarded["client"]["token_once"]
+        .as_str()
+        .unwrap()
+        .starts_with("ltv_"));
+    assert!(onboarded["epg_source_id"].as_str().is_some());
+    assert_eq!(
+        onboarded["epg_sync"]["programmes_upserted"]
+            .as_u64()
+            .unwrap(),
+        1
+    );
+
+    // Ensure no URL credentials were persisted to streams table.
+    let page = engine
+        .db()
+        .list_livetv_streams_page(Default::default())
+        .await
+        .unwrap();
+    assert!(page.items.iter().all(|s| s.url_ciphertext.is_none()));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn web_player_auth_fail_closed_watch_tickets_and_vod_download() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let app = axum::Router::new()
+            .route(
+                "/player_api.php",
+                axum::routing::get(|| async {
+                    axum::Json(json!({
+                        "info": { "name": "Space Show" },
+                        "seasons": [],
+                        "episodes": {
+                            "1": [
+                                { "id": "901", "episode_num": 1, "title": "Launch Day", "container_extension": "mp4" }
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/movie/u1/p1/501.mp4",
+                axum::routing::get(|| async {
+                    ([(header::CONTENT_TYPE, "video/mp4")], b"MP4DATA123".as_slice())
+                }),
+            )
+            .route(
+                "/series/u1/p1/901.mp4",
+                axum::routing::get(|| async {
+                    ([(header::CONTENT_TYPE, "video/mp4")], b"EPSDATA456".as_slice())
+                }),
+            );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let engine = build_test_engine(LiveTvModuleConfig::default(), dir.path());
+    let now = Utc::now().to_rfc3339();
+    engine
+        .db()
+        .upsert_livetv_source(&LiveTvSourceRow {
+            id: "xc-vod-src".into(),
+            name: "XC".into(),
+            kind: "xtream".into(),
+            enabled: true,
+            priority: 1,
+            host_hint: Some("127.0.0.1".into()),
+            vault_secret_key: Some("livetv.source.xc-vod-src".into()),
+            user_agent: None,
+            max_connections: 2,
+            allow_private_ip: true,
+            refresh_interval_secs: 3600,
+            filter_groups_json: "[]".into(),
+            max_streams_cap: 100,
+            account_status: None,
+            account_expires_at: None,
+            upstream_max_conns: None,
+            last_sync_at: None,
+            last_sync_streams: 0,
+            last_error: None,
+            sync_vod: true,
+            sync_series: true,
+            filter_vod_categories_json: "[]".into(),
+            filter_series_categories_json: "[]".into(),
+            dvr_preempt_live: true,
+            default_stream_format: "ts".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .await
+        .unwrap();
+    monarr_livetv::ingest::store_source_secret(
+        engine.db(),
+        engine.vault(),
+        "xc-vod-src",
+        "XC",
+        &monarr_livetv::ingest::SourceSecretPayload {
+            url: None,
+            file_path: None,
+            server_url: Some(format!("http://{addr}")),
+            username: Some("u1".into()),
+            password: Some("p1".into()),
+            headers: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+    engine
+        .db()
+        .upsert_livetv_channel(&LiveTvChannelRow {
+            id: "ch-watch".into(),
+            xc_stream_id: Some(1),
+            channel_number: Some(1.0),
+            name: "Watch 1".into(),
+            slug: "ch-watch".into(),
+            group_id: None,
+            logo_url_hint: None,
+            logo_cache_key: None,
+            epg_channel_id: None,
+            epg_match_mode: "auto".into(),
+            dummy_epg_block_mins: 60,
+            timeshift_mins: 0,
+            stream_profile_id: Some("direct".into()),
+            is_hd: true,
+            is_favorite: false,
+            catchup_mode: None,
+            catchup_days: 0,
+            catchup_source_template: None,
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .await
+        .unwrap();
+    engine
+        .db()
+        .upsert_livetv_vod_mappings_batch(&[
+            monarr_db::livetv::LiveTvVodMappingRow {
+                id: "vod-m-1".into(),
+                source_id: "xc-vod-src".into(),
+                stream_id: None,
+                vod_kind: "movie".into(),
+                external_id: "501".into(),
+                title: "Orbit Film".into(),
+                year: Some(2024),
+                tmdb_id: None,
+                catalog_item_id: None,
+                category_name: Some("Sci-Fi".into()),
+                container_ext: Some("mp4".into()),
+                metadata_json: "{}".into(),
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            monarr_db::livetv::LiveTvVodMappingRow {
+                id: "vod-s-1".into(),
+                source_id: "xc-vod-src".into(),
+                stream_id: None,
+                vod_kind: "series".into(),
+                external_id: "601".into(),
+                title: "Space Show".into(),
+                year: Some(2025),
+                tmdb_id: None,
+                catalog_item_id: None,
+                category_name: Some("Drama".into()),
+                container_ext: None,
+                metadata_json: "{}".into(),
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        ])
+        .await
+        .unwrap();
+
+    let router = engine.admin_stream_router("x-monarr-sess", "nonce-secret");
+
+    // 1. Unauthenticated -> 401
+    let r_unauth = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/api/v1/livetv/channels/ch-watch/watch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Wrong scope ticket -> 401
+    let ch_ticket = engine
+        .livetv_mint_watch_ticket(json!({ "scope": "channel", "id": "ch-watch" }))
+        .await
+        .unwrap();
+    let wt_ch = ch_ticket["wt"].as_str().unwrap();
+    let r_wrong_scope = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri(format!("/api/v1/livetv/vod/vod-m-1/watch?wt={wt_ch}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_wrong_scope.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Valid watch ticket HEAD on channel + internal header HEAD on VOD -> 200
+    let r_ch_ok = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri(format!("/api/v1/livetv/channels/ch-watch/watch?wt={wt_ch}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ch_ok.status(), StatusCode::OK);
+
+    // 4. Download VOD movie via watch ticket streams attachment bytes
+    let dl_ticket = engine
+        .livetv_mint_watch_ticket(json!({ "scope": "vod_download", "id": "vod-m-1" }))
+        .await
+        .unwrap();
+    let wt_dl = dl_ticket["wt"].as_str().unwrap();
+    let r_dl = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/livetv/vod/vod-m-1/download?wt={wt_dl}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_dl.status(), StatusCode::OK);
+    let cd = r_dl
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        cd.contains("attachment; filename=\"Orbit Film.mp4\""),
+        "cd={cd}"
+    );
+    let body = axum::body::to_bytes(r_dl.into_body(), 1024).await.unwrap();
+    assert_eq!(&body[..], b"MP4DATA123");
+
+    // 5. Lazy series episodes lookup + download
+    let sinfo = engine.livetv_vod_series_info("vod-s-1").await.unwrap();
+    assert_eq!(sinfo["episodes"]["1"][0]["id"], "901");
+
+    let r_ep = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/livetv/vod/vod-s-1/download?episode_id=901")
+                .header("x-monarr-sess", "nonce-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ep.status(), StatusCode::OK);
+    let ep_body = axum::body::to_bytes(r_ep.into_body(), 1024).await.unwrap();
+    assert_eq!(&ep_body[..], b"EPSDATA456");
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn dvr_scheduling_preempts_non_dvr_viewer_remuxes_and_enforces_root_delete_guard() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let mut pat = make_pat_packet(0x0100);
+        pat[0] = TS_SYNC_BYTE;
+        let data_pkt = make_ts_packet(0x0101, 0x33);
+        let mut block = Vec::with_capacity(TS_PACKET_SIZE * 4);
+        block.extend_from_slice(&pat);
+        for _ in 0..3 {
+            block.extend_from_slice(&data_pkt);
+        }
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let payload = block.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let hdr =
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n";
+                if sock.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                loop {
+                    if sock.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let fake_ffmpeg = dir.path().join("fake-remux-ffmpeg.sh");
+    std::fs::write(
+        &fake_ffmpeg,
+        "#!/bin/sh\nin=\"\"\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-i\" ]; then in=\"$a\"; fi\n  prev=\"$a\"\n  out=\"$a\"\ndone\ncp \"$in\" \"$out\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let cfg = LiveTvModuleConfig {
+        ffmpeg_bin: fake_ffmpeg.to_string_lossy().to_string(),
+        drain_grace_secs: 5,
+        dvr_preempt_live_viewers: true,
+        ..Default::default()
+    };
+    let movie_root = dir.path().join("movies");
+    let tv_root = dir.path().join("tv");
+    let staging = dir.path().join("staging");
+    let engine =
+        build_test_engine(cfg, dir.path()).with_media_roots(movie_root, tv_root.clone(), staging);
+    let mut ev_rx = engine.events().subscribe();
+
+    let now = Utc::now().to_rfc3339();
+    engine
+        .db()
+        .upsert_livetv_source(&LiveTvSourceRow {
+            id: "dvr-src".into(),
+            name: "DVR Src".into(),
+            kind: "m3u".into(),
+            enabled: true,
+            priority: 1,
+            host_hint: Some("127.0.0.1".into()),
+            vault_secret_key: None,
+            user_agent: None,
+            max_connections: 1,
+            allow_private_ip: true,
+            refresh_interval_secs: 3600,
+            filter_groups_json: "[]".into(),
+            max_streams_cap: 100,
+            account_status: None,
+            account_expires_at: None,
+            upstream_max_conns: None,
+            last_sync_at: None,
+            last_sync_streams: 0,
+            last_error: None,
+            sync_vod: false,
+            sync_series: false,
+            filter_vod_categories_json: "[]".into(),
+            filter_series_categories_json: "[]".into(),
+            dvr_preempt_live: true,
+            default_stream_format: "ts".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .await
+        .unwrap();
+    let ch = LiveTvChannelRow {
+        id: "ch-dvr".into(),
+        xc_stream_id: None,
+        channel_number: Some(5.0),
+        name: "DVR News".into(),
+        slug: "ch-dvr".into(),
+        group_id: None,
+        logo_url_hint: None,
+        logo_cache_key: None,
+        epg_channel_id: None,
+        epg_match_mode: "auto".into(),
+        dummy_epg_block_mins: 60,
+        timeshift_mins: 0,
+        stream_profile_id: Some("direct".into()),
+        is_hd: true,
+        is_favorite: false,
+        catchup_mode: None,
+        catchup_days: 0,
+        catchup_source_template: None,
+        enabled: true,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    engine.db().upsert_livetv_channel(&ch).await.unwrap();
+    let stream_row = LiveTvStreamRow {
+        id: "st-dvr".into(),
+        source_id: "dvr-src".into(),
+        external_id: "5".into(),
+        stream_kind: "live".into(),
+        name: "DVR News TS".into(),
+        group_title: None,
+        tvg_id: None,
+        tvg_name: None,
+        tvg_logo_hint: None,
+        tvg_chno: Some(5.0),
+        container_ext: Some("ts".into()),
+        url_ciphertext: None,
+        url_nonce: None,
+        url_display_hint: None,
+        codec_hint_json: None,
+        catchup_meta_json: None,
+        last_seen_at: now,
+        stale: false,
+        consecutive_failures: 0,
+        cooldown_until: None,
+        last_error: None,
+    };
+    engine
+        .db()
+        .upsert_livetv_stream_encrypted(
+            engine.vault(),
+            &stream_row,
+            &format!("http://{addr}/live.ts"),
+        )
+        .await
+        .unwrap();
+    engine
+        .db()
+        .set_livetv_channel_streams(
+            &ch.id,
+            &[LiveTvChannelStreamRow {
+                channel_id: ch.id.clone(),
+                stream_id: "st-dvr".into(),
+                priority: 0,
+                enabled: true,
+                profile_override_id: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+    // Viewer takes the only provider slot on dvr-src (priority 0).
+    let prof = engine
+        .db()
+        .get_livetv_stream_profile("direct")
+        .await
+        .unwrap()
+        .unwrap();
+    let SubscribeOutcome::Stream(mut viewer) = engine
+        .hub()
+        .subscribe_channel(
+            &ch,
+            &prof,
+            ClientConnectMeta {
+                token_id: None,
+                client_name: "LowPrioViewer".into(),
+                client_ip: "127.0.0.1".into(),
+                protocol: "hdhr".into(),
+                max_concurrent_streams: 2,
+                is_admin: false,
+                requested_session_id: None,
+                owner_key: None,
+                priority: 0,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected stream");
+    };
+    assert!(viewer.next_chunk().await.is_some());
+
+    // Schedule immediate DVR recording -> must preempt viewer & record.
+    let sched = engine
+        .livetv_dvr_schedule_recording(json!({
+            "channel_id": "ch-dvr",
+            "title": "Evening Bulletin",
+            "record_now": true,
+            "duration_mins": 5
+        }))
+        .await
+        .unwrap();
+    let rec_id = sched["id"].as_str().unwrap().to_string();
+
+    // Viewer stream closes due to preemption!
+    let kicked = tokio::time::timeout(Duration::from_secs(3), async {
+        while viewer.next_chunk().await.is_some() {}
+        true
+    })
+    .await
+    .unwrap_or(false);
+    assert!(kicked, "DVR must preempt priority-0 viewer immediately");
+    drop(viewer);
+
+    // Wait briefly for DVR capture bytes, then stop recording -> triggers remux & final move.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    engine.livetv_dvr_stop_recording(&rec_id).await.unwrap();
+
+    let completed_path = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ev_rx.recv().await {
+                Ok(MonarrEvent::LiveTvDvrCompleted {
+                    recording_id,
+                    output_path,
+                    ..
+                }) if recording_id == rec_id => {
+                    return output_path;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("event rx err: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("LiveTvDvrCompleted event timed out");
+
+    let out_pb = std::path::PathBuf::from(&completed_path);
+    assert!(out_pb.starts_with(tv_root.join("DVR")));
+    assert!(out_pb.exists() && std::fs::metadata(&out_pb).unwrap().len() > 0);
+
+    // Fail-closed canonical delete check: tampered output_path outside configured roots must fail.
+    let outside_file = dir.path().join("outside-secret.txt");
+    std::fs::write(&outside_file, b"keep").unwrap();
+    engine
+        .db()
+        .update_livetv_dvr_recording_progress(
+            &rec_id,
+            "completed",
+            None,
+            Some(outside_file.to_string_lossy().into_owned()),
+            4,
+            None,
+        )
+        .await
+        .unwrap();
+    let del_err = engine.livetv_dvr_delete_recording(&rec_id, true).await;
+    assert!(del_err.is_err());
+    assert!(outside_file.exists(), "outside file must never be deleted");
+
+    engine.hub().shutdown_all().await;
+    srv.abort();
+}
+
+#[tokio::test]
+async fn vod_filtered_catalog_and_sequential_queue_download() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/movie/u1/p1/777.mp4",
+            axum::routing::get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "video/mp4"),
+                        (header::CONTENT_LENGTH, "11"),
+                    ],
+                    b"MOVIEBYTES!".as_slice(),
+                )
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let movie_root = dir.path().join("movies");
+    let tv_root = dir.path().join("tv");
+    let staging = dir.path().join("staging");
+    let engine = build_test_engine(LiveTvModuleConfig::default(), dir.path()).with_media_roots(
+        movie_root.clone(),
+        tv_root,
+        staging,
+    );
+    let mut ev_rx = engine.events().subscribe();
+
+    let now = Utc::now().to_rfc3339();
+    engine
+        .db()
+        .upsert_livetv_source(&LiveTvSourceRow {
+            id: "xc-q".into(),
+            name: "XC Queue".into(),
+            kind: "xtream".into(),
+            enabled: true,
+            priority: 1,
+            host_hint: Some("127.0.0.1".into()),
+            vault_secret_key: Some("livetv.source.xc-q".into()),
+            user_agent: None,
+            max_connections: 1,
+            allow_private_ip: true,
+            refresh_interval_secs: 3600,
+            filter_groups_json: "[]".into(),
+            max_streams_cap: 100,
+            account_status: None,
+            account_expires_at: None,
+            upstream_max_conns: None,
+            last_sync_at: None,
+            last_sync_streams: 0,
+            last_error: None,
+            sync_vod: true,
+            sync_series: true,
+            filter_vod_categories_json: "[]".into(),
+            filter_series_categories_json: "[]".into(),
+            dvr_preempt_live: true,
+            default_stream_format: "ts".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .await
+        .unwrap();
+    monarr_livetv::ingest::store_source_secret(
+        engine.db(),
+        engine.vault(),
+        "xc-q",
+        "XC Queue",
+        &monarr_livetv::ingest::SourceSecretPayload {
+            url: None,
+            file_path: None,
+            server_url: Some(format!("http://{addr}")),
+            username: Some("u1".into()),
+            password: Some("p1".into()),
+            headers: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+    engine
+        .db()
+        .upsert_livetv_vod_mappings_batch(&[
+            monarr_db::livetv::LiveTvVodMappingRow {
+                id: "vod-q-1".into(),
+                source_id: "xc-q".into(),
+                stream_id: None,
+                vod_kind: "movie".into(),
+                external_id: "777".into(),
+                title: "Deep Horizon".into(),
+                year: Some(2023),
+                tmdb_id: None,
+                catalog_item_id: None,
+                category_name: Some("Action".into()),
+                container_ext: Some("mp4".into()),
+                metadata_json: "{}".into(),
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            monarr_db::livetv::LiveTvVodMappingRow {
+                id: "vod-q-2".into(),
+                source_id: "xc-q".into(),
+                stream_id: None,
+                vod_kind: "movie".into(),
+                external_id: "778".into(),
+                title: "Comedy Special".into(),
+                year: Some(2022),
+                tmdb_id: None,
+                catalog_item_id: None,
+                category_name: Some("Comedy".into()),
+                container_ext: Some("mp4".into()),
+                metadata_json: "{}".into(),
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        ])
+        .await
+        .unwrap();
+
+    let cats = engine
+        .livetv_vod_categories(json!({ "vod_kind": "movie" }))
+        .await
+        .unwrap();
+    assert_eq!(cats["items"].as_array().unwrap().len(), 2);
+
+    let filtered = engine
+        .livetv_vod_mappings(
+            json!({ "vod_kind": "movie", "category_name": "Action", "search": "Horizon" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["items"][0]["id"], "vod-q-1");
+
+    let dl = engine
+        .livetv_vod_queue_download(json!({ "vod_id": "vod-q-1" }))
+        .await
+        .unwrap();
+    let dl_id = dl["id"].as_str().unwrap().to_string();
+
+    let dl_out = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ev_rx.recv().await {
+                Ok(MonarrEvent::LiveTvVodDownloaded {
+                    download_id,
+                    output_path,
+                    ..
+                }) if download_id == dl_id => {
+                    return output_path;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("ev err: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("LiveTvVodDownloaded timed out");
+
+    let dest = std::path::PathBuf::from(&dl_out);
+    assert!(dest.starts_with(&movie_root));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"MOVIEBYTES!");
+
+    srv.abort();
 }

@@ -504,6 +504,92 @@ pub fn build_live_transcode_hls_args(
     args
 }
 
+/// Build `ffmpeg` arguments for browser-compatible fragmented MP4 (`fMP4`) live/VOD streaming
+/// to stdout (`pipe:1`). `"transcode"` re-encodes video to H.264 (`-threads 2`), while `"remux"`
+/// copies the video bitstream and transcodes audio to stereo AAC.
+pub fn build_live_fmp4_args(input: &str, mode: &str, hw_accel: HwAccelMode) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+    ];
+    let is_transcode = mode.trim().eq_ignore_ascii_case("transcode");
+    if is_transcode {
+        args.extend(hwaccel_input_args(hw_accel));
+    } else {
+        args.extend(["-fflags".into(), "+genpts+discardcorrupt".into()]);
+    }
+    push_live_input_args(&mut args, input, None, false);
+    args.extend([
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "0:a:0?".into(),
+    ]);
+    if is_transcode {
+        args.extend([
+            "-threads".into(),
+            "2".into(),
+            "-c:v".into(),
+            hwaccel_h264_encoder(hw_accel).into(),
+        ]);
+        if matches!(hw_accel, HwAccelMode::None) {
+            args.extend([
+                "-preset".into(),
+                "veryfast".into(),
+                "-tune".into(),
+                "zerolatency".into(),
+            ]);
+        }
+        args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+    } else {
+        args.extend(["-c:v".into(), "copy".into()]);
+    }
+    args.extend([
+        "-c:a".into(),
+        "aac".into(),
+        "-ac".into(),
+        "2".into(),
+        "-b:a".into(),
+        "128k".into(),
+        "-movflags".into(),
+        "frag_keyframe+empty_moov+default_base_moof".into(),
+        "-f".into(),
+        "mp4".into(),
+        "pipe:1".into(),
+    ]);
+    args
+}
+
+/// Build `ffmpeg` arguments for lossless DVR `.ts` -> `.mkv`/`.mp4` container remuxing.
+pub fn build_dvr_remux_args(input_ts: &Path, output_path: &Path) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        "-fflags".into(),
+        "+genpts".into(),
+        "-i".into(),
+        input_ts.to_string_lossy().to_string(),
+        "-map".into(),
+        "0".into(),
+        "-c".into(),
+        "copy".into(),
+    ];
+    if output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+    {
+        args.extend(["-movflags".into(), "+faststart".into()]);
+    }
+    args.push(output_path.to_string_lossy().to_string());
+    args
+}
+
 /// Redact credential-bearing URLs (`http(s)://`, `rtsp(s)://`, `rtmp(s)://`, `udp://`,
 /// `socks5(h)://`) and sensitive option values (`-headers`, `-cookies`, `-http_proxy`,
 /// `-decryption_key`, `-hls_enc_key`) inside an `ffmpeg` argument list before logging.
@@ -717,5 +803,30 @@ mod tests {
         }
         assert!(redacted.contains("-headers [REDACTED]"));
         assert!(redacted.contains("-cookies=[REDACTED]"));
+    }
+
+    #[test]
+    fn fmp4_and_dvr_remux_args_preserve_protocol_whitelist_and_flags() {
+        let pipe_remux = build_live_fmp4_args("pipe:0", "remux", HwAccelMode::None);
+        assert!(pipe_remux.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(pipe_remux.windows(2).any(|w| w == ["-f", "mp4"]));
+        assert!(!pipe_remux.iter().any(|a| a == "-protocol_whitelist"));
+
+        let net_trans = build_live_fmp4_args(
+            "https://example.test/vod.mkv",
+            "transcode",
+            HwAccelMode::None,
+        );
+        assert!(net_trans
+            .windows(2)
+            .any(|w| w == ["-protocol_whitelist", LIVE_NETWORK_PROTOCOL_WHITELIST]));
+        assert!(net_trans.windows(2).any(|w| w == ["-c:v", "libx264"]));
+
+        let dvr_mkv = build_dvr_remux_args(Path::new("/tmp/a.ts"), Path::new("/tmp/a.mkv"));
+        assert!(dvr_mkv.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(!dvr_mkv.iter().any(|a| a == "+faststart"));
+
+        let dvr_mp4 = build_dvr_remux_args(Path::new("/tmp/a.ts"), Path::new("/tmp/a.mp4"));
+        assert!(dvr_mp4.windows(2).any(|w| w == ["-movflags", "+faststart"]));
     }
 }

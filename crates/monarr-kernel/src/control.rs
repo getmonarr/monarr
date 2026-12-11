@@ -1950,6 +1950,54 @@ pub trait ControlPlane: Send + Sync {
     async fn livetv_vod_sync(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
+    async fn livetv_probe_source(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_onboard_source(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_mint_watch_ticket(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_dvr_list_recordings(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_dvr_schedule_recording(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_dvr_stop_recording(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_dvr_delete_recording(&self, _id: &str, _delete_file: bool) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_dvr_list_rules(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_dvr_upsert_rule(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_dvr_delete_rule(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_vod_categories(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_vod_series_info(&self, _vod_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_vod_queue_download(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_vod_list_downloads(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_vod_cancel_download(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_vod_delete_download(&self, _id: &str, _delete_file: bool) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
 
     async fn mcp_audit_list(&self, _limit: usize) -> Result<Value> {
         Ok(serde_json::json!({ "items": [] }))

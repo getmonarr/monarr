@@ -483,6 +483,7 @@ async fn handle_auto_stream(
         is_admin: false,
         requested_session_id: None,
         owner_key: ctx.token_row().map(|t| format!("tok:{}", t.id)),
+        priority: 0,
     };
 
     match engine

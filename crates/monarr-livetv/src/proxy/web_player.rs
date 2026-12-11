@@ -1,0 +1,1000 @@
+//! Zero-JS `<video>` fragmented-MP4 live/VOD player & browser file-download streaming endpoints.
+//!
+//! Authentication is strictly fail-closed: requests must carry either the middleware-verified
+//! internal session nonce header (injected only for authenticated admin principals) or a short-lived
+//! Vault-HMAC `wt_` watch grant scoped to `(scope, resource_id)`.
+
+use crate::ingest::load_source_secret;
+use crate::ingest::xtream::{build_xc_stream_url, fetch_xc_series_info_json, parse_json_string_id};
+use crate::protocols::auth::{ct_eq_bytes, resolve_effective_stream_profile};
+use crate::proxy::{ClientConnectMeta, ClientStreamHandle, PassthroughGuard, SubscribeOutcome};
+use crate::LiveTvEngine;
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use bytes::Bytes;
+use futures::{Stream, StreamExt};
+use monarr_core::{MonarrError, Result};
+use monarr_db::livetv::{
+    decrypt_livetv_stream_url, LiveTvChannelRow, LiveTvStreamProfileRow, LiveTvVodMappingRow,
+};
+use monarr_kernel::ffmpeg::{build_live_fmp4_args, parse_hwaccel_override, redact_ffmpeg_argv};
+use monarr_kernel::{
+    send_with_ssrf_redirects_with_policy, AdmissionPermit, IpScopePolicy, MemoryPressureLevel,
+    MAX_SSRF_REDIRECT_HOPS,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::pin::Pin;
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
+use tokio_util::io::ReaderStream;
+use tracing::{debug, warn};
+use zeroize::Zeroizing;
+
+#[derive(Clone)]
+struct WebPlayerState {
+    engine: LiveTvEngine,
+    session_hdr_name: &'static str,
+    session_hdr_nonce: &'static str,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct WatchQuery {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub wt: Option<String>,
+    #[serde(default)]
+    pub episode_id: Option<String>,
+}
+
+/// Resolved upstream media target for IPTV VOD movies and series episodes.
+pub struct ResolvedVodMedia {
+    pub mapping: LiveTvVodMappingRow,
+    pub source_id: String,
+    pub max_connections: usize,
+    pub allow_private_ip: bool,
+    pub user_agent: Option<String>,
+    pub upstream_url: Zeroizing<String>,
+    pub container_ext: String,
+    pub title: String,
+}
+
+/// Mounted inside `monarr-web` behind `session_rbac_middleware` and `ModuleId::LiveTv` gate.
+pub fn admin_stream_router(
+    engine: LiveTvEngine,
+    session_hdr_name: &'static str,
+    session_hdr_nonce: &'static str,
+) -> Router {
+    let st = WebPlayerState {
+        engine,
+        session_hdr_name,
+        session_hdr_nonce,
+    };
+    Router::new()
+        .route(
+            "/api/v1/livetv/channels/{id}/watch",
+            get(watch_channel_handler),
+        )
+        .route("/api/v1/livetv/vod/{id}/watch", get(watch_vod_handler))
+        .route(
+            "/api/v1/livetv/vod/{id}/download",
+            get(download_vod_handler),
+        )
+        .with_state(st)
+}
+
+fn authorize_web_watch(
+    st: &WebPlayerState,
+    headers: &HeaderMap,
+    wt: Option<&str>,
+    scope: &str,
+    resource_id: &str,
+) -> std::result::Result<(), Response> {
+    let has_admin_hdr = headers
+        .get(st.session_hdr_name)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| ct_eq_bytes(v.as_bytes(), st.session_hdr_nonce.as_bytes()));
+    if has_admin_hdr {
+        return Ok(());
+    }
+    if let Some(tok) = wt.map(str::trim).filter(|s| !s.is_empty()) {
+        if st
+            .engine
+            .hub()
+            .verify_web_watch_token(tok, scope, resource_id)
+        {
+            return Ok(());
+        }
+    }
+    let mut resp = (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Err(resp)
+}
+
+fn parse_watch_mode(raw: Option<&str>) -> std::result::Result<&'static str, Response> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("remux") => Ok("remux"),
+        Some("transcode") => Ok("transcode"),
+        Some(other) => Err((
+            StatusCode::BAD_REQUEST,
+            format!("invalid playback mode '{other}' (expected 'remux' or 'transcode')"),
+        )
+            .into_response()),
+    }
+}
+
+fn map_error_response(err: MonarrError) -> Response {
+    match err {
+        MonarrError::RateLimited { retry_after_ms } => {
+            let secs = (retry_after_ms / 1000).max(1);
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("provider/client slot saturated; retry after {retry_after_ms}ms"),
+            )
+                .into_response();
+            if let Ok(hv) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, hv);
+            }
+            resp
+        }
+        MonarrError::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+        MonarrError::Parse(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        MonarrError::Policy(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg).into_response(),
+        other => (StatusCode::BAD_GATEWAY, other.to_string()).into_response(),
+    }
+}
+
+async fn watch_channel_handler(
+    State(st): State<WebPlayerState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<WatchQuery>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_web_watch(&st, &headers, q.wt.as_deref(), "channel", &id) {
+        return resp;
+    }
+    let mode = match parse_watch_mode(q.mode.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let channel = match st.engine.db().get_livetv_channel(&id).await {
+        Ok(Some(ch)) if ch.enabled => ch,
+        Ok(_) => return (StatusCode::NOT_FOUND, "Live TV channel not found").into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if method == Method::HEAD {
+        return fmp4_head_response();
+    }
+    open_live_fmp4_stream(&st.engine, &channel, mode).await
+}
+
+async fn watch_vod_handler(
+    State(st): State<WebPlayerState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<WatchQuery>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_web_watch(&st, &headers, q.wt.as_deref(), "vod", &id) {
+        return resp;
+    }
+    let mode = match parse_watch_mode(q.mode.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let resolved = match resolve_vod_media(&st.engine, &id, q.episode_id.as_deref()).await {
+        Ok(r) => r,
+        Err(e) => return map_error_response(e),
+    };
+    if method == Method::HEAD {
+        return fmp4_head_response();
+    }
+    let range_hdr = sanitize_range_header(headers.get(header::RANGE));
+    open_vod_watch_stream(&st.engine, resolved, mode, range_hdr).await
+}
+
+async fn download_vod_handler(
+    State(st): State<WebPlayerState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<WatchQuery>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_web_watch(&st, &headers, q.wt.as_deref(), "vod_download", &id) {
+        return resp;
+    }
+    let resolved = match resolve_vod_media(&st.engine, &id, q.episode_id.as_deref()).await {
+        Ok(r) => r,
+        Err(e) => return map_error_response(e),
+    };
+    let filename = sanitize_download_filename(&resolved.title, &resolved.container_ext);
+    if method == Method::HEAD {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::OK;
+        set_download_headers(resp.headers_mut(), &filename, None);
+        return resp;
+    }
+    open_vod_download_response(&st.engine, resolved, filename).await
+}
+
+fn fmp4_head_response() -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::OK;
+    set_fmp4_stream_headers(resp.headers_mut());
+    resp
+}
+
+fn set_fmp4_stream_headers(headers: &mut HeaderMap) {
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+}
+
+fn set_download_headers(headers: &mut HeaderMap, filename: &str, content_length: Option<&str>) {
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(hv) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, hv);
+    }
+    if let Some(len) = content_length {
+        if let Ok(hv) = HeaderValue::from_str(len) {
+            headers.insert(header::CONTENT_LENGTH, hv);
+        }
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+}
+
+/// Choose a non-redirect, non-HLS `StreamHub` profile so web/DVR always consume aligned TS packets.
+pub(crate) async fn resolve_buffered_ts_profile(
+    engine: &LiveTvEngine,
+    channel: &LiveTvChannelRow,
+) -> Result<LiveTvStreamProfileRow> {
+    let profile = resolve_effective_stream_profile(engine.db(), channel, None, None).await?;
+    if !profile.kind.eq_ignore_ascii_case("redirect")
+        && !profile.output_format.eq_ignore_ascii_case("hls")
+    {
+        return Ok(profile);
+    }
+    if let Ok(Some(direct)) = engine.db().get_livetv_stream_profile("direct").await {
+        if !direct.kind.eq_ignore_ascii_case("redirect")
+            && !direct.output_format.eq_ignore_ascii_case("hls")
+        {
+            return Ok(direct);
+        }
+    }
+    Ok(LiveTvStreamProfileRow {
+        id: "web-direct-ts".into(),
+        name: "Web Direct TS".into(),
+        kind: "direct_ts".into(),
+        output_format: "mpegts".into(),
+        audio_codec: "copy".into(),
+        hw_accel_override: None,
+        ffmpeg_args_json: "[]".into(),
+        user_agent_override: None,
+        startup_timeout_secs: profile.startup_timeout_secs.max(10),
+        read_timeout_secs: profile.read_timeout_secs.max(15),
+        allow_redirect_expose: false,
+        is_default: false,
+        created_at: profile.created_at,
+        updated_at: profile.updated_at,
+    })
+}
+
+async fn open_live_fmp4_stream(
+    engine: &LiveTvEngine,
+    channel: &LiveTvChannelRow,
+    mode: &str,
+) -> Response {
+    let hw_accel = parse_hwaccel_override(None, engine.config().hw_accel);
+    let transcode_permit = if mode == "transcode" {
+        if engine.memory().pressure_level() != MemoryPressureLevel::Normal {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "blocking transcode playback under Soft/Hard memory pressure",
+            )
+                .into_response();
+        }
+        match engine.admission().acquire_ffmpeg().await {
+            Ok(p) => Some(p),
+            Err(e) => return map_error_response(e),
+        }
+    } else {
+        None
+    };
+
+    let profile = match resolve_buffered_ts_profile(engine, channel).await {
+        Ok(p) => p,
+        Err(e) => return map_error_response(e),
+    };
+
+    let client = ClientConnectMeta {
+        token_id: None,
+        client_name: "monarr-web-player".into(),
+        client_ip: "127.0.0.1".into(),
+        protocol: "web-fmp4".into(),
+        max_concurrent_streams: 8,
+        is_admin: true,
+        requested_session_id: None,
+        owner_key: Some("web-admin".into()),
+        priority: 0,
+    };
+
+    let handle = match engine
+        .hub()
+        .subscribe_channel(channel, &profile, client)
+        .await
+    {
+        Ok(SubscribeOutcome::Stream(h)) => *h,
+        Ok(SubscribeOutcome::Redirect(_)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "web player cannot consume redirect stream profile",
+            )
+                .into_response();
+        }
+        Err(e) => return map_error_response(e),
+    };
+
+    let args = build_live_fmp4_args("pipe:0", mode, hw_accel);
+    spawn_ffmpeg_fmp4_response(
+        &engine.config().ffmpeg_bin,
+        &args,
+        transcode_permit,
+        Fmp4PipeSource::LiveChannel(handle),
+    )
+}
+
+enum Fmp4PipeSource {
+    LiveChannel(ClientStreamHandle),
+    VodResponse(reqwest::Response, PassthroughGuard),
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct Fmp4StreamState {
+    reader: ReaderStream<tokio::process::ChildStdout>,
+    _child: Child,
+    _feeder: AbortOnDrop,
+    _permit: Option<AdmissionPermit>,
+}
+
+fn spawn_ffmpeg_fmp4_response(
+    ffmpeg_bin: &str,
+    args: &[String],
+    permit: Option<AdmissionPermit>,
+    source: Fmp4PipeSource,
+) -> Response {
+    debug!(
+        bin = %ffmpeg_bin,
+        argv = ?redact_ffmpeg_argv(args),
+        "spawning web fMP4 ffmpeg pipeline"
+    );
+
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("ffmpeg binary '{ffmpeg_bin}' not found; install ffmpeg for web playback"),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to spawn ffmpeg '{ffmpeg_bin}': {e}"),
+            )
+                .into_response();
+        }
+    };
+
+    let Some(mut stdin) = child.stdin.take() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "ffmpeg stdin missing").into_response();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "ffmpeg stdout missing").into_response();
+    };
+
+    let feeder_handle = tokio::spawn(async move {
+        match source {
+            Fmp4PipeSource::LiveChannel(mut handle) => {
+                while let Some(chunk) = handle.next_chunk().await {
+                    if stdin.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Fmp4PipeSource::VodResponse(mut resp, guard) => {
+                let kick = guard.kick_token();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = kick.cancelled() => break,
+                        res = resp.chunk() => {
+                            match res {
+                                Ok(Some(bytes)) => {
+                                    guard.record_bytes(bytes.len() as u64);
+                                    if stdin.write_all(&bytes).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(None) | Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = stdin.shutdown().await;
+    });
+
+    let state = Fmp4StreamState {
+        reader: ReaderStream::with_capacity(stdout, 64 * 1024),
+        _child: child,
+        _feeder: AbortOnDrop(feeder_handle),
+        _permit: permit,
+    };
+
+    let stream: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send>> =
+        Box::pin(futures::stream::unfold(state, |mut st| async move {
+            match st.reader.next().await {
+                Some(Ok(bytes)) => Some((Ok(bytes), st)),
+                Some(Err(e)) => {
+                    warn!(error = %e, "ffmpeg stdout read error");
+                    None
+                }
+                None => None,
+            }
+        }));
+
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = StatusCode::OK;
+    set_fmp4_stream_headers(resp.headers_mut());
+    resp
+}
+
+/// Find a matching episode in an Xtream `get_series_info` payload (supports both object-keyed and
+/// array layouts), returning `(container_extension, optional_episode_title)`.
+pub fn find_episode_metadata(
+    series_info: &Value,
+    episode_id: &str,
+) -> Option<(String, Option<String>)> {
+    let target = episode_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let episodes = series_info.get("episodes")?;
+    let inspect_list = |arr: &[Value]| -> Option<(String, Option<String>)> {
+        for ep in arr {
+            let matches = parse_json_string_id(ep.get("id")).is_some_and(|id| id == target);
+            if matches {
+                let ext = ep
+                    .get("container_extension")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("mkv")
+                    .to_ascii_lowercase();
+                let title = ep
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                return Some((ext, title));
+            }
+        }
+        None
+    };
+
+    match episodes {
+        Value::Object(seasons) => {
+            for season_val in seasons.values() {
+                if let Some(arr) = season_val.as_array() {
+                    if let Some(found) = inspect_list(arr) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        Value::Array(list) => {
+            if let Some(found) = inspect_list(list) {
+                return Some(found);
+            }
+            for item in list {
+                if let Some(arr) = item.as_array() {
+                    if let Some(found) = inspect_list(arr) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Shared VOD movie / series-episode resolver reused by `web_player` and the background `vod` queue.
+pub async fn resolve_vod_media(
+    engine: &LiveTvEngine,
+    vod_id: &str,
+    episode_id: Option<&str>,
+) -> Result<ResolvedVodMedia> {
+    let mapping = engine
+        .db()
+        .get_livetv_vod_mapping(vod_id)
+        .await?
+        .filter(|m| m.enabled)
+        .ok_or_else(|| MonarrError::NotFound(format!("VOD item '{vod_id}' not found")))?;
+
+    let source = engine
+        .db()
+        .get_livetv_source(&mapping.source_id)
+        .await?
+        .ok_or_else(|| MonarrError::Config("VOD source missing".into()))?;
+    if !source.enabled {
+        return Err(MonarrError::Policy("VOD source is disabled".into()));
+    }
+
+    let max_connections = usize::try_from(source.max_connections.max(1)).unwrap_or(1);
+    let ep_id_opt = episode_id.map(str::trim).filter(|s| !s.is_empty());
+
+    // M3U-backed VOD mapping with encrypted `livetv_streams` URL.
+    if let (Some(stream_id), None) = (mapping.stream_id.as_deref(), ep_id_opt) {
+        if let Some(stream) = engine.db().get_livetv_stream(stream_id).await? {
+            if let (Some(ct), Some(nonce)) = (&stream.url_ciphertext, &stream.url_nonce) {
+                let secret = decrypt_livetv_stream_url(engine.vault(), &stream.id, ct, nonce)?;
+                let url_str = monarr_core::SecretString::expose_secret(&secret).to_string();
+                let ext = mapping
+                    .container_ext
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("mp4")
+                    .to_ascii_lowercase();
+                return Ok(ResolvedVodMedia {
+                    title: mapping.title.clone(),
+                    source_id: source.id,
+                    max_connections,
+                    allow_private_ip: source.allow_private_ip,
+                    user_agent: source.user_agent,
+                    upstream_url: Zeroizing::new(url_str),
+                    container_ext: ext,
+                    mapping,
+                });
+            }
+        }
+    }
+
+    if !source.kind.eq_ignore_ascii_case("xtream") {
+        return Err(MonarrError::Config(
+            "VOD playback/download requires Xtream source credentials or encrypted stream URL"
+                .into(),
+        ));
+    }
+
+    let vk = source
+        .vault_secret_key
+        .as_deref()
+        .ok_or_else(|| MonarrError::Config("source has no vaulted credentials".into()))?;
+    let creds = load_source_secret(engine.db(), engine.vault(), vk)
+        .await?
+        .ok_or_else(|| MonarrError::Config("source vault credentials missing".into()))?;
+
+    if mapping.vod_kind.eq_ignore_ascii_case("series") {
+        let ep_id = ep_id_opt.ok_or_else(|| {
+            MonarrError::Parse(
+                "series VOD playback/download requires query parameter 'episode_id'".into(),
+            )
+        })?;
+        let info =
+            fetch_xc_series_info_json(engine.http(), &source, &creds, &mapping.external_id).await?;
+        let (ext, ep_title) = find_episode_metadata(&info, ep_id).ok_or_else(|| {
+            MonarrError::NotFound(format!(
+                "episode '{ep_id}' not found in series '{}'",
+                mapping.title
+            ))
+        })?;
+        let upstream_url = build_xc_stream_url(&creds, "series", ep_id, Some(&ext))?;
+        let title = match ep_title {
+            Some(t) => format!("{} - {}", mapping.title, t),
+            None => format!("{} - Episode {ep_id}", mapping.title),
+        };
+        return Ok(ResolvedVodMedia {
+            source_id: source.id,
+            max_connections,
+            allow_private_ip: source.allow_private_ip,
+            user_agent: source.user_agent,
+            upstream_url,
+            container_ext: ext,
+            title,
+            mapping,
+        });
+    }
+
+    let ext = mapping
+        .container_ext
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mp4")
+        .to_ascii_lowercase();
+    let kind = if mapping.vod_kind.eq_ignore_ascii_case("episode") {
+        "series"
+    } else {
+        "movie"
+    };
+    let upstream_url = build_xc_stream_url(&creds, kind, &mapping.external_id, Some(&ext))?;
+    Ok(ResolvedVodMedia {
+        title: mapping.title.clone(),
+        source_id: source.id,
+        max_connections,
+        allow_private_ip: source.allow_private_ip,
+        user_agent: source.user_agent,
+        upstream_url,
+        container_ext: ext,
+        mapping,
+    })
+}
+
+async fn open_vod_watch_stream(
+    engine: &LiveTvEngine,
+    resolved: ResolvedVodMedia,
+    mode: &str,
+    range_hdr: Option<String>,
+) -> Response {
+    let direct_mp4 =
+        mode == "remux" && matches!(resolved.container_ext.as_str(), "mp4" | "m4v" | "mov");
+
+    let transcode_permit = if mode == "transcode" {
+        if engine.memory().pressure_level() != MemoryPressureLevel::Normal {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "blocking transcode playback under Soft/Hard memory pressure",
+            )
+                .into_response();
+        }
+        match engine.admission().acquire_ffmpeg().await {
+            Ok(p) => Some(p),
+            Err(e) => return map_error_response(e),
+        }
+    } else {
+        None
+    };
+
+    let guard = match engine
+        .hub()
+        .acquire_passthrough_guard(
+            &resolved.source_id,
+            resolved.max_connections,
+            &format!("vod:{}:{}", resolved.mapping.vod_kind, resolved.mapping.id),
+            &resolved.title,
+            ClientConnectMeta {
+                token_id: None,
+                client_name: "monarr-web-vod".into(),
+                client_ip: "127.0.0.1".into(),
+                protocol: "web-vod".into(),
+                max_concurrent_streams: 8,
+                is_admin: true,
+                requested_session_id: None,
+                owner_key: Some("web-admin".into()),
+                priority: 0,
+            },
+        )
+        .await
+    {
+        Ok(g) => g,
+        Err(e) => return map_error_response(e),
+    };
+
+    let policy = if resolved.allow_private_ip {
+        IpScopePolicy::AllowPrivateButBlockMetadata
+    } else {
+        IpScopePolicy::PublicOnly
+    };
+    let ua = resolved.user_agent.clone();
+    let forwarded_range = if direct_mp4 { range_hdr.clone() } else { None };
+    let resp = match send_with_ssrf_redirects_with_policy(
+        engine.http(),
+        reqwest::Method::GET,
+        resolved.upstream_url.as_str(),
+        policy,
+        true,
+        MAX_SSRF_REDIRECT_HOPS,
+        move |mut rb, _| {
+            if let Some(ref u) = ua {
+                rb = rb.header(reqwest::header::USER_AGENT, u.as_str());
+            }
+            if let Some(ref r) = forwarded_range {
+                rb = rb.header(reqwest::header::RANGE, r.as_str());
+            }
+            rb
+        },
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return map_error_response(e),
+    };
+
+    if !resp.status().is_success() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return (
+            StatusCode::BAD_GATEWAY,
+            format!("upstream VOD returned HTTP {}", resp.status().as_u16()),
+        )
+            .into_response();
+    }
+
+    if direct_mp4 {
+        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+        let content_range = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let content_len = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let accept_ranges = resp
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        let stream = passthrough_byte_stream(resp, guard);
+        let mut out = Response::new(Body::from_stream(stream));
+        *out.status_mut() = status;
+        set_fmp4_stream_headers(out.headers_mut());
+        if let Some(cr) = content_range {
+            if let Ok(hv) = HeaderValue::from_str(&cr) {
+                out.headers_mut().insert(header::CONTENT_RANGE, hv);
+            }
+        }
+        if let Some(cl) = content_len {
+            if let Ok(hv) = HeaderValue::from_str(&cl) {
+                out.headers_mut().insert(header::CONTENT_LENGTH, hv);
+            }
+        }
+        if let Some(ar) = accept_ranges {
+            if let Ok(hv) = HeaderValue::from_str(&ar) {
+                out.headers_mut().insert(header::ACCEPT_RANGES, hv);
+            }
+        }
+        return out;
+    }
+
+    let hw_accel = parse_hwaccel_override(None, engine.config().hw_accel);
+    let args = build_live_fmp4_args("pipe:0", mode, hw_accel);
+    spawn_ffmpeg_fmp4_response(
+        &engine.config().ffmpeg_bin,
+        &args,
+        transcode_permit,
+        Fmp4PipeSource::VodResponse(resp, guard),
+    )
+}
+
+async fn open_vod_download_response(
+    engine: &LiveTvEngine,
+    resolved: ResolvedVodMedia,
+    filename: String,
+) -> Response {
+    let guard = match engine
+        .hub()
+        .acquire_passthrough_guard(
+            &resolved.source_id,
+            resolved.max_connections,
+            &format!("vod-dl:{}", resolved.mapping.id),
+            &resolved.title,
+            ClientConnectMeta {
+                token_id: None,
+                client_name: "monarr-web-download".into(),
+                client_ip: "127.0.0.1".into(),
+                protocol: "web-download".into(),
+                max_concurrent_streams: 8,
+                is_admin: true,
+                requested_session_id: None,
+                owner_key: Some("web-admin".into()),
+                priority: 0,
+            },
+        )
+        .await
+    {
+        Ok(g) => g,
+        Err(e) => return map_error_response(e),
+    };
+
+    let policy = if resolved.allow_private_ip {
+        IpScopePolicy::AllowPrivateButBlockMetadata
+    } else {
+        IpScopePolicy::PublicOnly
+    };
+    let ua = resolved.user_agent.clone();
+    let resp = match send_with_ssrf_redirects_with_policy(
+        engine.http(),
+        reqwest::Method::GET,
+        resolved.upstream_url.as_str(),
+        policy,
+        true,
+        MAX_SSRF_REDIRECT_HOPS,
+        move |mut rb, _| {
+            if let Some(ref u) = ua {
+                rb = rb.header(reqwest::header::USER_AGENT, u.as_str());
+            }
+            rb
+        },
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return map_error_response(e),
+    };
+
+    if !resp.status().is_success() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            format!("upstream VOD returned HTTP {}", resp.status().as_u16()),
+        )
+            .into_response();
+    }
+
+    let content_len = resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let stream = passthrough_byte_stream(resp, guard);
+    let mut out = Response::new(Body::from_stream(stream));
+    *out.status_mut() = StatusCode::OK;
+    set_download_headers(out.headers_mut(), &filename, content_len.as_deref());
+    out
+}
+
+fn passthrough_byte_stream(
+    resp: reqwest::Response,
+    guard: PassthroughGuard,
+) -> impl Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send {
+    futures::stream::unfold((resp, guard), |(mut r, g)| async move {
+        let kick = g.kick_token();
+        tokio::select! {
+            biased;
+            _ = kick.cancelled() => None,
+            chunk = r.chunk() => match chunk {
+                Ok(Some(bytes)) => {
+                    g.record_bytes(bytes.len() as u64);
+                    Some((Ok::<_, std::io::Error>(bytes), (r, g)))
+                }
+                _ => None,
+            }
+        }
+    })
+}
+
+fn sanitize_range_header(val: Option<&HeaderValue>) -> Option<String> {
+    let raw = val?.to_str().ok()?.trim();
+    if !raw.starts_with("bytes=") || raw.len() > 64 {
+        return None;
+    }
+    let spec = &raw["bytes=".len()..];
+    if spec.is_empty()
+        || !spec
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b',' | b' '))
+    {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+pub fn sanitize_download_filename(title: &str, ext: &str) -> String {
+    let clean_base: String = title
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .replace("..", "__");
+    let trimmed = clean_base.trim_matches(|c| c == '.' || c == ' ');
+    let base: String = if trimmed.is_empty() {
+        "video".into()
+    } else {
+        trimmed.chars().take(120).collect()
+    };
+    let clean_ext: String = ext
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(10)
+        .collect();
+    if clean_ext.is_empty() {
+        format!("{base}.mp4")
+    } else {
+        format!("{base}.{clean_ext}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn episode_metadata_handles_object_and_array_seasons() {
+        let obj = json!({
+            "episodes": {
+                "1": [
+                    { "id": 1001, "title": "Pilot", "container_extension": "mkv" },
+                    { "id": "1002", "title": "Second", "container_extension": "mp4" }
+                ]
+            }
+        });
+        assert_eq!(
+            find_episode_metadata(&obj, "1001"),
+            Some(("mkv".into(), Some("Pilot".into())))
+        );
+        assert_eq!(
+            find_episode_metadata(&obj, "1002"),
+            Some(("mp4".into(), Some("Second".into())))
+        );
+        assert_eq!(find_episode_metadata(&obj, "9999"), None);
+
+        let arr = json!({
+            "episodes": [
+                { "id": "55", "title": "Flat", "container_extension": "mp4" }
+            ]
+        });
+        assert_eq!(
+            find_episode_metadata(&arr, "55"),
+            Some(("mp4".into(), Some("Flat".into())))
+        );
+    }
+
+    #[test]
+    fn download_filename_and_range_sanitize_rejects_injection() {
+        assert_eq!(
+            sanitize_download_filename("../../evil\r\nname", "mkv;rm"),
+            "______evil__name.mkvrm"
+        );
+        assert_eq!(sanitize_range_header(None), None);
+        assert_eq!(
+            sanitize_range_header(Some(&HeaderValue::from_static("bytes=0-1023"))),
+            Some("bytes=0-1023".into())
+        );
+        assert_eq!(
+            sanitize_range_header(Some(&HeaderValue::from_static("bytes=0-1;x=y"))),
+            None
+        );
+    }
+}

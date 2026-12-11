@@ -1,7 +1,7 @@
 use crate::api::{
     api_delete, api_get, api_post, api_put, arr_field, b_field, copy_to_clipboard, f_field,
-    fmt_fixed0, fmt_fixed2, fmt_trimmed2, format_event_summary, i_field, s_field, short_iso_time,
-    url_encode, window,
+    fmt_bytes, fmt_fixed0, fmt_fixed2, fmt_trimmed2, format_event_summary, get_token, i_field,
+    s_field, short_iso_time, url_encode, window,
 };
 use crate::components::icons::IconKind;
 use crate::components::modals::ui_kit as k;
@@ -472,6 +472,204 @@ mod lt {
         }
         .into_any()
     }
+
+    pub fn video_el(src: RwSignal<String>, on_err: Box<dyn Fn()>) -> AnyView {
+        view! {
+            <video
+                controls=true
+                autoplay=true
+                playsinline=true
+                style="width:100%;max-height:68vh;background:#000;border-radius:6px;"
+                prop:src=move || src.get()
+                on:error=move |_| on_err()
+            />
+        }
+        .into_any()
+    }
+
+    pub fn dialog_modal(
+        open_sig: RwSignal<Option<Value>>,
+        title: String,
+        body: Vec<AnyView>,
+        foot: Vec<AnyView>,
+    ) -> AnyView {
+        let aria_title = title.clone();
+        view! {
+            <div class="backdrop confirm-layer" on:click=move |_| open_sig.set(None)>
+                <div
+                    class="modal-card wide"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label=aria_title
+                    on:click=move |ev| ev.stop_propagation()
+                >
+                    <div class="modal-head">
+                        <h3>{title}</h3>
+                        {btn_kids_ds(
+                            "btn sm ghost",
+                            String::new(),
+                            "Close".to_string(),
+                            Box::new(move || open_sig.set(None)),
+                            vec![sk::icon(IconKind::Close, 15)],
+                        )}
+                    </div>
+                    <div class="modal-body">{body}</div>
+                    <div class="modal-foot">{foot}</div>
+                </div>
+            </div>
+        }
+        .into_any()
+    }
+}
+
+fn trigger_vod_download(app: AppState, vod_id: String, episode_id: String) {
+    spawn_local(async move {
+        let mut qs = String::new();
+        if get_token().is_some() {
+            match api_post(
+                "/api/v1/livetv/watch-ticket",
+                json!({ "scope": "vod_download", "id": vod_id }),
+            )
+            .await
+            {
+                Ok(v) => {
+                    let wt = s_field(&v, &["wt"]);
+                    if !wt.is_empty() {
+                        qs.push_str(&crate::api::fmt_pre("?wt=", &(url_encode(wt))));
+                    }
+                }
+                Err(e) => {
+                    app.toast("danger", crate::api::fmt_pre("Download ticket failed: ", &e));
+                    return;
+                }
+            }
+        }
+        if !episode_id.is_empty() {
+            qs.push_str(if qs.is_empty() { "?" } else { "&" });
+            qs.push_str(&crate::api::fmt_pre("episode_id=", &(url_encode(&episode_id))));
+        }
+        let path = crate::api::sbuf!("/api/v1/livetv/vod/", url_encode(&vod_id), "/download", qs);
+        let _ = window().location().set_href(&path);
+    });
+}
+
+fn render_watch_modal(watch_target: RwSignal<Option<Value>>) -> AnyView {
+    let mode = hk::sig_str("remux");
+    let src_url = hk::sig_str("");
+    let err_msg = hk::sig_str("");
+
+    Effect::new(move |_| {
+        let target = watch_target.get();
+        let m = mode.get();
+        err_msg.set(String::new());
+        src_url.set(String::new());
+        let Some(t) = target else {
+            return;
+        };
+        let scope = s_field(&t, &["scope"]).to_string();
+        let id = s_field(&t, &["id"]).to_string();
+        let ep_id = s_field(&t, &["episode_id"]).to_string();
+        if id.is_empty() {
+            return;
+        }
+        let base = if scope == "vod" {
+            let mut u = crate::api::sbuf!("/api/v1/livetv/vod/", url_encode(&id), "/watch?mode=", m);
+            if !ep_id.is_empty() {
+                u.push_str(&crate::api::fmt_pre("&episode_id=", &(url_encode(&ep_id))));
+            }
+            u
+        } else {
+            crate::api::sbuf!("/api/v1/livetv/channels/", url_encode(&id), "/watch?mode=", m)
+        };
+        if get_token().is_some() {
+            spawn_local(async move {
+                match api_post(
+                    "/api/v1/livetv/watch-ticket",
+                    json!({ "scope": scope, "id": id }),
+                )
+                .await
+                {
+                    Ok(v) => {
+                        let wt = s_field(&v, &["wt"]);
+                        if wt.is_empty() {
+                            err_msg.set("Missing watch ticket".into());
+                        } else {
+                            src_url.set(crate::api::sbuf!(base, "&wt=", url_encode(wt)));
+                        }
+                    }
+                    Err(e) => err_msg.set(crate::api::fmt_pre("Ticket error: ", &e)),
+                }
+            });
+        } else {
+            src_url.set(base);
+        }
+    });
+
+    k::show_if(
+        Box::new(move || watch_target.get().is_some()),
+        Box::new(move || {
+            let title = watch_target
+                .get()
+                .map(|v| s_field(&v, &["title"]).to_string())
+                .unwrap_or_else(|| "Live Player".into());
+            let controls = k::div(
+                "row",
+                vec![
+                    k::div(
+                        "segmented",
+                        vec![
+                            lt::seg_tab(
+                                Box::new(move || mode.get() == "remux"),
+                                "Remux (Fast)",
+                                Box::new(move || mode.set("remux".into())),
+                            ),
+                            lt::seg_tab(
+                                Box::new(move || mode.get() == "transcode"),
+                                "Transcode (H.264)",
+                                Box::new(move || mode.set("transcode".into())),
+                            ),
+                        ],
+                    ),
+                    k::dyn_v(Box::new(move || {
+                        let m = mode.get();
+                        k::span("badge mono", m)
+                    })),
+                ],
+            );
+            let err_banner = k::show_if(
+                Box::new(move || !err_msg.get().is_empty()),
+                Box::new(move || {
+                    k::div(
+                        "banner warn",
+                        vec![
+                            k::span("", err_msg.get()),
+                            k::btn(
+                                "btn sm primary",
+                                "Retry Transcode",
+                                Box::new(move || mode.set("transcode".into())),
+                            ),
+                        ],
+                    )
+                }),
+            );
+            let player = lt::video_el(
+                src_url,
+                Box::new(move || {
+                    err_msg.set("Playback error. Try Transcode mode or check active provider slots.".into());
+                }),
+            );
+            lt::dialog_modal(
+                watch_target,
+                title,
+                vec![controls, err_banner, player],
+                vec![k::btn(
+                    "btn sm ghost",
+                    "Close",
+                    Box::new(move || watch_target.set(None)),
+                )],
+            )
+        }),
+    )
 }
 
 fn fetch_json(url: String, on_ok: Box<dyn FnOnce(Value)>, on_err: Option<Box<dyn FnOnce(u16)>>) {
@@ -717,10 +915,14 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
         );
     });
 
+    let watch_target = RwSignal::new(Option::<Value>::None);
+
     let tabs = [
         (LiveTvSubTab::Dashboard, "Dashboard"),
         (LiveTvSubTab::Studio, "Channel & Stream Studio"),
         (LiveTvSubTab::Guide, "EPG Guide & Matcher"),
+        (LiveTvSubTab::Dvr, "DVR"),
+        (LiveTvSubTab::Vod, "VOD & Series"),
         (LiveTvSubTab::Endpoints, "Sources & Endpoints"),
     ]
     .into_iter()
@@ -802,10 +1004,13 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
             ),
             k::dyn_v(Box::new(move || match sub.get() {
                 LiveTvSubTab::Dashboard => live_tv_dashboard(app),
-                LiveTvSubTab::Studio => live_tv_studio(app),
-                LiveTvSubTab::Guide => live_tv_guide(app),
+                LiveTvSubTab::Studio => live_tv_studio(app, watch_target),
+                LiveTvSubTab::Guide => live_tv_guide(app, watch_target),
+                LiveTvSubTab::Dvr => live_tv_dvr(app),
+                LiveTvSubTab::Vod => live_tv_vod(app, watch_target),
                 LiveTvSubTab::Endpoints => live_tv_endpoints(app),
             })),
+            render_watch_modal(watch_target),
         ],
     )
 }
@@ -1547,7 +1752,7 @@ impl StudioState {
     }
 }
 
-fn live_tv_studio(app: AppState) -> AnyView {
+fn live_tv_studio(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyView {
     let st = StudioState::new();
 
     // Load metadata (groups, stream profiles, sources, rules)
@@ -1723,7 +1928,7 @@ fn live_tv_studio(app: AppState) -> AnyView {
             ),
             k::dyn_v(Box::new(move || match st.catalog_mode.get().as_str() {
                 "rules" => studio_rules_view(app, st),
-                mode => studio_catalog_view(app, st, mode == "streams"),
+                mode => studio_catalog_view(app, st, mode == "streams", watch_target),
             })),
         ],
     )
@@ -1971,7 +2176,12 @@ fn studio_rules_view(app: AppState, st: StudioState) -> AnyView {
     k::div("two-col", vec![left_card, right_card])
 }
 
-fn studio_catalog_view(app: AppState, st: StudioState, is_streams: bool) -> AnyView {
+fn studio_catalog_view(
+    app: AppState,
+    st: StudioState,
+    is_streams: bool,
+    watch_target: RwSignal<Option<Value>>,
+) -> AnyView {
     let mut head_right = Vec::new();
     if is_streams {
         head_right.push(lt::select_aria(
@@ -2176,7 +2386,7 @@ fn studio_catalog_view(app: AppState, st: StudioState, is_streams: bool) -> AnyV
             "Drag rows or press Alt+↑ / Alt+↓ (or touch buttons) to order failover backups",
             vec![],
         ),
-        k::dyn_v(Box::new(move || render_channel_inspector(app, st))),
+        k::dyn_v(Box::new(move || render_channel_inspector(app, st, watch_target))),
     ]);
 
     k::div(
@@ -2303,7 +2513,11 @@ fn render_channel_row(st: StudioState, item: Value, sel_id: &str, row_h: f64) ->
     )
 }
 
-fn render_channel_inspector(app: AppState, st: StudioState) -> AnyView {
+fn render_channel_inspector(
+    app: AppState,
+    st: StudioState,
+    watch_target: RwSignal<Option<Value>>,
+) -> AnyView {
     let Some(ch) = st.selected_channel.get() else {
         return sk::empty_state(
             "Select a channel to inspect",
@@ -2313,7 +2527,9 @@ fn render_channel_inspector(app: AppState, st: StudioState) -> AnyView {
     let ch_id = s_field(&ch, &["id"]).to_string();
     let ch_id_save = ch_id.clone();
     let ch_id_del = ch_id.clone();
+    let ch_id_watch = ch_id.clone();
     let ch_title_del = s_field(&ch, &["name"]).to_string();
+    let ch_title_watch = ch_title_del.clone();
 
     k::div(
         "stack",
@@ -2359,6 +2575,17 @@ fn render_channel_inspector(app: AppState, st: StudioState) -> AnyView {
                     k::div(
                         "flex wrap",
                         vec![
+                            k::btn(
+                                "btn sm",
+                                "Watch Live",
+                                Box::new(move || {
+                                    watch_target.set(Some(json!({
+                                        "scope": "channel",
+                                        "id": ch_id_watch,
+                                        "title": ch_title_watch,
+                                    })));
+                                }),
+                            ),
                             k::btn(
                                 "btn sm primary",
                                 "Save Channel",
@@ -2587,7 +2814,7 @@ fn render_channel_inspector(app: AppState, st: StudioState) -> AnyView {
 // Sub-View 3: EPG Guide & Confidence-Tiered Auto-Matcher
 // ---------------------------------------------------------------------------
 
-fn live_tv_guide(app: AppState) -> AnyView {
+fn live_tv_guide(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyView {
     let window_hours = RwSignal::new(6i64);
     let start_utc = RwSignal::new({
         let now = now_epoch_secs();
@@ -2598,6 +2825,8 @@ fn live_tv_guide(app: AppState) -> AnyView {
     let guide_rows = hk::sig_vals();
     let scroll_top = RwSignal::new(0.0f64);
     let selected_prog = RwSignal::new(Option::<Value>::None);
+    let prog_ch_id = hk::sig_str("");
+    let prog_ch_name = hk::sig_str("");
 
     let edit_ch_id = hk::sig_str("");
     let edit_ch_name = hk::sig_str("");
@@ -2860,6 +3089,8 @@ fn live_tv_guide(app: AppState) -> AnyView {
                                     mode
                                 };
                                 let cname_ed = cname.clone();
+                                let cid_p = cid.clone();
+                                let cname_p = cname.clone();
                                 let ch_btn = lt::btn_kids_ds(
                                     "epg-ch-col epg-ch-btn",
                                     String::new(),
@@ -2904,11 +3135,17 @@ fn live_tv_guide(app: AppState) -> AnyView {
                                         (((pstop - pstart) as f64 / span_secs) * 100.0).max(2.0);
                                     let title = s_field(&p, &["title"]).to_string();
                                     let title_attr = title.clone();
+                                    let cp = cid_p.clone();
+                                    let cnp = cname_p.clone();
                                     track_kids.push(lt::btn_kids_ds(
                                         "epg-prog",
                                         crate::api::sbuf!("left:", fmt_fixed2(left_pct), "%;width:", fmt_fixed2(width_pct), "%;"),
                                         title_attr,
-                                        Box::new(move || selected_prog.set(Some(p.clone()))),
+                                        Box::new(move || {
+                                            prog_ch_id.set(cp.clone());
+                                            prog_ch_name.set(cnp.clone());
+                                            selected_prog.set(Some(p.clone()));
+                                        }),
                                         vec![k::span("sensitive-text trunc", title)],
                                     ));
                                 }
@@ -2938,6 +3175,10 @@ fn live_tv_guide(app: AppState) -> AnyView {
             let sub = s_field(&p, &["subtitle"]).to_string();
             let cat = s_field(&p, &["category"]).to_string();
             let desc = s_field(&p, &["description"]).to_string();
+            let pid = i_field(&p, &["id"]);
+            let ch_id_w = prog_ch_id.get();
+            let ch_id_r = ch_id_w.clone();
+            let ch_name_w = prog_ch_name.get();
             let t0 = fmt_epoch_hm(i_field(&p, &["start_utc"]));
             let t1 = fmt_epoch_hm(i_field(&p, &["stop_utc"]));
 
@@ -2952,10 +3193,52 @@ fn live_tv_guide(app: AppState) -> AnyView {
                 "row",
                 vec![
                     k::div("flex wrap", head_left),
-                    k::btn(
-                        "btn xs ghost",
-                        "Close",
-                        Box::new(move || selected_prog.set(None)),
+                    k::div(
+                        "flex wrap",
+                        vec![
+                            k::btn(
+                                "btn sm",
+                                "Watch",
+                                Box::new(move || {
+                                    if !ch_id_w.is_empty() {
+                                        watch_target.set(Some(json!({
+                                            "scope": "channel",
+                                            "id": ch_id_w,
+                                            "title": ch_name_w,
+                                        })));
+                                    }
+                                }),
+                            ),
+                            k::btn(
+                                "btn sm primary",
+                                "Record",
+                                Box::new(move || {
+                                    if ch_id_r.is_empty() {
+                                        return;
+                                    }
+                                    run_api(
+                                        app,
+                                        "POST",
+                                        "/api/v1/livetv/dvr/recordings".into(),
+                                        if pid > 0 {
+                                            json!({ "channel_id": ch_id_r, "programme_id": pid })
+                                        } else {
+                                            json!({ "channel_id": ch_id_r, "record_now": true })
+                                        },
+                                        "DVR scheduled",
+                                        "Schedule failed",
+                                        true,
+                                        None,
+                                        None,
+                                    );
+                                }),
+                            ),
+                            k::btn(
+                                "btn xs ghost",
+                                "Close",
+                                Box::new(move || selected_prog.set(None)),
+                            ),
+                        ],
                     ),
                 ],
             )];
@@ -2984,6 +3267,9 @@ fn live_tv_guide(app: AppState) -> AnyView {
                 );
             }
             let cid_save = cid.clone();
+            let cid_w = cid.clone();
+            let cid_r = cid.clone();
+            let cname_w = edit_ch_name.get();
             k::div(
                 "stack",
                 vec![
@@ -2991,7 +3277,40 @@ fn live_tv_guide(app: AppState) -> AnyView {
                         "row",
                         vec![
                             lt::strong_v(lt::sens(edit_ch_name.get())),
-                            k::span("badge mono", cid),
+                            k::div(
+                                "flex wrap",
+                                vec![
+                                    k::btn(
+                                        "btn sm",
+                                        "Watch",
+                                        Box::new(move || {
+                                            watch_target.set(Some(json!({
+                                                "scope": "channel",
+                                                "id": cid_w,
+                                                "title": cname_w,
+                                            })));
+                                        }),
+                                    ),
+                                    k::btn(
+                                        "btn sm primary",
+                                        "Record 1h",
+                                        Box::new(move || {
+                                            run_api(
+                                                app,
+                                                "POST",
+                                                "/api/v1/livetv/dvr/recordings".into(),
+                                                json!({ "channel_id": cid_r, "record_now": true, "duration_mins": 60 }),
+                                                "DVR recording started",
+                                                "Record failed",
+                                                true,
+                                                None,
+                                                None,
+                                            );
+                                        }),
+                                    ),
+                                    k::span("badge mono", cid),
+                                ],
+                            ),
                         ],
                     ),
                     lt::two_col(
@@ -3228,6 +3547,7 @@ struct EndpointsState {
     src_private_ip: RwSignal<bool>,
     epg_name: RwSignal<String>,
     epg_kind: RwSignal<String>,
+    epg_source_id: RwSignal<String>,
     epg_url: RwSignal<String>,
     epg_private_ip: RwSignal<bool>,
     epg_matched_only: RwSignal<bool>,
@@ -3267,6 +3587,7 @@ impl EndpointsState {
             src_private_ip: hk::sig_bool(false),
             epg_name: hk::sig_str(""),
             epg_kind: hk::sig_str("xmltv_url"),
+            epg_source_id: hk::sig_str(""),
             epg_url: hk::sig_str(""),
             epg_private_ip: hk::sig_bool(false),
             epg_matched_only: hk::sig_bool(true),
@@ -3416,9 +3737,11 @@ fn live_tv_endpoints(app: AppState) -> AnyView {
         }),
     );
 
+    let onboard_card = endpoints_onboarding_card(app, ep);
     k::div(
         "stack",
         vec![
+            onboard_card,
             copy_cards_section,
             k::div("two-col", vec![providers_card, epg_sources_card]),
             k::div("two-col", vec![profiles_card, clients_card]),
@@ -3814,6 +4137,22 @@ fn endpoints_epg_sources_card(app: AppState, ep: EndpointsState) -> AnyView {
                         ],
                     ),
                 ),
+                k::show_if(
+                    Box::new(move || ep.epg_kind.get() == "xtream_epg"),
+                    Box::new(move || {
+                        lt::field(
+                            "Parent IPTV Provider",
+                            lt::select_aria(
+                                "",
+                                "",
+                                "Parent Provider",
+                                ep.epg_source_id,
+                                None,
+                                named_options(ep.sources, "Select Xtream provider...", usize::MAX),
+                            ),
+                        )
+                    }),
+                ),
                 lt::field(
                     "EPG URL (Write-Only)",
                     lt::input_ac(lt::Inp {
@@ -3853,13 +4192,16 @@ fn endpoints_epg_sources_card(app: AppState, ep: EndpointsState) -> AnyView {
                                     app.toast("warn", "Enter an EPG source name");
                                     return;
                                 }
+                                let ek = ep.epg_kind.get_untracked();
+                                let sid = ep.epg_source_id.get_untracked();
                                 run_api(
                                     app,
                                     "POST",
                                     "/api/v1/livetv/epg/sources".to_string(),
                                     json!({
                                         "name": n,
-                                        "kind": ep.epg_kind.get_untracked(),
+                                        "kind": ek,
+                                        "source_id": if sid.is_empty() { Value::Null } else { json!(sid) },
                                         "url": ep.epg_url.get_untracked().trim().to_string(),
                                         "ingest_matched_only": ep.epg_matched_only.get_untracked(),
                                         "allow_private_ip": ep.epg_private_ip.get_untracked(),
@@ -4381,4 +4723,1112 @@ fn endpoints_clients_card(app: AppState, ep: EndpointsState) -> AnyView {
             k::div("stack", rows)
         })),
     ])
+}
+
+// ---------------------------------------------------------------------------
+// Guided Provider Onboarding Wizard (Probe -> Category Picker -> 1-Click)
+// ---------------------------------------------------------------------------
+
+fn endpoints_onboarding_card(app: AppState, ep: EndpointsState) -> AnyView {
+    let ob_kind = hk::sig_str("xtream");
+    let ob_name = hk::sig_str("IPTV Provider");
+    let ob_url = hk::sig_str("");
+    let ob_user = hk::sig_str("");
+    let ob_pass = hk::sig_str("");
+    let ob_priv = hk::sig_bool(false);
+    let ob_busy = hk::sig_bool(false);
+    let ob_probe = hk::sig_null();
+    let ob_filter = hk::sig_str("");
+    let ob_selected = RwSignal::new(BTreeSet::<String>::new());
+    let ob_hide_adult = hk::sig_bool(true);
+    let ob_sync_vod = hk::sig_bool(true);
+    let ob_done = hk::sig_null();
+
+    let probe_btn = lt::btn_d(
+        "btn sm",
+        "Probe Provider".to_string(),
+        Box::new(move || ob_busy.get()),
+        Box::new(move || {
+            let k = ob_kind.get_untracked();
+            let u = ob_url.get_untracked().trim().to_string();
+            if u.is_empty() {
+                app.toast("warn", "Enter provider URL first");
+                return;
+            }
+            ob_busy.set(true);
+            ob_done.set(Value::Null);
+            let mut payload = json!({
+                "kind": k,
+                "url": u,
+                "allow_private_ip": ob_priv.get_untracked(),
+            });
+            if k == "xtream" {
+                payload["server_url"] = json!(u);
+                payload["username"] = json!(ob_user.get_untracked().trim().to_string());
+                payload["password"] = json!(ob_pass.get_untracked().trim().to_string());
+            }
+            run_api(
+                app,
+                "POST",
+                "/api/v1/livetv/sources/probe".into(),
+                payload,
+                "Provider probed",
+                "Probe failed",
+                false,
+                Some(Box::new(move |v| {
+                    let tot = i_field(&v, &["total_live_streams"]);
+                    let mut initial = BTreeSet::new();
+                    if tot > 0 && tot <= 480 {
+                        for c in arr_field(&v, &["live_categories"]) {
+                            if !b_field(c, &["is_adult"]) {
+                                let nm = s_field(c, &["name"]).to_string();
+                                if !nm.is_empty() {
+                                    initial.insert(nm);
+                                }
+                            }
+                        }
+                    }
+                    ob_selected.set(initial);
+                    ob_probe.set(v);
+                })),
+                Some(Box::new(move || ob_busy.set(false))),
+            );
+        }),
+    );
+
+    lt::card(vec![
+        sk::card_head(
+            "Provider Setup Wizard (Plex <= 480 & IPTV VOD)",
+            "Probe any Xtream Codes or M3U/M3U8 source, curate categories for Plex Live TV, and stream VOD",
+            vec![probe_btn],
+        ),
+        k::div(
+            "subbox stack",
+            vec![
+                lt::two_col(
+                    k::select(
+                        "Kind",
+                        ob_kind,
+                        &[("xtream", "Xtream Codes"), ("m3u", "M3U / M3U8 URL")],
+                    ),
+                    lt::field("Display Name", lt::text_inp("", "e.g. Main IPTV", ob_name)),
+                ),
+                lt::field(
+                    "Server / Playlist URL",
+                    lt::input_ac(lt::Inp {
+                        ty: "url",
+                        cls: "",
+                        style: "",
+                        ph: "https://provider.example/",
+                        ac: "off",
+                        min: "",
+                        step: "",
+                        sig: ob_url,
+                        on_extra: None,
+                    }),
+                ),
+                k::show_if(
+                    Box::new(move || ob_kind.get() == "xtream"),
+                    Box::new(move || {
+                        lt::two_col(
+                            lt::field("Username", lt::text_inp("", "XC username", ob_user)),
+                            lt::field(
+                                "Password",
+                                lt::input_ac(lt::Inp {
+                                    ty: "password",
+                                    cls: "",
+                                    style: "",
+                                    ph: "Write-only to Vault",
+                                    ac: "new-password",
+                                    min: "",
+                                    step: "",
+                                    sig: ob_pass,
+                                    on_extra: None,
+                                }),
+                            ),
+                        )
+                    }),
+                ),
+                k::div(
+                    "row",
+                    vec![
+                        k::check("Allow LAN IP", ob_priv),
+                        k::check("Hide Adult Groups", ob_hide_adult),
+                        k::check("Background VOD/Series Sync", ob_sync_vod),
+                    ],
+                ),
+            ],
+        ),
+        k::dyn_v(Box::new(move || {
+            let p = ob_probe.get();
+            if p.is_null() {
+                return sk::empty();
+            }
+            let cats = arr_field(&p, &["live_categories"]).to_vec();
+            let tot_live = i_field(&p, &["total_live_streams"]);
+            let max_conns = p
+                .get("account")
+                .map(|a| i_field(a, &["upstream_max_conns"]))
+                .unwrap_or(0);
+            let exp = p
+                .get("account")
+                .map(|a| i_field(a, &["expires_at"]))
+                .unwrap_or(0);
+            let sel = ob_selected.get();
+            let hide_a = ob_hide_adult.get();
+            let q = ob_filter.get().trim().to_ascii_lowercase();
+
+            let mut est_ch = 0i64;
+            for c in &cats {
+                if sel.contains(s_field(c, &["name"])) {
+                    est_ch += i_field(c, &["count"]);
+                }
+            }
+            let tone = if est_ch == 0 {
+                "info"
+            } else if est_ch <= 480 {
+                "ok"
+            } else {
+                "warn"
+            };
+
+            let mut cat_checks = Vec::new();
+            for c in cats.into_iter() {
+                if hide_a && b_field(&c, &["is_adult"]) {
+                    continue;
+                }
+                let cname = s_field(&c, &["name"]).to_string();
+                if !q.is_empty() && !cname.to_ascii_lowercase().contains(&q) {
+                    continue;
+                }
+                if cat_checks.len() >= 100 {
+                    break;
+                }
+                let cnt = i_field(&c, &["count"]);
+                let cname_chk = cname.clone();
+                let cname_set = cname.clone();
+                let lbl = crate::api::sbuf!(cname, " (", cnt, ")");
+                cat_checks.push(k::div(
+                    "check-row",
+                    vec![
+                        lt::checkbox_only(
+                            Box::new(move || ob_selected.get().contains(&cname_chk)),
+                            Box::new(move |on| {
+                                ob_selected.update(|s| {
+                                    if on {
+                                        s.insert(cname_set.clone());
+                                    } else {
+                                        s.remove(&cname_set);
+                                    }
+                                });
+                            }),
+                        ),
+                        k::span("trunc", lbl),
+                    ],
+                ));
+            }
+
+            let meta_row = k::div(
+                "row",
+                vec![
+                    k::div(
+                        "flex wrap",
+                        vec![
+                            sk::status_badge(
+                                "info",
+                                crate::api::sbuf!(tot_live, " total ch · max ", max_conns.max(1), " conns"),
+                            ),
+                            if exp > 0 {
+                                k::span("badge", crate::api::fmt_pre("Exp ", &(fmt_epoch_date(exp))))
+                            } else {
+                                sk::empty()
+                            },
+                            sk::status_badge(
+                                tone,
+                                crate::api::sbuf!("Plex Lineup: ", est_ch, " / 480"),
+                            ),
+                        ],
+                    ),
+                    k::div(
+                        "flex wrap",
+                        vec![
+                            k::btn(
+                                "btn xs",
+                                "Clear",
+                                Box::new(move || ob_selected.set(BTreeSet::new())),
+                            ),
+                            lt::btn_d(
+                                "btn sm primary",
+                                "Import & Configure".to_string(),
+                                Box::new(move || ob_busy.get()),
+                                Box::new(move || {
+                                    ob_busy.set(true);
+                                    let k = ob_kind.get_untracked();
+                                    let u = ob_url.get_untracked().trim().to_string();
+                                    let nm = ob_name.get_untracked().trim().to_string();
+                                    let sel_vec: Vec<Value> = ob_selected
+                                        .get_untracked()
+                                        .into_iter()
+                                        .map(Value::String)
+                                        .collect();
+                                    let svod = ob_sync_vod.get_untracked();
+                                    let inc_adult = !ob_hide_adult.get_untracked();
+                                    run_api(
+                                        app,
+                                        "POST",
+                                        "/api/v1/livetv/sources/onboard".into(),
+                                        json!({
+                                            "name": if nm.is_empty() { "IPTV Provider".into() } else { nm },
+                                            "kind": k,
+                                            "url": u,
+                                            "server_url": u,
+                                            "username": ob_user.get_untracked().trim().to_string(),
+                                            "password": ob_pass.get_untracked().trim().to_string(),
+                                            "allow_private_ip": ob_priv.get_untracked(),
+                                            "selected_live_categories": sel_vec,
+                                            "create_plex_profile": true,
+                                            "max_channels_cap": 480,
+                                            "include_adult": inc_adult,
+                                            "auto_create_epg": true,
+                                            "sync_epg_now": true,
+                                            "sync_vod": svod,
+                                            "sync_series": svod,
+                                        }),
+                                        "Provider imported & Plex lineup ready",
+                                        "Onboarding failed",
+                                        true,
+                                        Some(Box::new(move |v| {
+                                            if let Some(cl) = v.get("client") {
+                                                let tok = s_field(cl, &["token_once"]).to_string();
+                                                if !tok.is_empty() {
+                                                    ep.revealed_secret.set(Some(json!({
+                                                        "token": tok,
+                                                        "xc_username": s_field(cl, &["xc_username"]),
+                                                        "xc_password": s_field(cl, &["xc_password_once"]),
+                                                    })));
+                                                }
+                                            }
+                                            ob_done.set(v);
+                                        })),
+                                        Some(Box::new(move || ob_busy.set(false))),
+                                    );
+                                }),
+                            ),
+                        ],
+                    ),
+                ],
+            );
+
+            k::div(
+                "subbox stack",
+                vec![
+                    meta_row,
+                    lt::text_inp("input-sm", "Filter categories (shows top 100 matches)...", ob_filter),
+                    k::div("stack", cat_checks),
+                ],
+            )
+        })),
+        k::dyn_v(Box::new(move || {
+            let done = ob_done.get();
+            if done.is_null() {
+                return sk::empty();
+            }
+            let cur = i_field(&done, &["channels_curated"]);
+            let tok = done
+                .get("client")
+                .map(|c| s_field(c, &["token_once"]).to_string())
+                .unwrap_or_default();
+            let base = current_origin();
+            let hdhr_u = if tok.is_empty() {
+                crate::api::fmt_pre(&base, "/hdhr")
+            } else {
+                crate::api::sbuf!(base, "/hdhr/", tok)
+            };
+            let xmltv_u = if tok.is_empty() {
+                crate::api::fmt_pre(&base, "/livetv/epg.xml")
+            } else {
+                crate::api::sbuf!(base, "/livetv/epg/", tok, ".xml")
+            };
+            let h_copy = hdhr_u.clone();
+            let x_copy = xmltv_u.clone();
+            k::div(
+                "banner ok stack",
+                vec![
+                    k::strong(crate::api::sbuf!("Ready for Plex: ", cur, " curated channels")),
+                    k::div(
+                        "row",
+                        vec![
+                            k::span("mono trunc", crate::api::fmt_pre("HDHR: ", &hdhr_u)),
+                            k::btn(
+                                "btn xs primary",
+                                "Copy HDHR",
+                                Box::new(move || copy_to_clipboard(app, &h_copy, "HDHR URL copied")),
+                            ),
+                        ],
+                    ),
+                    k::div(
+                        "row",
+                        vec![
+                            k::span("mono trunc", crate::api::fmt_pre("XMLTV: ", &xmltv_u)),
+                            k::btn(
+                                "btn xs primary",
+                                "Copy XMLTV",
+                                Box::new(move || copy_to_clipboard(app, &x_copy, "XMLTV URL copied")),
+                            ),
+                        ],
+                    ),
+                ],
+            )
+        })),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Sub-View 5: Native Monarr DVR (Recordings & Recurring EPG Rules)
+// ---------------------------------------------------------------------------
+
+fn live_tv_dvr(app: AppState) -> AnyView {
+    let recordings = hk::sig_vals();
+    let rules = hk::sig_vals();
+    let channels = hk::sig_vals();
+
+    let rec_ch = hk::sig_str("");
+    let rec_title = hk::sig_str("");
+    let rec_mins = hk::sig_str("60");
+
+    let r_name = hk::sig_str("");
+    let r_regex = hk::sig_str("");
+    let r_ch = hk::sig_str("");
+    let r_cat = hk::sig_str("");
+    let r_kind = hk::sig_str("tv");
+
+    Effect::new(move |_| {
+        let _tick = app.refresh_tick.get();
+        fetch_list(
+            "/api/v1/livetv/dvr/recordings".into(),
+            &["items"],
+            recordings,
+        );
+        fetch_list("/api/v1/livetv/dvr/rules".into(), &["items"], rules);
+        fetch_list(
+            "/api/v1/livetv/channels/page?limit=250&offset=0&enabled_only=true".into(),
+            &["channels", "items"],
+            channels,
+        );
+    });
+
+    let rec_card = lt::card(vec![
+        sk::card_head(
+            "Native DVR Recordings",
+            "Captures MPEG-TS from StreamHub, preempts non-DVR live slots if full, and remuxes into your Plex library",
+            vec![],
+        ),
+        k::div(
+            "subbox stack",
+            vec![
+                lt::two_col(
+                    lt::field(
+                        "Channel",
+                        lt::select_aria(
+                            "",
+                            "",
+                            "Select channel",
+                            rec_ch,
+                            None,
+                            named_options(channels, "Select channel...", usize::MAX),
+                        ),
+                    ),
+                    lt::field("Title (Optional)", lt::text_inp("", "e.g. Evening News", rec_title)),
+                ),
+                k::div(
+                    "row",
+                    vec![
+                        lt::field(
+                            "Duration (mins)",
+                            lt::num_inp("", "", "60", "1", "1", rec_mins),
+                        ),
+                        k::btn(
+                            "btn sm primary",
+                            "Record Now",
+                            Box::new(move || {
+                                let cid = rec_ch.get_untracked();
+                                if cid.is_empty() {
+                                    app.toast("warn", "Select a channel first");
+                                    return;
+                                }
+                                let t = rec_title.get_untracked().trim().to_string();
+                                let mins = rec_mins.get_untracked().parse::<i64>().unwrap_or(60).clamp(1, 720);
+                                run_api(
+                                    app,
+                                    "POST",
+                                    "/api/v1/livetv/dvr/recordings".into(),
+                                    json!({
+                                        "channel_id": cid,
+                                        "title": if t.is_empty() { Value::Null } else { json!(t) },
+                                        "record_now": true,
+                                        "duration_mins": mins,
+                                    }),
+                                    "DVR capture started",
+                                    "Record failed",
+                                    true,
+                                    Some(Box::new(move |_| rec_title.set(String::new()))),
+                                    None,
+                                );
+                            }),
+                        ),
+                    ],
+                ),
+            ],
+        ),
+        k::dyn_v(Box::new(move || {
+            let list = recordings.get();
+            if list.is_empty() {
+                return sk::empty_state(
+                    "No DVR recordings",
+                    "Start an instant recording above or click Record on any show in the EPG Guide.",
+                );
+            }
+            let rows: Vec<AnyView> = list
+                .into_iter()
+                .map(|r| {
+                    let id = s_field(&r, &["id"]).to_string();
+                    let id_stop = id.clone();
+                    let id_del = id;
+                    let title = s_field(&r, &["title"]).to_string();
+                    let t_del = title.clone();
+                    let ch_name = s_field(&r, &["channel_name"]).to_string();
+                    let st = s_field(&r, &["status"]).to_string();
+                    let bytes = i_field(&r, &["bytes_written"]).max(0) as u64;
+                    let start = i_field(&r, &["start_utc"]);
+                    let outp = s_field(&r, &["output_path"]).to_string();
+                    let tone = match st.as_str() {
+                        "completed" => "ok",
+                        "recording" | "remuxing" => "accent",
+                        "failed" | "cancelled" => "danger",
+                        _ => "info",
+                    };
+                    let mut btns = Vec::new();
+                    if matches!(st.as_str(), "scheduled" | "recording") {
+                        btns.push(k::btn(
+                            "btn xs",
+                            "Stop",
+                            Box::new(move || {
+                                run_api(
+                                    app,
+                                    "POST",
+                                    crate::api::sbuf!("/api/v1/livetv/dvr/recordings/", url_encode(&id_stop), "/stop"),
+                                    json!({}),
+                                    "Recording stopped",
+                                    "Stop failed",
+                                    true,
+                                    None,
+                                    None,
+                                );
+                            }),
+                        ));
+                    }
+                    btns.push(k::btn(
+                        "btn xs danger",
+                        "Delete",
+                        Box::new(move || {
+                            ask_danger(
+                                app,
+                                "Delete DVR Recording",
+                                t_del.clone(),
+                                "Removes database record and remuxed file if present.".into(),
+                                "Delete",
+                                crate::api::sbuf!("/api/v1/livetv/dvr/recordings/", url_encode(&id_del), "?delete_file=true"),
+                                "DELETE",
+                                json!({}),
+                                "DVR recording deleted",
+                            );
+                        }),
+                    ));
+                    k::div(
+                        "row subbox",
+                        vec![
+                            sk::el_s(
+                                "",
+                                "min-width:0;",
+                                vec![
+                                    k::div(
+                                        "flex wrap",
+                                        vec![
+                                            lt::strong_v(lt::sens(title)),
+                                            sk::status_badge(tone, st),
+                                            k::span("badge", ch_name),
+                                            k::span("badge mono", fmt_bytes(bytes)),
+                                        ],
+                                    ),
+                                    k::div_text(
+                                        "field-hint mono trunc",
+                                        if outp.is_empty() {
+                                            crate::api::sbuf!(fmt_epoch_date(start), " ", fmt_epoch_hm(start))
+                                        } else {
+                                            outp
+                                        },
+                                    ),
+                                ],
+                            ),
+                            k::div("flex wrap", btns),
+                        ],
+                    )
+                })
+                .collect();
+            k::div("stack", rows)
+        })),
+    ]);
+
+    let rules_card = lt::card(vec![
+        sk::card_head(
+            "Recurring EPG Recording Rules",
+            "Auto-schedules upcoming EPG programmes matching regex rules",
+            vec![],
+        ),
+        k::div(
+            "subbox stack",
+            vec![
+                lt::two_col(
+                    lt::field("Rule Name", lt::text_inp("", "e.g. Formula 1", r_name)),
+                    lt::field("Title Regex", lt::text_inp("mono", "(Formula 1|F1).*Race", r_regex)),
+                ),
+                lt::two_col(
+                    lt::field(
+                        "Channel (Optional)",
+                        lt::select_aria(
+                            "",
+                            "",
+                            "Filter channel",
+                            r_ch,
+                            None,
+                            named_options(channels, "Any channel", usize::MAX),
+                        ),
+                    ),
+                    k::select(
+                        "Library Target",
+                        r_kind,
+                        &[("tv", "TV Library"), ("movie", "Movies"), ("other", "Other")],
+                    ),
+                ),
+                k::div(
+                    "row",
+                    vec![
+                        lt::field("Category (Optional)", lt::text_inp("", "Sports", r_cat)),
+                        k::btn(
+                            "btn sm primary",
+                            "Save Rule",
+                            Box::new(move || {
+                                let nm = r_name.get_untracked().trim().to_string();
+                                let rx = r_regex.get_untracked().trim().to_string();
+                                if nm.is_empty() || rx.is_empty() {
+                                    app.toast("warn", "Enter rule name and title regex");
+                                    return;
+                                }
+                                let ch = r_ch.get_untracked();
+                                let cat = r_cat.get_untracked().trim().to_string();
+                                run_api(
+                                    app,
+                                    "POST",
+                                    "/api/v1/livetv/dvr/rules".into(),
+                                    json!({
+                                        "name": nm,
+                                        "title_regex": rx,
+                                        "channel_id": if ch.is_empty() { Value::Null } else { json!(ch) },
+                                        "category_filter": if cat.is_empty() { Value::Null } else { json!(cat) },
+                                        "target_kind": r_kind.get_untracked(),
+                                        "enabled": true,
+                                    }),
+                                    "DVR rule saved",
+                                    "Save failed",
+                                    true,
+                                    Some(Box::new(move |_| {
+                                        r_name.set(String::new());
+                                        r_regex.set(String::new());
+                                    })),
+                                    None,
+                                );
+                            }),
+                        ),
+                    ],
+                ),
+            ],
+        ),
+        k::dyn_v(Box::new(move || {
+            let rows: Vec<AnyView> = rules
+                .get()
+                .into_iter()
+                .map(|rl| {
+                    let id = s_field(&rl, &["id"]).to_string();
+                    let nm = s_field(&rl, &["name"]).to_string();
+                    let rx = s_field(&rl, &["title_regex"]).to_string();
+                    k::div(
+                        "row subbox",
+                        vec![
+                            k::div(
+                                "flex wrap",
+                                vec![k::strong(nm), k::span("badge mono", rx)],
+                            ),
+                            k::btn(
+                                "btn xs danger",
+                                "Delete",
+                                Box::new(move || {
+                                    run_api(
+                                        app,
+                                        "DELETE",
+                                        crate::api::fmt_pre("/api/v1/livetv/dvr/rules/", &(url_encode(&id))),
+                                        Value::Null,
+                                        "Rule deleted",
+                                        "Delete failed",
+                                        true,
+                                        None,
+                                        None,
+                                    );
+                                }),
+                            ),
+                        ],
+                    )
+                })
+                .collect();
+            k::div("stack", rows)
+        })),
+    ]);
+
+    k::div("stack", vec![rec_card, rules_card])
+}
+
+// ---------------------------------------------------------------------------
+// Sub-View 6: On-Demand VOD & Series Explorer + Server Download Queue
+// ---------------------------------------------------------------------------
+
+fn live_tv_vod(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyView {
+    let kind = hk::sig_str("movie");
+    let cat = hk::sig_str("");
+    let search = hk::sig_str("");
+    let offset = RwSignal::new(0usize);
+    let total = RwSignal::new(0usize);
+    let cats = hk::sig_vals();
+    let items = hk::sig_vals();
+    let downloads = hk::sig_vals();
+    let ep_modal = RwSignal::new(Option::<Value>::None);
+
+    Effect::new(move |_| {
+        let _tick = app.refresh_tick.get();
+        let k_str = kind.get();
+        let c_str = cat.get();
+        let q_str = search.get();
+        let off = offset.get();
+        fetch_list(
+            crate::api::fmt_pre("/api/v1/livetv/vod/categories?vod_kind=", &(url_encode(&k_str))),
+            &["items"],
+            cats,
+        );
+        let mut url = crate::api::sbuf!(
+            "/api/v1/livetv/vod/mappings?vod_kind=",
+            url_encode(&k_str),
+            "&limit=60&offset=",
+            off
+        );
+        if !c_str.is_empty() {
+            url.push_str(&crate::api::fmt_pre("&category_name=", &(url_encode(&c_str))));
+        }
+        if !q_str.trim().is_empty() {
+            url.push_str(&crate::api::fmt_pre("&search=", &(url_encode(q_str.trim()))));
+        }
+        fetch_json(
+            url,
+            Box::new(move |v| {
+                total.set(i_field(&v, &["total"]).max(0) as usize);
+                items.set(arr_field(&v, &["items"]).to_vec());
+            }),
+            None,
+        );
+        fetch_list("/api/v1/livetv/vod/downloads".into(), &["items"], downloads);
+    });
+
+    let toolbar = k::div(
+        "toolbar",
+        vec![
+            k::div(
+                "toolbar-group",
+                vec![
+                    k::div(
+                        "segmented",
+                        vec![
+                            lt::seg_tab(
+                                Box::new(move || kind.get() == "movie"),
+                                "Movies",
+                                Box::new(move || {
+                                    kind.set("movie".into());
+                                    cat.set(String::new());
+                                    offset.set(0);
+                                }),
+                            ),
+                            lt::seg_tab(
+                                Box::new(move || kind.get() == "series"),
+                                "Series",
+                                Box::new(move || {
+                                    kind.set("series".into());
+                                    cat.set(String::new());
+                                    offset.set(0);
+                                }),
+                            ),
+                        ],
+                    ),
+                    lt::select_aria(
+                        "input-sm",
+                        "",
+                        "VOD Category",
+                        cat,
+                        Some(Box::new(move || offset.set(0))),
+                        Box::new(move || {
+                            let mut opts = vec![(String::new(), "All Categories".to_string())];
+                            for c in cats.get() {
+                                let nm = s_field(&c, &["category_name"]).to_string();
+                                let cnt = i_field(&c, &["item_count"]);
+                                if !nm.is_empty() {
+                                    opts.push((nm.clone(), crate::api::sbuf!(nm, " (", cnt, ")")));
+                                }
+                            }
+                            opts
+                        }),
+                    ),
+                    lt::input_ac(lt::Inp {
+                        ty: "search",
+                        cls: "input-sm",
+                        style: "",
+                        ph: "Search VOD / Series...",
+                        ac: "",
+                        min: "",
+                        step: "",
+                        sig: search,
+                        on_extra: Some(Box::new(move || offset.set(0))),
+                    }),
+                ],
+            ),
+            k::div(
+                "toolbar-group",
+                vec![
+                    k::dyn_v(Box::new(move || {
+                        k::span("badge mono", crate::api::fmt_suf(&(total.get()), " items"))
+                    })),
+                    k::btn(
+                        "btn xs",
+                        "Prev",
+                        Box::new(move || offset.update(|o| *o = o.saturating_sub(60))),
+                    ),
+                    k::btn(
+                        "btn xs",
+                        "Next",
+                        Box::new(move || {
+                            let nxt = offset.get_untracked() + 60;
+                            if nxt < total.get_untracked() {
+                                offset.set(nxt);
+                            }
+                        }),
+                    ),
+                ],
+            ),
+        ],
+    );
+
+    let catalog_card = lt::card(vec![
+        sk::card_head(
+            "VOD & Series Explorer",
+            "Stream instant fMP4, save directly to browser, or queue downloads to your media folders",
+            vec![],
+        ),
+        toolbar,
+        k::dyn_v(Box::new(move || {
+            let list = items.get();
+            if list.is_empty() {
+                return sk::empty_state(
+                    "No cataloged VOD items match filter",
+                    "Enable VOD/Series sync in Sources & Endpoints or adjust filters.",
+                );
+            }
+            let rows: Vec<AnyView> = list
+                .into_iter()
+                .map(|it| {
+                    let id = s_field(&it, &["id"]).to_string();
+                    let title = s_field(&it, &["title"]).to_string();
+                    let vk = s_field(&it, &["vod_kind"]).to_string();
+                    let cat_n = s_field(&it, &["category_name"]).to_string();
+                    let ext = s_field(&it, &["container_ext"]).to_string();
+                    let yr = i_field(&it, &["year"]);
+                    let mut badges = vec![lt::strong_v(lt::sens(title.clone()))];
+                    if yr > 0 {
+                        badges.push(k::span("badge mono", yr.to_string()));
+                    }
+                    if !cat_n.is_empty() {
+                        badges.push(k::span("badge", cat_n));
+                    }
+                    if !ext.is_empty() {
+                        badges.push(k::span("badge mono", ext));
+                    }
+                    let actions = if vk == "series" {
+                        let id_ep = id;
+                        vec![k::btn(
+                            "btn xs primary",
+                            "Episodes",
+                            Box::new(move || {
+                                let eid = id_ep.clone();
+                                spawn_local(async move {
+                                    match api_get(&crate::api::sbuf!(
+                                        "/api/v1/livetv/vod/",
+                                        url_encode(&eid),
+                                        "/episodes"
+                                    ))
+                                    .await
+                                    {
+                                        Ok(v) => ep_modal.set(Some(v)),
+                                        Err(e) => app.toast("danger", crate::api::fmt_pre("Episodes error: ", &e)),
+                                    }
+                                });
+                            }),
+                        )]
+                    } else {
+                        let id_w = id.clone();
+                        let t_w = title.clone();
+                        let id_dl = id.clone();
+                        let id_q = id;
+                        vec![
+                            k::btn(
+                                "btn xs",
+                                "Watch",
+                                Box::new(move || {
+                                    watch_target.set(Some(json!({
+                                        "scope": "vod",
+                                        "id": id_w,
+                                        "title": t_w,
+                                    })));
+                                }),
+                            ),
+                            k::btn(
+                                "btn xs",
+                                "Save File",
+                                Box::new(move || trigger_vod_download(app, id_dl.clone(), String::new())),
+                            ),
+                            k::btn(
+                                "btn xs primary",
+                                "To Server",
+                                Box::new(move || {
+                                    run_api(
+                                        app,
+                                        "POST",
+                                        "/api/v1/livetv/vod/downloads".into(),
+                                        json!({ "vod_id": id_q }),
+                                        "Queued server download",
+                                        "Queue failed",
+                                        true,
+                                        None,
+                                        None,
+                                    );
+                                }),
+                            ),
+                        ]
+                    };
+                    k::div(
+                        "row subbox",
+                        vec![
+                            k::div("flex wrap", badges),
+                            k::div("flex wrap", actions),
+                        ],
+                    )
+                })
+                .collect();
+            k::div("stack", rows)
+        })),
+    ]);
+
+    let queue_card = lt::card(vec![
+        sk::card_head(
+            "Server VOD Download Queue",
+            "Sequential per-provider background downloads with Plex auto-scan on completion",
+            vec![],
+        ),
+        k::dyn_v(Box::new(move || {
+            let dls = downloads.get();
+            if dls.is_empty() {
+                return k::div_text("field-hint", "No server VOD downloads queued.".into());
+            }
+            let rows: Vec<AnyView> = dls
+                .into_iter()
+                .map(|d| {
+                    let id = s_field(&d, &["id"]).to_string();
+                    let id_c = id.clone();
+                    let id_d = id;
+                    let title = s_field(&d, &["title"]).to_string();
+                    let st = s_field(&d, &["status"]).to_string();
+                    let b_down = i_field(&d, &["bytes_downloaded"]).max(0) as u64;
+                    let b_tot = i_field(&d, &["total_bytes"]).max(0) as u64;
+                    let tone = match st.as_str() {
+                        "completed" => "ok",
+                        "downloading" => "accent",
+                        "failed" | "cancelled" => "danger",
+                        _ => "info",
+                    };
+                    let mut btns = Vec::new();
+                    if matches!(st.as_str(), "queued" | "downloading") {
+                        btns.push(k::btn(
+                            "btn xs",
+                            "Cancel",
+                            Box::new(move || {
+                                run_api(
+                                    app,
+                                    "POST",
+                                    crate::api::sbuf!("/api/v1/livetv/vod/downloads/", url_encode(&id_c), "/cancel"),
+                                    json!({}),
+                                    "Download cancelled",
+                                    "Cancel failed",
+                                    true,
+                                    None,
+                                    None,
+                                );
+                            }),
+                        ));
+                    }
+                    btns.push(k::btn(
+                        "btn xs danger",
+                        "Delete",
+                        Box::new(move || {
+                            run_api(
+                                app,
+                                "DELETE",
+                                crate::api::sbuf!("/api/v1/livetv/vod/downloads/", url_encode(&id_d), "?delete_file=true"),
+                                Value::Null,
+                                "Queue entry removed",
+                                "Delete failed",
+                                true,
+                                None,
+                                None,
+                            );
+                        }),
+                    ));
+                    k::div(
+                        "row subbox",
+                        vec![
+                            k::div(
+                                "flex wrap",
+                                vec![
+                                    lt::strong_v(lt::sens(title)),
+                                    sk::status_badge(tone, st),
+                                    k::span(
+                                        "badge mono",
+                                        if b_tot > 0 {
+                                            crate::api::sbuf!(fmt_bytes(b_down), " / ", fmt_bytes(b_tot))
+                                        } else {
+                                            fmt_bytes(b_down)
+                                        },
+                                    ),
+                                ],
+                            ),
+                            k::div("flex wrap", btns),
+                        ],
+                    )
+                })
+                .collect();
+            k::div("stack", rows)
+        })),
+    ]);
+
+    let episodes_dialog = k::show_if(
+        Box::new(move || ep_modal.get().is_some()),
+        Box::new(move || {
+            let Some(data) = ep_modal.get() else {
+                return sk::empty();
+            };
+            let vod = data.get("vod").cloned().unwrap_or(Value::Null);
+            let vid = s_field(&vod, &["id"]).to_string();
+            let vtitle = s_field(&vod, &["title"]).to_string();
+            let mut ep_rows: Vec<AnyView> = Vec::new();
+            if let Some(obj) = data.get("episodes").and_then(Value::as_object) {
+                for (skey, sarr) in obj {
+                    for ep in sarr.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                        let eid = s_field(ep, &["id"]).to_string();
+                        if eid.is_empty() {
+                            continue;
+                        }
+                        let ep_n = i_field(ep, &["episode_num"]);
+                        let s_n = skey.parse::<i64>().unwrap_or_else(|_| i_field(ep, &["season"]));
+                        let etitle = s_field(ep, &["title"]).to_string();
+                        let label = crate::api::sbuf!("S", s_n, "E", ep_n, " · ", etitle);
+                        let vid_w = vid.clone();
+                        let eid_w = eid.clone();
+                        let t_w = label.clone();
+                        let vid_dl = vid.clone();
+                        let eid_dl = eid.clone();
+                        let vid_q = vid.clone();
+                        let eid_q = eid;
+                        let et_q = etitle;
+                        ep_rows.push(k::div(
+                            "row subbox",
+                            vec![
+                                lt::strong_v(lt::sens(label)),
+                                k::div(
+                                    "flex wrap",
+                                    vec![
+                                        k::btn(
+                                            "btn xs",
+                                            "Watch",
+                                            Box::new(move || {
+                                                watch_target.set(Some(json!({
+                                                    "scope": "vod",
+                                                    "id": vid_w,
+                                                    "episode_id": eid_w,
+                                                    "title": t_w,
+                                                })));
+                                            }),
+                                        ),
+                                        k::btn(
+                                            "btn xs",
+                                            "Save File",
+                                            Box::new(move || trigger_vod_download(app, vid_dl.clone(), eid_dl.clone())),
+                                        ),
+                                        k::btn(
+                                            "btn xs primary",
+                                            "Queue",
+                                            Box::new(move || {
+                                                run_api(
+                                                    app,
+                                                    "POST",
+                                                    "/api/v1/livetv/vod/downloads".into(),
+                                                    json!({
+                                                        "vod_id": vid_q,
+                                                        "episode_id": eid_q,
+                                                        "season_num": s_n,
+                                                        "episode_num": ep_n,
+                                                        "title": et_q,
+                                                    }),
+                                                    "Episode queued",
+                                                    "Queue failed",
+                                                    true,
+                                                    None,
+                                                    None,
+                                                );
+                                            }),
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        ));
+                    }
+                }
+            }
+            if ep_rows.is_empty() {
+                ep_rows.push(k::div_text("field-hint", "No episodes returned by provider.".into()));
+            }
+            lt::dialog_modal(
+                ep_modal,
+                crate::api::fmt_suf(&(vtitle), " · Episodes"),
+                ep_rows,
+                vec![k::btn(
+                    "btn sm ghost",
+                    "Close",
+                    Box::new(move || ep_modal.set(None)),
+                )],
+            )
+        }),
+    );
+
+    k::div("stack", vec![catalog_card, queue_card, episodes_dialog])
 }

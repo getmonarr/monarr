@@ -1,4 +1,5 @@
 pub mod m3u;
+pub mod onboarding;
 pub mod xtream;
 
 use monarr_core::{redact_url_secrets, EventBus, MonarrError, Result, SecretString, SecretVault};
@@ -71,6 +72,8 @@ pub struct SourceSyncSummary {
     pub account_expires_at: Option<i64>,
     pub upstream_max_conns: Option<i64>,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 /// Compute a stable deterministic stream row ID for `(source_id, stream_kind, external_id)` so
@@ -290,7 +293,7 @@ pub async fn sync_source_with_allowed_roots(
             )
             .await
         }
-        "xtream" => xtream::sync_xtream_source(db, vault, http, events, source).await,
+        "xtream" => xtream::sync_xtream_source(db, vault, http, events, data_dir, source).await,
         "custom" | "monarr_virtual" => {
             let now = std::time::Instant::now();
             db.update_livetv_source_sync_status(

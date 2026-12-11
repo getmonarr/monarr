@@ -359,6 +359,14 @@ hw_accel = "none"
 plex_dvr_reload_on_epg_sync = false
 # Additional explicit host directories permitted for local M3U/XMLTV file_path ingestion (beyond <data_dir>/imports):
 # allowed_local_roots = []
+# Native DVR & On-Demand IPTV VOD download settings:
+# dvr_output_dir = "./monarr-data/media/LiveTV-DVR"
+dvr_remux_format = "mkv"
+dvr_preempt_live_viewers = true
+dvr_default_pre_pad_mins = 2
+dvr_default_post_pad_mins = 5
+# vod_download_dir = ""
+vod_auto_plex_scan = true
 
 [arr.feeds]
 root_path = "./monarr-data/media/feeds"

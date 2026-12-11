@@ -270,6 +270,16 @@ pub fn cmd_palette() -> AnyView {
                     Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Guide)),
                 ),
                 (
+                    "Operations · Live TV DVR",
+                    "Scheduled Recordings, Rules & Live Preemption",
+                    Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dvr)),
+                ),
+                (
+                    "Operations · Live TV VOD & Series",
+                    "On-Demand Movies, Series Episodes, Play & Download",
+                    Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Vod)),
+                ),
+                (
                     "Operations · Live TV Sources & Client Endpoints",
                     "M3U/Xtream Vault, Profiles, Tokens & HDHR/XC Copy Cards",
                     Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints)),

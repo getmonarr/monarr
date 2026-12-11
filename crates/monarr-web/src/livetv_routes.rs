@@ -15,7 +15,7 @@ use axum::extract::{Extension, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -186,9 +186,58 @@ pub fn router() -> Router<WebAppState> {
             "/api/v1/livetv/telemetry/stream",
             get(api_livetv_telemetry_stream),
         )
-        // P2 VOD mappings & sync
+        // Onboarding, watch ticket, DVR, and VOD explorer / downloads
+        .route(
+            "/api/v1/livetv/sources/probe",
+            post(api_livetv_sources_probe),
+        )
+        .route(
+            "/api/v1/livetv/sources/onboard",
+            post(api_livetv_sources_onboard),
+        )
+        .route("/api/v1/livetv/watch-ticket", post(api_livetv_watch_ticket))
+        .route(
+            "/api/v1/livetv/dvr/recordings",
+            get(api_livetv_dvr_recordings_list).post(api_livetv_dvr_recordings_schedule),
+        )
+        .route(
+            "/api/v1/livetv/dvr/recordings/{id}/stop",
+            post(api_livetv_dvr_recordings_stop),
+        )
+        .route(
+            "/api/v1/livetv/dvr/recordings/{id}",
+            delete(api_livetv_dvr_recordings_delete),
+        )
+        .route(
+            "/api/v1/livetv/dvr/rules",
+            get(api_livetv_dvr_rules_list).post(api_livetv_dvr_rules_upsert),
+        )
+        .route(
+            "/api/v1/livetv/dvr/rules/{id}",
+            delete(api_livetv_dvr_rules_delete),
+        )
         .route("/api/v1/livetv/vod/mappings", get(api_livetv_vod_mappings))
+        .route(
+            "/api/v1/livetv/vod/categories",
+            get(api_livetv_vod_categories),
+        )
+        .route(
+            "/api/v1/livetv/vod/{id}/episodes",
+            get(api_livetv_vod_episodes),
+        )
         .route("/api/v1/livetv/vod/sync", post(api_livetv_vod_sync))
+        .route(
+            "/api/v1/livetv/vod/downloads",
+            get(api_livetv_vod_downloads_list).post(api_livetv_vod_downloads_queue),
+        )
+        .route(
+            "/api/v1/livetv/vod/downloads/{id}/cancel",
+            post(api_livetv_vod_downloads_cancel),
+        )
+        .route(
+            "/api/v1/livetv/vod/downloads/{id}",
+            delete(api_livetv_vod_downloads_delete),
+        )
 }
 
 fn inject_path_id(mut body: Value, id: String) -> std::result::Result<Value, Response> {
@@ -215,13 +264,18 @@ fn query_map_to_typed_json(params: BTreeMap<String, String>) -> Value {
             | "include_hidden_groups"
             | "enabled_only"
             | "include_stale"
-            | "dry_run" => match trimmed.to_ascii_lowercase().as_str() {
+            | "dry_run"
+            | "delete_file"
+            | "record_now"
+            | "background"
+            | "enabled" => match trimmed.to_ascii_lowercase().as_str() {
                 "true" | "1" | "yes" => Value::Bool(true),
                 "false" | "0" | "no" => Value::Bool(false),
                 _ => Value::String(v),
             },
             "limit" | "offset" | "start" | "stop" | "start_utc" | "stop_utc" | "now_utc"
-            | "hours" | "window_hours" => {
+            | "hours" | "window_hours" | "duration_mins" | "pre_pad_mins" | "post_pad_mins"
+            | "programme_id" | "season_num" | "episode_num" | "keep_latest_n" => {
                 if let Ok(n) = trimmed.parse::<i64>() {
                     Value::Number(n.into())
                 } else {
@@ -1083,4 +1137,233 @@ async fn api_livetv_vod_sync(
     };
     cache.invalidate_status().await;
     json_control_result(st.control.livetv_vod_sync(payload).await)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DeleteFileQuery {
+    #[serde(default)]
+    delete_file: bool,
+}
+
+async fn api_livetv_sources_probe(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.livetv_probe_source(payload).await)
+}
+
+async fn api_livetv_sources_onboard(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    cache.invalidate_status().await;
+    json_control_result(st.control.livetv_onboard_source(payload).await)
+}
+
+async fn api_livetv_watch_ticket(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let mut resp = json_control_result(st.control.livetv_mint_watch_ticket(payload).await);
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn api_livetv_dvr_recordings_list(
+    State(st): State<WebAppState>,
+    Query(params): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(
+        st.control
+            .livetv_dvr_list_recordings(query_map_to_typed_json(params))
+            .await,
+    )
+}
+
+async fn api_livetv_dvr_recordings_schedule(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.livetv_dvr_schedule_recording(payload).await)
+}
+
+async fn api_livetv_dvr_recordings_stop(
+    State(st): State<WebAppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.livetv_dvr_stop_recording(&id).await)
+}
+
+async fn api_livetv_dvr_recordings_delete(
+    State(st): State<WebAppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<DeleteFileQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(
+        st.control
+            .livetv_dvr_delete_recording(&id, q.delete_file)
+            .await,
+    )
+}
+
+async fn api_livetv_dvr_rules_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.livetv_dvr_list_rules().await)
+}
+
+async fn api_livetv_dvr_rules_upsert(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.livetv_dvr_upsert_rule(payload).await)
+}
+
+async fn api_livetv_dvr_rules_delete(
+    State(st): State<WebAppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.livetv_dvr_delete_rule(&id).await)
+}
+
+async fn api_livetv_vod_categories(
+    State(st): State<WebAppState>,
+    Query(params): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(
+        st.control
+            .livetv_vod_categories(query_map_to_typed_json(params))
+            .await,
+    )
+}
+
+async fn api_livetv_vod_episodes(
+    State(st): State<WebAppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.livetv_vod_series_info(&id).await)
+}
+
+async fn api_livetv_vod_downloads_list(
+    State(st): State<WebAppState>,
+    Query(params): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(
+        st.control
+            .livetv_vod_list_downloads(query_map_to_typed_json(params))
+            .await,
+    )
+}
+
+async fn api_livetv_vod_downloads_queue(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.livetv_vod_queue_download(payload).await)
+}
+
+async fn api_livetv_vod_downloads_cancel(
+    State(st): State<WebAppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.livetv_vod_cancel_download(&id).await)
+}
+
+async fn api_livetv_vod_downloads_delete(
+    State(st): State<WebAppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<DeleteFileQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(
+        st.control
+            .livetv_vod_delete_download(&id, q.delete_file)
+            .await,
+    )
 }

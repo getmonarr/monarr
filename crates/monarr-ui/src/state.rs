@@ -128,6 +128,8 @@ pub enum LiveTvSubTab {
     Dashboard,
     Studio,
     Guide,
+    Dvr,
+    Vod,
     Endpoints,
 }
 
@@ -185,6 +187,8 @@ impl Route {
                 OpsTab::LiveTv(LiveTvSubTab::Dashboard) => "/ops/livetv",
                 OpsTab::LiveTv(LiveTvSubTab::Studio) => "/ops/livetv/studio",
                 OpsTab::LiveTv(LiveTvSubTab::Guide) => "/ops/livetv/guide",
+                OpsTab::LiveTv(LiveTvSubTab::Dvr) => "/ops/livetv/dvr",
+                OpsTab::LiveTv(LiveTvSubTab::Vod) => "/ops/livetv/vod",
                 OpsTab::LiveTv(LiveTvSubTab::Endpoints) => "/ops/livetv/endpoints",
             }
             .to_string(),
@@ -275,6 +279,10 @@ impl Route {
             Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio))
         } else if p == "/ops/livetv/guide" {
             Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Guide))
+        } else if p == "/ops/livetv/dvr" {
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dvr))
+        } else if p == "/ops/livetv/vod" {
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Vod))
         } else if p == "/ops/livetv/endpoints" {
             Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints))
         } else if p == "/ops/livetv" || p.starts_with("/ops/livetv/") {
@@ -319,6 +327,8 @@ impl Route {
             Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)) => "Operations · Live TV Dashboard",
             Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio)) => "Operations · Live TV Studio",
             Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Guide)) => "Operations · Live TV EPG Guide",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dvr)) => "Operations · Live TV DVR",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Vod)) => "Operations · Live TV VOD & Series",
             Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints)) => {
                 "Operations · Live TV Sources & Endpoints"
             }

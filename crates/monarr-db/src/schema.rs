@@ -42,6 +42,7 @@ const MIGRATION_0031: &str = include_str!("../migrations/0031_livetv_dispatcharr
 const MIGRATION_0032: &str =
     include_str!("../migrations/0032_audit_timing_bindings_and_indexes.sql");
 const MIGRATION_0033: &str = include_str!("../migrations/0033_library_buckets.sql");
+const MIGRATION_0034: &str = include_str!("../migrations/0034_livetv_dvr_vod_onboarding.sql");
 
 fn validate_sqlite_table_ident(table: &str) -> Result<()> {
     if table.is_empty()
@@ -1047,6 +1048,45 @@ impl Database {
                 [],
             )
             .map_err(|e| MonarrError::Database(format!("migration 0033 backfill failed: {e}")))?;
+            Ok(())
+        })?;
+        if max_version < 34 {
+            return Ok(());
+        }
+        apply_migration_tx(conn, 34, "migration 0034", |tx| {
+            tx.execute_batch(MIGRATION_0034)
+                .map_err(|e| MonarrError::Database(format!("migration 0034 failed: {e}")))?;
+            ensure_table_columns(
+                tx,
+                "migration 0034",
+                "livetv_sources",
+                &[
+                    (
+                        "sync_vod",
+                        "ALTER TABLE livetv_sources ADD COLUMN sync_vod INTEGER NOT NULL DEFAULT 1",
+                    ),
+                    (
+                        "sync_series",
+                        "ALTER TABLE livetv_sources ADD COLUMN sync_series INTEGER NOT NULL DEFAULT 1",
+                    ),
+                    (
+                        "filter_vod_categories_json",
+                        "ALTER TABLE livetv_sources ADD COLUMN filter_vod_categories_json TEXT NOT NULL DEFAULT '[]'",
+                    ),
+                    (
+                        "filter_series_categories_json",
+                        "ALTER TABLE livetv_sources ADD COLUMN filter_series_categories_json TEXT NOT NULL DEFAULT '[]'",
+                    ),
+                    (
+                        "dvr_preempt_live",
+                        "ALTER TABLE livetv_sources ADD COLUMN dvr_preempt_live INTEGER NOT NULL DEFAULT 1",
+                    ),
+                    (
+                        "default_stream_format",
+                        "ALTER TABLE livetv_sources ADD COLUMN default_stream_format TEXT NOT NULL DEFAULT 'ts'",
+                    ),
+                ],
+            )?;
             Ok(())
         })?;
         Ok(())
