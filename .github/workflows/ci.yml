@@ -97,7 +97,7 @@ jobs:
           toolchain: "1.88"
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-deny
 
@@ -128,7 +128,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends binaryen python3
 
       - name: Install wasm-bindgen-cli (0.2.130)
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: wasm-bindgen-cli@0.2.130
 
