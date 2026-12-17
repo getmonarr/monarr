@@ -246,10 +246,10 @@ class TestVerifierHardening(unittest.TestCase):
 
     def test_deploy_monarr_uses_locked_and_guards_rollback_prev_and_health(self):
         with tempfile.TemporaryDirectory() as tmp:
-            scripts_dir = os.path.join(tmp, "scripts")
-            os.makedirs(scripts_dir, exist_ok=True)
+            support_dir = os.path.join(tmp, "build-support")
+            os.makedirs(support_dir, exist_ok=True)
             for name in ("zig-cc-x86_64-musl", "zig-ar-x86_64-musl"):
-                with open(os.path.join(scripts_dir, name), "w", encoding="utf-8") as fh:
+                with open(os.path.join(support_dir, name), "w", encoding="utf-8") as fh:
                     fh.write("#!/bin/sh\n")
             bin_dir = os.path.join(tmp, "target", "x86_64-unknown-linux-musl", "release")
             os.makedirs(bin_dir, exist_ok=True)

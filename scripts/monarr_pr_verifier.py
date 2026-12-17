@@ -761,10 +761,10 @@ def verify_live_health(
 
 
 def deploy_monarr_to_nas(repo_dir, wt_dir, target_sha, nas_host, monarr_url, api_key):
-    zig_cc = os.path.join(repo_dir, "scripts", "zig-cc-x86_64-musl")
-    zig_ar = os.path.join(repo_dir, "scripts", "zig-ar-x86_64-musl")
+    zig_cc = os.path.join(repo_dir, "build-support", "zig-cc-x86_64-musl")
+    zig_ar = os.path.join(repo_dir, "build-support", "zig-ar-x86_64-musl")
     if not (os.path.isfile(zig_cc) and os.path.isfile(zig_ar)):
-        raise RuntimeError("Missing scripts/zig-cc-x86_64-musl or scripts/zig-ar-x86_64-musl")
+        raise RuntimeError("Missing build-support/zig-cc-x86_64-musl or build-support/zig-ar-x86_64-musl")
 
     rc_sr, sysroot_out, _ = run_cmd(["rustc", "--print", "sysroot"], timeout=15)
     rc_vv, vv_out, _ = run_cmd(["rustc", "-vV"], timeout=15)
