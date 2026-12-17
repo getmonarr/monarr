@@ -68,7 +68,8 @@
 }
 .queue-count { color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .pipeline-transfers .transfers-summary-bar .toolbar-group { min-width: 0; }
-.pipeline-transfers .vscroll-table { overflow: auto; }
+/* The virtualizer anchors the focused transfer when spacer heights change. */
+.pipeline-transfers .vscroll-table { overflow: auto; overflow-anchor: none; }
 .pipeline-transfers :is(summary, .vscroll-table):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
