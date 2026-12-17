@@ -682,18 +682,14 @@ pub fn subnav_tab(
     label: &'static str,
     on_click: Box<dyn Fn()>,
 ) -> AnyView {
-    btn_dyn_boxed(
-        Box::new(move || {
-            if active() {
-                "subnav-tab active"
-            } else {
-                "subnav-tab"
-            }
-        }),
-        Box::new(|| false),
-        Box::new(move || label.to_string()),
-        on_click,
-    )
+    let selected = Memo::new(move |_| active());
+    view! {
+        <button type="button" class="subnav-tab" class:active=move || selected.get()
+            aria-current=move || selected.get().then_some("page")
+            on:click=move |_| on_click()>
+            {label}
+        </button>
+    }.into_any()
 }
 
 pub struct InputCfg {

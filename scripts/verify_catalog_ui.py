@@ -39,8 +39,11 @@ def parse_args(argv):
         action="store_true",
         help="Run offline unit checks for config and env generation without booting monarr.",
     )
-    parser.add_argument("--races", action="store_true",
-                        help="Run delayed responses, competing writes and compact layout checks.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--races", action="store_true",
+                      help="Run delayed responses, competing writes and compact layout checks.")
+    mode.add_argument("--activity", action="store_true",
+                      help="Check transfer queue interactions and removal previews with mocked clients.")
     args = parser.parse_args(argv)
     if not args.self_test and not args.binary:
         parser.error("--binary is required unless --self-test is specified")
@@ -164,10 +167,11 @@ def build_node_env(
     return node_env
 
 
-def run_catalog_ui_fixture(binary, assets_dir=None, *, race=None):
-    helper = Path(__file__).resolve().with_name("verify_catalog_races.cjs" if race else "verify_catalog_ui.cjs")
+def run_catalog_ui_fixture(binary, assets_dir=None, *, race=None, activity=False):
+    script = "verify_catalog_races.cjs" if race else "verify_catalog_ui.cjs"
+    helper = Path(__file__).resolve().with_name("verify_activity_ui.cjs" if activity else script)
     if not helper.is_file():
-        raise RuntimeError("missing verify_catalog_ui.cjs helper")
+        raise RuntimeError(f"missing {helper.name} helper")
     node_bin = shutil.which("node")
     if not node_bin:
         raise RuntimeError("node executable is required on PATH")
@@ -331,7 +335,7 @@ def main(argv=None):
         for race in ("manual", "search"):
             run_catalog_ui_fixture(binary, assets_dir=assets_dir, race=race)
     else:
-        run_catalog_ui_fixture(binary, assets_dir=assets_dir)
+        run_catalog_ui_fixture(binary, assets_dir=assets_dir, activity=args.activity)
     return 0
 
 

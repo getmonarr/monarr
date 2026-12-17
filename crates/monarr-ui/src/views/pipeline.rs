@@ -84,40 +84,6 @@ mod pk {
     }
 
     #[inline(never)]
-    pub fn btn_cls(
-        cls: Box<dyn Fn() -> &'static str + Send + Sync>,
-        label: &'static str,
-        on_click: Box<dyn Fn()>,
-    ) -> AnyView {
-        btn_ex(BtnCfg {
-            cls,
-            disabled: Box::new(|| false),
-            title: "",
-            role: "",
-            stop_prop: false,
-            on_click,
-            kids: vec![sk::text(label)],
-        })
-    }
-
-    #[inline(never)]
-    pub fn btn_tab(
-        cls: Box<dyn Fn() -> &'static str + Send + Sync>,
-        label: &'static str,
-        on_click: Box<dyn Fn()>,
-    ) -> AnyView {
-        btn_ex(BtnCfg {
-            cls,
-            disabled: Box::new(|| false),
-            title: "",
-            role: "tab",
-            stop_prop: false,
-            on_click,
-            kids: vec![sk::text(label)],
-        })
-    }
-
-    #[inline(never)]
     pub fn btn_chip(
         active: Box<dyn Fn() -> bool + Send + Sync>,
         label: &'static str,
@@ -302,6 +268,7 @@ mod pk {
 
 #[derive(Clone, PartialEq)]
 struct TransferRow {
+    key: String,
     hash: String,
     name: String,
     tracker: String,
@@ -335,15 +302,18 @@ fn norm_pct(raw: f64) -> f64 {
 impl TransferRow {
     fn from_value(t: &Value) -> Self {
         let pct = norm_pct(f_field(t, &["progress"]));
+        let hash = s_field(t, &["info_hash", "hash"]);
+        let client = s_field(t, &["instance_id"]);
         Self {
-            hash: s_field(t, &["info_hash", "hash"]).to_string(),
+            key: crate::api::sbuf!(client, "\0", hash),
+            hash: hash.to_string(),
             name: s_field(t, &["name"]).to_string(),
             tracker: s_field(t, &["tracker_domain", "tracker_host"]).to_string(),
             state: s_field(t, &["state"]).to_string(),
             client_state: s_field(t, &["client_state"]).to_string(),
             tracker_status: s_field(t, &["tracker_status"]).to_string(),
             backend: s_field(t, &["backend", "client"]).to_string(),
-            instance_id: s_field(t, &["instance_id"]).to_string(),
+            instance_id: client.to_string(),
             category: s_field(t, &["category"]).to_string(),
             monarr_verified: verification::flag(t),
             tags: arr_field(t, &["tags"])
@@ -837,15 +807,8 @@ fn refresh_inspector(
         crate::api::fmt_wrap("/api/v1/transfers/", &(enc), "/diagnose"),
         None,
         Box::new(move |res| {
-            if let Ok(v) = res {
-                if inspected_hash
-                    .try_get_untracked()
-                    .and_then(|o| o)
-                    .as_deref()
-                    == Some(hash.as_str())
-                {
-                    let _ = inspect_diag.try_set(v);
-                }
+            if inspected_hash.try_get_untracked().flatten().as_deref() == Some(hash.as_str()) {
+                let _ = inspect_diag.try_set(res.unwrap_or_else(|_| json!({"cause":"unavailable"})));
             }
         }),
     );
@@ -925,13 +888,13 @@ fn read_transfer_file(
 #[inline(never)]
 fn run_batch_action(
     app: AppState,
-    selected_hashes: RwSignal<BTreeSet<String>>,
+    selected_hashes: Memo<Vec<String>>,
     batch_busy: RwSignal<bool>,
     instance_filter: RwSignal<String>,
     action: Value,
     ok_label: &'static str,
 ) {
-    let hashes: Vec<String> = selected_hashes.get_untracked().into_iter().collect();
+    let hashes = selected_hashes.get_untracked();
     if hashes.is_empty() {
         return;
     }
@@ -1395,7 +1358,7 @@ fn batch_tag_btn(
     action: &'static str,
     ok_msg: &'static str,
     batch_tag_in: RwSignal<String>,
-    selected_hashes: RwSignal<BTreeSet<String>>,
+    selected_hashes: Memo<Vec<String>>,
     batch_busy: RwSignal<bool>,
     instance_filter: RwSignal<String>,
 ) -> AnyView {
@@ -1483,35 +1446,37 @@ fn toggle_sort(
 
 // ── Top-level PipelineView ───────────────────────────────────────────────────
 
-#[component]
-pub fn PipelineView(tab: Signal<PipelineTab>) -> impl IntoView {
-    let app = expect_context::<AppState>();
-    let tab_btns: Vec<AnyView> = [
-        (PipelineTab::Transfers, "Transfers & Queue"),
-        (PipelineTab::Wanted, "Wanted & Subtitles"),
-        (PipelineTab::CrossSeed, "Cross-Seed"),
-        (PipelineTab::History, "History & Blocklist"),
+pub(super) fn activity_nav(app: AppState) -> AnyView {
+    use crate::state::RequestsTab;
+    let buttons = [
+        (Route::Pipeline(PipelineTab::Transfers), "Transfers"),
+        (Route::Requests(RequestsTab::Requests), "Requests"),
+        (Route::Requests(RequestsTab::Issues), "Issues"),
+        (Route::Pipeline(PipelineTab::Wanted), "Wanted & Subtitles"),
+        (Route::Pipeline(PipelineTab::CrossSeed), "Cross-Seed"),
+        (Route::Pipeline(PipelineTab::History), "History & Blocklist"),
+        (Route::Globe, "Swarm globe"),
     ]
     .into_iter()
-    .map(|(t, lbl)| {
-        pk::btn_cls(
-            Box::new(move || {
-                if tab.get() == t {
-                    "subnav-tab active"
-                } else {
-                    "subnav-tab"
-                }
-            }),
-            lbl,
-            Box::new(move || app.navigate(Route::Pipeline(t))),
+    .map(|(target, label)| {
+        let current = target.clone();
+        d::subnav_tab(
+            Box::new(move || app.route.get() == current),
+            label,
+            Box::new(move || app.navigate(target.clone())),
         )
     })
     .collect();
+    k::div("subnav-bar", vec![k::div("subnav-tabs", buttons)])
+}
 
+#[component]
+pub fn PipelineView(tab: Signal<PipelineTab>) -> impl IntoView {
+    let app = expect_context::<AppState>();
     k::div(
         "",
         vec![
-            k::div("subnav-bar", vec![k::div("subnav-tabs", tab_btns)]),
+            activity_nav(app),
             k::dyn_v(Box::new(move || match tab.get() {
                 PipelineTab::Transfers => transfers_workspace(app),
                 PipelineTab::Wanted => wanted_workspace(app),
@@ -1779,38 +1744,38 @@ fn render_transfer_ratio_cell(r: &TransferRow) -> AnyView {
 #[allow(clippy::too_many_arguments)]
 fn render_transfer_row(
     app: AppState,
-    idx: usize,
+    key: String,
     hash: String,
     transfers: TransferFeed,
-    filtered_rows: Memo<Vec<TransferRow>>,
-    row_by_hash: Memo<HashMap<String, TransferRow>>,
-    selected_hashes: RwSignal<BTreeSet<String>>,
-    focused_idx: RwSignal<Option<usize>>,
+    row_by_key: Memo<HashMap<String, TransferRow>>,
+    selection: RwSignal<BTreeSet<String>>,
+    focused_key: RwSignal<Option<String>>,
     inspected_hash: RwSignal<Option<String>>,
     inspect_data: RwSignal<Value>,
     inspect_diag: RwSignal<Value>,
     inspect_tab: RwSignal<String>,
 ) -> AnyView {
-    let h_cls = hash.clone();
-    let h_foc = hash.clone();
-    let h_chk = hash.clone();
-    let h_chk_val = hash.clone();
+    let h_cls = key.clone();
+    let h_foc = key.clone();
+    let h_chk = key.clone();
+    let h_chk_val = key.clone();
     let h_open = hash.clone();
-    let h_cell = hash.clone();
-    let h_st = hash.clone();
-    let h_pct = hash.clone();
-    let h_spd = hash.clone();
-    let h_sz = hash.clone();
-    let h_rat = hash.clone();
-    let h_act = hash;
+    let focus_open = key.clone();
+    let h_cell = key.clone();
+    let h_st = key.clone();
+    let h_pct = key.clone();
+    let h_spd = key.clone();
+    let h_sz = key.clone();
+    let h_rat = key.clone();
+    let h_act = key;
 
     let cells = vec![
         d::td_stop(d::checkbox_aria(
             "Select transfer".to_string(),
-            Box::new(move || selected_hashes.with(|s| s.contains(&h_chk_val))),
+            Box::new(move || selection.with(|s| s.contains(&h_chk_val))),
             Box::new(move |checked| {
                 let h = h_chk.clone();
-                selected_hashes.update(|s| {
+                selection.update(|s| {
                     if checked {
                         s.insert(h);
                     } else {
@@ -1824,7 +1789,7 @@ fn render_transfer_row(
             "",
             Box::new(move || {
                 let multi_inst = app.qbit_instances.with(Vec::len) > 1;
-                row_by_hash.with(|m| {
+                row_by_key.with(|m| {
                     m.get(&h_cell)
                         .map(|r| render_transfer_name_cell(r, multi_inst))
                         .unwrap_or_else(sk::empty)
@@ -1835,7 +1800,7 @@ fn render_transfer_row(
             "",
             "",
             Box::new(move || {
-                row_by_hash.with(|m| {
+                row_by_key.with(|m| {
                     m.get(&h_st)
                         .map(render_transfer_state_cell)
                         .unwrap_or_else(sk::empty)
@@ -1846,7 +1811,7 @@ fn render_transfer_row(
             "",
             "min-width:120px;",
             Box::new(move || {
-                row_by_hash.with(|m| {
+                row_by_key.with(|m| {
                     m.get(&h_pct)
                         .map(render_transfer_progress_cell)
                         .unwrap_or_else(sk::empty)
@@ -1858,7 +1823,7 @@ fn render_transfer_row(
             "",
             Box::new(move || {
                 let (dl, ul) =
-                    row_by_hash.with(|m| m.get(&h_spd).map(|r| (r.dl, r.ul)).unwrap_or((0, 0)));
+                    row_by_key.with(|m| m.get(&h_spd).map(|r| (r.dl, r.ul)).unwrap_or((0, 0)));
                 speed_pair_cell(dl, ul)
             }),
         ),
@@ -1869,7 +1834,7 @@ fn render_transfer_row(
                 k::span(
                     "",
                     fmt_bytes(
-                        row_by_hash.with(|m| m.get(&h_sz).map(|r| r.total_bytes).unwrap_or(0)),
+                        row_by_key.with(|m| m.get(&h_sz).map(|r| r.total_bytes).unwrap_or(0)),
                     ),
                 )
             }),
@@ -1878,7 +1843,7 @@ fn render_transfer_row(
             "mono nowrap sensitive-text",
             "",
             Box::new(move || {
-                row_by_hash.with(|m| {
+                row_by_key.with(|m| {
                     m.get(&h_rat)
                         .map(render_transfer_ratio_cell)
                         .unwrap_or_else(sk::empty)
@@ -1889,15 +1854,16 @@ fn render_transfer_row(
             "",
             "",
             Box::new(move || {
-                let is_paused = row_by_hash.with(|m| {
+                let is_paused = row_by_key.with(|m| {
                     m.get(&h_act).is_some_and(|r| {
                         transfer_bucket(&r.state, &r.client_state) == TransferBucket::Paused
                     })
                 });
                 let act_busy = hk::sig_bool(false);
-                let h_i = h_act.clone();
-                let h_c = h_act.clone();
-                let h_g = h_act.clone();
+                let focus_inspect = h_act.clone();
+                let h_i = hash.clone();
+                let h_c = hash.clone();
+                let h_g = hash.clone();
                 let act = if is_paused { "resume" } else { "pause" };
                 let act_lbl = if is_paused { "Resume" } else { "Pause" };
                 sk::el_s(
@@ -1909,7 +1875,7 @@ fn render_transfer_row(
                             "Inspect",
                             Box::new(|| false),
                             Box::new(move || {
-                                focused_idx.set(Some(idx));
+                                focused_key.set(Some(focus_inspect.clone()));
                                 open_inspector(
                                     h_i.clone(),
                                     inspected_hash,
@@ -1954,14 +1920,10 @@ fn render_transfer_row(
     pk::transfer_tr(
         Box::new(move || {
             let mut cls = "clickable".to_string();
-            if selected_hashes.with(|s| s.contains(&h_cls)) {
+            if selection.with(|s| s.contains(&h_cls)) {
                 cls.push_str(" row-selected");
             }
-            if focused_idx
-                .get()
-                .and_then(|fi| filtered_rows.with(|v| v.get(fi).map(|r| r.hash == h_foc)))
-                == Some(true)
-            {
+            if focused_key.with(|key| key.as_ref() == Some(&h_foc)) {
                 cls.push_str(" row-focused");
             }
             cls
@@ -1975,7 +1937,7 @@ fn render_transfer_row(
             crate::api::fmt_wrap("height:", &(h), "px;")
         }),
         Box::new(move || {
-            focused_idx.set(Some(idx));
+            focused_key.set(Some(focus_open.clone()));
             open_inspector(
                 h_open.clone(),
                 inspected_hash,
@@ -1993,13 +1955,13 @@ fn render_transfers_table(
     app: AppState,
     transfers: TransferFeed,
     filtered_rows: Memo<Vec<TransferRow>>,
-    row_by_hash: Memo<HashMap<String, TransferRow>>,
+    row_by_key: Memo<HashMap<String, TransferRow>>,
     vwin: Memo<crate::components::primitives::VirtualWindow>,
     scroll_top: RwSignal<f64>,
     sort_col: RwSignal<String>,
     sort_asc: RwSignal<bool>,
-    selected_hashes: RwSignal<BTreeSet<String>>,
-    focused_idx: RwSignal<Option<usize>>,
+    selection: RwSignal<BTreeSet<String>>,
+    focused_key: RwSignal<Option<String>>,
     inspected_hash: RwSignal<Option<String>>,
     inspect_data: RwSignal<Value>,
     inspect_diag: RwSignal<Value>,
@@ -2026,18 +1988,20 @@ fn render_transfers_table(
         "Select all visible transfers".to_string(),
         Box::new(move || {
             filtered_rows.with(|list| {
-                !list.is_empty() && selected_hashes.with(|s| list.iter().all(|r| s.contains(&r.hash)))
+                !list.is_empty() && selection.with(|s| list.iter().all(|r| s.contains(&r.key)))
             })
         }),
         Box::new(move |checked| {
             filtered_rows.with_untracked(|list| {
-                selected_hashes.update(|s| {
+                selection.update(|s| {
                     if checked {
                         for r in list {
-                            s.insert(r.hash.clone());
+                            s.insert(r.key.clone());
                         }
                     } else {
-                        s.clear();
+                        for r in list {
+                            s.remove(&r.key);
+                        }
                     }
                 });
             });
@@ -2052,6 +2016,15 @@ fn render_transfers_table(
         sort_th("size", "Size"),
         sort_th("ratio", "Ratio / Up"),
         d::th_cell("", "", d::text("Actions")),
+        d::th_cell("queue-sort", "", d::el("flex", vec![
+            filter_select("Sort transfers", sort_col, scroll_top, Box::new(|| {
+                [("activity", "Activity"), ("name", "Name"), ("state", "State"),
+                 ("progress", "Progress"), ("speed", "Speed"), ("size", "Size"), ("ratio", "Ratio")]
+                    .into_iter().map(|(value, label)| (value.into(), label.into())).collect()
+            })),
+            d::dyn_v(move || d::btn("btn sm", if sort_asc.get() { "Ascending" } else { "Descending" },
+                move || { sort_asc.update(|v| *v = !*v); scroll_top.set(0.0); })),
+        ])),
     ];
 
     view! {
@@ -2070,21 +2043,20 @@ fn render_transfers_table(
                                 let start = w.start.min(list.len());
                                 let end = w.end.min(list.len());
                                 (start..end)
-                                    .map(|idx| (idx, list[idx].hash.clone()))
+                                    .map(|idx| (list[idx].key.clone(), list[idx].hash.clone()))
                                     .collect::<Vec<_>>()
                             })
                         }
-                        key=|(_idx, hash)| hash.clone()
-                        children=move |(idx, hash)| {
+                        key=|(key, _)| key.clone()
+                        children=move |(key, hash)| {
                             render_transfer_row(
                                 app,
-                                idx,
+                                key,
                                 hash,
                                 transfers,
-                                filtered_rows,
-                                row_by_hash,
-                                selected_hashes,
-                                focused_idx,
+                                row_by_key,
+                                selection,
+                                focused_key,
                                 inspected_hash,
                                 inspect_data,
                                 inspect_diag,
@@ -2534,6 +2506,18 @@ fn render_add_transfer_modal(
     )
 }
 
+fn focused_position(rows: &[TransferRow], key: &str) -> Option<usize> {
+    rows.iter().position(|row| row.key == key)
+}
+
+// A filtered-out transfer must never be silently included in a batch.
+fn visible_targets(rows: &[TransferRow], selection: &BTreeSet<String>) -> Vec<String> {
+    rows.iter()
+        .filter(|row| selection.contains(&row.key))
+        .map(|row| row.hash.clone())
+        .collect()
+}
+
 fn transfers_workspace(app: AppState) -> AnyView {
     let transfers = RwSignal::new(Vec::<TransferRow>::new());
     let active = Memo::new(move |_| {
@@ -2607,8 +2591,8 @@ fn transfers_workspace(app: AppState) -> AnyView {
     let sort_col = hk::sig_str("activity");
     let sort_asc = hk::sig_bool(true);
     let scroll_top = RwSignal::new(0.0f64);
-    let selected_hashes = RwSignal::new(BTreeSet::<String>::new());
-    let focused_idx = RwSignal::new(Option::<usize>::None);
+    let selection = RwSignal::new(BTreeSet::<String>::new());
+    let focused_key = RwSignal::new(Option::<String>::None);
     let batch_busy = hk::sig_bool(false);
 
     // Inspector signals
@@ -2638,9 +2622,9 @@ fn transfers_workspace(app: AppState) -> AnyView {
             routing.set(Value::Null);
             feed.read.set(QueueRead::Pending);
             transfers.set(Vec::new());
-            selected_hashes.set(BTreeSet::new());
+            selection.set(BTreeSet::new());
             inspected_hash.set(None);
-            focused_idx.set(None);
+            focused_key.set(None);
             instance_filter.set("all".into());
             qbit_categories.set(Vec::new());
         }
@@ -2688,12 +2672,13 @@ fn transfers_workspace(app: AppState) -> AnyView {
         if updated.is_empty() && removed.is_empty() {
             return;
         }
+        let client = s_field(&ev, &["instance_id"]);
         transfers.update(|list| {
             if !removed.is_empty() {
-                list.retain(|r| !removed.contains(&r.hash));
+                list.retain(|r| r.instance_id != client || !removed.contains(&r.hash));
             }
             for u in updated {
-                if let Some(slot) = list.iter_mut().find(|r| r.hash == u.hash) {
+                if let Some(slot) = list.iter_mut().find(|r| r.key == u.key) {
                     *slot = u;
                 } else {
                     list.push(u);
@@ -2735,7 +2720,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
             if search_seq.try_get_untracked() == Some(seq) {
                 let _ = search_debounced.try_set(val);
                 let _ = scroll_top.try_set(0.0);
-                let _ = focused_idx.try_set(None);
+                let _ = focused_key.try_set(None);
             }
         });
         let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(
@@ -2882,8 +2867,8 @@ fn transfers_workspace(app: AppState) -> AnyView {
         out
     });
 
-    let row_by_hash = Memo::new(move |_| -> HashMap<String, TransferRow> {
-        transfers.with(|list| list.iter().map(|r| (r.hash.clone(), r.clone())).collect())
+    let row_by_key = Memo::new(move |_| -> HashMap<String, TransferRow> {
+        transfers.with(|list| list.iter().map(|r| (r.key.clone(), r.clone())).collect())
     });
 
     // Match the two-line transfer rows in 11-pipeline.css, including rotation.
@@ -2895,7 +2880,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
     let vwin = Memo::new(move |_| {
         let total = filtered_rows.with(|v| v.len());
         let row_h = if phone.get() {
-            100.0
+            152.0
         } else if app.density.get() == "compact" {
             46.0
         } else {
@@ -2910,6 +2895,33 @@ fn transfers_workspace(app: AppState) -> AnyView {
         let table_vp = (vp_h - 290.0).max(420.0);
         calc_virtual_window(total, scroll_top.get(), table_vp, row_h, 6)
     });
+
+    // Live speed changes can move a row between two keystrokes.
+    let position = Memo::new(move |_| {
+        focused_key.with(|key| {
+            key.as_ref().and_then(|k| filtered_rows.with(|rows| focused_position(rows, k)))
+        })
+    });
+    k::effect(Box::new(move || {
+        let Some(index) = position.get() else {
+            if focused_key.with(|key| key.is_some()) {
+                focused_key.set(None);
+            }
+            return;
+        };
+        let Some(table) = window().document().and_then(|doc| {
+            doc.query_selector(".pipeline-transfers .vscroll-table").ok().flatten()
+        }) else { return };
+        let height = vwin.get_untracked().row_h as i32;
+        let top = (index as i32) * height;
+        let header = table.query_selector("thead").ok().flatten().map_or(0, |h| h.client_height());
+        let min = top + height + header - table.client_height();
+        let offset = table.scroll_top().clamp(min.min(top), top);
+        if table.scroll_top() != offset {
+            table.set_scroll_top(offset);
+            scroll_top.set(offset as f64);
+        }
+    }));
 
     // Keyboard row navigation (j/k/Space/Enter), cleaned up on unmount
     {
@@ -2943,26 +2955,26 @@ fn transfers_workspace(app: AppState) -> AnyView {
                     match ev.key().as_str() {
                         "j" | "ArrowDown" => {
                             ev.prevent_default();
-                            let next = match focused_idx.get_untracked() {
+                            let next = match position.get_untracked() {
                                 Some(i) => (i + 1).min(list.len() - 1),
                                 None => 0,
                             };
-                            focused_idx.set(Some(next));
+                            focused_key.set(Some(list[next].key.clone()));
                         }
                         "k" | "ArrowUp" => {
                             ev.prevent_default();
-                            let next = match focused_idx.get_untracked() {
+                            let next = match position.get_untracked() {
                                 Some(i) => i.saturating_sub(1),
                                 None => 0,
                             };
-                            focused_idx.set(Some(next));
+                            focused_key.set(Some(list[next].key.clone()));
                         }
                         " " => {
-                            if let Some(idx) = focused_idx.get_untracked() {
+                            if let Some(idx) = position.get_untracked() {
                                 if let Some(row) = list.get(idx) {
                                     ev.prevent_default();
-                                    let h = row.hash.clone();
-                                    selected_hashes.update(|set| {
+                                    let h = row.key.clone();
+                                    selection.update(|set| {
                                         if !set.remove(&h) {
                                             set.insert(h);
                                         }
@@ -2971,7 +2983,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                             }
                         }
                         "Enter" => {
-                            if let Some(idx) = focused_idx.get_untracked() {
+                            if let Some(idx) = position.get_untracked() {
                                 if let Some(row) = list.get(idx) {
                                     ev.prevent_default();
                                     open_inspector(
@@ -3022,7 +3034,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
             filter.set("all".into());
         }
         scroll_top.set(0.0);
-        focused_idx.set(None);
+        focused_key.set(None);
     };
     let add_transfer = move || {
         sk::btn_icon(
@@ -3321,6 +3333,39 @@ fn transfers_workspace(app: AppState) -> AnyView {
         )
     }));
 
+    // Discard disappeared targets. Hide batch commands while filters obscure any selection.
+    k::effect(Box::new(move || {
+        row_by_key.with(|rows| {
+            if selection.with_untracked(|keys| keys.iter().any(|key| !rows.contains_key(key))) {
+                selection.update(|keys| keys.retain(|key| rows.contains_key(key)));
+            }
+        });
+    }));
+    let visible = Memo::new(move |_| selection.with(|keys| {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        filtered_rows.with(|rows| visible_targets(rows, keys))
+    }));
+    let hidden = Memo::new(move |_| selection.with(BTreeSet::len).saturating_sub(visible.with(Vec::len)));
+    let selected_hashes = Memo::new(move |_| {
+        if hidden.get() == 0 { visible.get() } else { Vec::new() }
+    });
+    let review_selection = d::show_if(
+        move || populated.get() && hidden.get() > 0,
+        move || d::el("batch-bar", vec![
+            d::dyn_v(move || d::span_t("queue-count", crate::api::sbuf!(
+                selection.with(BTreeSet::len), " selected · ", hidden.get(), " hidden by filters"
+            ))),
+            d::btn("btn", "Show all", clear_filters),
+            d::btn("btn", "Deselect hidden", move || {
+                filtered_rows.with_untracked(|rows| selection.update(|keys| {
+                    keys.retain(|key| focused_position(rows, key).is_some());
+                }));
+            }),
+            d::btn("btn", "Clear selection", move || selection.set(BTreeSet::new())),
+        ]),
+    );
     let batch_bar = k::show_if(
         Box::new(move || populated.get() && !selected_hashes.with(|s| s.is_empty())),
         Box::new(move || {
@@ -3421,14 +3466,16 @@ fn transfers_workspace(app: AppState) -> AnyView {
                                     Box::new(move || batch_busy.get()),
                                     "",
                                     Box::new(move || {
-                                        let hashes: Vec<String> =
-                                            selected_hashes.get_untracked().into_iter().collect();
-                                        let map = row_by_hash.get_untracked();
-                                        let any_priv = hashes.iter().any(|h| {
-                                            map.get(h).map(|r| r.is_private).unwrap_or(false)
+                                        let hashes = selected_hashes.get_untracked();
+                                        if hashes.is_empty() { return; }
+                                        let keys = selection.get_untracked();
+                                        let map = row_by_key.get_untracked();
+                                        let any_priv = keys.iter().any(|key| {
+                                            map.get(key).is_some_and(|r| r.is_private)
                                         });
+                                        let single = keys.first().and_then(|key| map.get(key));
                                         let label = if hashes.len() == 1 {
-                                            map.get(&hashes[0])
+                                            single
                                                 .map(|r| r.name.clone())
                                                 .unwrap_or_else(|| hashes[0].clone())
                                         } else {
@@ -3438,7 +3485,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                                             )
                                         };
                                         let tracker = if hashes.len() == 1 {
-                                            map.get(&hashes[0])
+                                            single
                                                 .map(|r| r.tracker.clone())
                                                 .unwrap_or_default()
                                         } else {
@@ -3457,7 +3504,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                                 k::btn(
                                     "btn sm ghost",
                                     "Clear",
-                                    Box::new(move || selected_hashes.set(BTreeSet::new())),
+                                    Box::new(move || selection.set(BTreeSet::new())),
                                 ),
                             ],
                         ),
@@ -3621,8 +3668,8 @@ fn transfers_workspace(app: AppState) -> AnyView {
     k::effect(Box::new(move || {
         if read.get() == QueueRead::Denied {
             inspected_hash.set(None);
-            focused_idx.set(None);
-            selected_hashes.set(BTreeSet::new());
+            focused_key.set(None);
+            selection.set(BTreeSet::new());
         }
     }));
     let route_pending = Memo::new(move |_| routing.with(Value::is_null));
@@ -3772,13 +3819,13 @@ fn transfers_workspace(app: AppState) -> AnyView {
                 app,
                 feed,
                 filtered_rows,
-                row_by_hash,
+                row_by_key,
                 vwin,
                 scroll_top,
                 sort_col,
                 sort_asc,
-                selected_hashes,
-                focused_idx,
+                selection,
+                focused_key,
                 inspected_hash,
                 inspect_data,
                 inspect_diag,
@@ -3811,6 +3858,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
             client_warning,
             toolbar,
             fleet_summary,
+            review_selection,
             batch_bar,
             table_section,
             inspector_drawer,
@@ -4034,6 +4082,40 @@ fn transfer_inspector_drawer(
         )
     };
 
+    let reannounce_hash = hash.clone();
+    let diagnosis = d::dyn_v(move || {
+        let diag = inspect_diag.get();
+        let cause = s_field(&diag, &["cause", "stall_cause"]);
+        let (tone, hint, tab) = match cause {
+            "" => ("banner info", "Checking transfer…", None),
+            "unavailable" => ("banner warn", "Diagnosis unavailable. Retrying automatically.", None),
+            "disk_full_auto_paused" => ("banner danger", "Check free space and write access before resuming.", Some(("Check save path", "limits"))),
+            "tracker_rejected" => ("banner danger", "Check the tracker response before retrying.", Some(("View trackers", "trackers"))),
+            "vpn_kill_switch_blocked" => ("banner danger", "Check VPN connectivity in the fleet console.", None),
+            "zero_peers" | "all_peers_choked" | "no_needed_pieces_available" =>
+                ("banner warn", "Check peer availability.", Some(("View peers", "peers"))),
+            "rate_limited" => ("banner info", "", Some(("Review limits", "limits"))),
+            "healthy" => ("banner ok", "", None),
+            "paused" | "queued" => ("banner info", "", None),
+            _ => ("banner warn", "", None),
+        };
+        let summary = s_field(&diag, &["summary"]);
+        let action = s_field(&diag, &["suggested_action", "recommended_action", "action"]);
+        let mut body = Vec::new();
+        if !summary.is_empty() {
+            body.push(d::strong_t(summary.into()));
+        } else if hint.is_empty() {
+            body.push(d::strong_t(cause.replace('_', " ")));
+        }
+        let guidance = if action.is_empty() { hint } else { action };
+        if !guidance.is_empty() {
+            body.push(d::div_t("sensitive-text", guidance.into()));
+        }
+        if let Some((label, target)) = tab {
+            body.push(d::btn("btn", label, move || inspect_tab.set(target.into())));
+        }
+        hk::div_role(tone, "", "status", "", vec![d::el("stack g-6 sensitive-text", body)])
+    });
     let action_row = k::div(
         "flex wrap",
         vec![
@@ -4058,6 +4140,13 @@ fn transfer_inspector_drawer(
                 "Recheck started",
                 "Recheck failed",
             ),
+            d::btn("btn sm", "Reannounce", move || {
+                spawn_inspect_ep(
+                    app, false, "/reannounce", json!({}), "Reannounce sent", "Reannounce failed",
+                    false, reannounce_hash.clone(), inspected_hash, inspect_data, inspect_diag,
+                );
+            }),
+            d::btn("btn sm", "Fleet & VPN Console", move || app.qbit_drawer_open.set(true)),
             prio_btn("Top", "top"),
             prio_btn("▲", "increase"),
             prio_btn("▼", "decrease"),
@@ -4147,19 +4236,7 @@ fn transfer_inspector_drawer(
             ("limits", "Limits & Relocate"),
         ]
         .into_iter()
-        .map(|(id, lbl)| {
-            pk::btn_tab(
-                Box::new(move || {
-                    if inspect_tab.get() == id {
-                        "seg-btn active"
-                    } else {
-                        "seg-btn"
-                    }
-                }),
-                lbl,
-                Box::new(move || inspect_tab.set(id.to_string())),
-            )
-        })
+        .map(|(id, lbl)| d::tab_btn(inspect_tab, id, lbl))
         .collect(),
     );
 
@@ -5159,18 +5236,6 @@ fn transfer_inspector_drawer(
             }
             _ => {
                 // Tab 1: General & Diagnosis
-                let diag = inspect_diag.get();
-                let cause = s_field(&diag, &["cause", "stall_cause"]).to_string();
-                let dsum = s_field(&diag, &["summary"]).to_string();
-                let dact = s_field(&diag, &["suggested_action", "recommended_action"]).to_string();
-                let (diag_tone, banner_cls) = match cause.as_str() {
-                    "healthy" => ("ok", "banner ok"),
-                    "paused" | "queued" | "" => ("info", "banner info"),
-                    "disk_full_auto_paused" | "vpn_kill_switch_blocked" | "tracker_rejected" => {
-                        ("danger", "banner danger")
-                    }
-                    _ => ("warn", "banner warn"),
-                };
                 let st = s_field(inf, &["state"]).to_string();
                 let cs = s_field(inf, &["client_state"]).to_string();
                 let (st_tone, st_icon, st_lbl) = transfer_status_visual(&st, &cs);
@@ -5195,60 +5260,7 @@ fn transfer_inspector_drawer(
                 let h_ren = h_tab.clone();
                 let h_cmt = h_tab.clone();
                 let h_ws = h_tab.clone();
-                let h_diag_re = h_tab;
-
                 let mut stack = Vec::new();
-                if !cause.is_empty() {
-                    let mut bkids = vec![k::div(
-                        "flex wrap",
-                        vec![
-                            sk::status_badge(
-                                diag_tone,
-                                crate::api::fmt_pre("Diagnosis: ", &(cause.replace('_', " "))),
-                            ),
-                            hk::span_ex("sensitive-text", "font-weight:600;", String::new(), dsum),
-                        ],
-                    )];
-                    if !dact.is_empty() {
-                        bkids.push(k::div_text("field-hint sensitive-text", dact));
-                    }
-                    bkids.push(d::el(
-                        "flex wrap g-6",
-                        vec![
-                            k::btn(
-                                "btn xs",
-                                "Reannounce",
-                                Box::new(move || {
-                                    spawn_inspect_ep(
-                                        app,
-                                        false,
-                                        "/reannounce",
-                                        json!({}),
-                                        "Reannounce sent",
-                                        "Reannounce failed",
-                                        false,
-                                        h_diag_re.clone(),
-                                        inspected_hash,
-                                        inspect_data,
-                                        inspect_diag,
-                                    );
-                                }),
-                            ),
-                            k::btn(
-                                "btn xs",
-                                "Fleet & VPN Console",
-                                Box::new(move || app.qbit_drawer_open.set(true)),
-                            ),
-                        ],
-                    ));
-                    stack.push(hk::div_role(
-                        banner_cls,
-                        "",
-                        "status",
-                        "",
-                        vec![sk::el_s("stack", "gap:4px;", bkids)],
-                    ));
-                }
                 stack.push(d::dyn_v_boxed(Box::new(move || {
                     let bar = piece_states.with(|st| render_piece_states_bar(st));
                     let av_summary = piece_avail.with(|av| {
@@ -5621,7 +5633,7 @@ fn transfer_inspector_drawer(
                     },
                 )
             })),
-            k::div_text("mono field-hint sensitive-text", hash),
+            k::div_text("mono field-hint sensitive-text transfer-hash", hash),
         ],
         k::btn(
             "btn sm",
@@ -5631,8 +5643,12 @@ fn transfer_inspector_drawer(
         vec![
             view! {
                 <div hidden=move || inspect_data.with(|v| v.get("info").is_none())>
-                    {action_row}{tab_bar}
-                    {usenet_retry::panel(inspected_hash, inspect_data, inspect_tab, transfers)}
+                    <div class="stack">
+                        {diagnosis}
+                        {usenet_retry::panel(inspected_hash, inspect_data, inspect_tab, transfers)}
+                        {d::details_box("queue-tools", "", d::text("Transfer actions"), vec![action_row])}
+                        {tab_bar}
+                    </div>
                 </div>
             }.into_any(),
             tab_body,
@@ -8029,6 +8045,20 @@ mod tests {
     }
 
     #[test]
+    fn focus_and_selection_follow_client_identity_across_reorders_and_filters() {
+        let a = TransferRow::from_value(&json!({"instance_id":"a", "info_hash":"same"}));
+        let b = TransferRow::from_value(&json!({"instance_id":"b", "info_hash":"same"}));
+        let key = a.key.clone();
+        let picked = BTreeSet::from([key.clone()]);
+        let mut rows = [a, b];
+        rows.swap(0, 1);
+        assert_eq!(focused_position(&rows, &key), Some(1));
+        assert_eq!(visible_targets(&rows, &picked), ["same"]);
+        assert_eq!(focused_position(&rows[..1], &key), None);
+        assert!(visible_targets(&rows[..1], &picked).is_empty());
+    }
+
+    #[test]
     fn transfer_bucket_and_filter_match_expected_states() {
         assert!(matches!(
             transfer_bucket("downloading", "stalledDL"),
@@ -8039,6 +8069,7 @@ mod tests {
             TransferBucket::Seeding
         ));
         let row = TransferRow {
+            key: "client\0h1".into(),
             hash: "h1".into(),
             name: "Item".into(),
             tracker: "t.org".into(),

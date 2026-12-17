@@ -817,3 +817,5 @@
   .req-detail-modal .req-detail-tagline { display: none; }
   .req-detail-modal .modal-foot { padding-block: 8px; }
 }
+
+main :is(h1,h2)[tabindex="-1"] { scroll-margin-top: calc(var(--topbar-h) + 12px); }

@@ -945,7 +945,15 @@ impl MonarrRuntime {
                 self.db.confirm_torrent_removal(&reference).await?;
             }
         }
-        Ok(json!(report))
+        let mut result = json!(report);
+        if dry_run {
+            // Use the precise reviewed subset, including sibling protection. Do not
+            // expose the private inode inventory or infer deletion from link counts.
+            result["files_to_remove"] = json!(report.verified_files.iter()
+                .filter_map(|(path, _)| path.file_name().map(|n| n.to_string_lossy()))
+                .collect::<Vec<_>>());
+        }
+        Ok(result)
     }
 
     #[cfg(feature = "guardian")]

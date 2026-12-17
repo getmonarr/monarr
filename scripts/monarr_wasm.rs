@@ -1,6 +1,6 @@
 //! Deterministic import-name shortening for the wasm-bindgen web target.
-//! Only parse the import section. Other sections can contain arbitrary bytes,
-//! including copies of a module and import name, and must stay byte-identical.
+//! Import shortening only edits the import section. The packaging pass also
+//! reads function lengths before splitting the on-demand views.
 
 use super::{Kind, Token};
 use std::{
@@ -90,6 +90,66 @@ impl<'a> Reader<'a> {
     fn descriptor(&mut self) -> Result<u8> {
         Ok(self.descriptor_info()?.0)
     }
+}
+
+/// LTO can give a shared callback (e.g. a signal getter in My Requests)
+/// the name of an identical admin closure. Splitting those leaves null table
+/// entries on cold links. Only defer substantial view bodies. Use the final
+/// binary lengths, as the optimizer can fold a large source view into a shim.
+pub(super) fn admin_functions<'a>(bytes: &[u8], symbols: &'a str) -> Result<Vec<&'a str>> {
+    let mut module = Reader(bytes);
+    if module.take(8)? != b"\0asm\x01\0\0\0" {
+        return Err("invalid WebAssembly module");
+    }
+    let mut imports = 0;
+    while !module.0.is_empty() {
+        let section = module.byte()?;
+        let len = module.uint()?;
+        let mut payload = Reader(module.take(len)?);
+        if section == 2 {
+            for _ in 0..payload.uint()? {
+                payload.name()?;
+                payload.name()?;
+                imports += usize::from(payload.descriptor()? == 0);
+            }
+        } else if section == 10 {
+            let mut sizes = vec![0; imports];
+            for _ in 0..payload.uint()? {
+                let size = payload.uint()?;
+                payload.take(size)?;
+                sizes.push(size);
+            }
+            let mut names = Vec::new();
+            for line in symbols.lines() {
+                let (index, name) = line.split_once(':').ok_or("invalid symbol map")?;
+                let index: usize = index.parse().map_err(|_| "invalid function index")?;
+                let size = *sizes.get(index).ok_or("symbol outside function table")?;
+                if size < 512 || !name.contains("::{{closure}}") {
+                    continue;
+                }
+                let Some(view) = name.strip_prefix("monarr_ui::views::") else {
+                    continue;
+                };
+                if matches!(
+                    view.split("::").next(),
+                    Some(
+                        "ops"
+                            | "livetv"
+                            | "settings_profiles"
+                            | "settings_indexers"
+                            | "settings_system"
+                            | "transition"
+                    )
+                ) {
+                    names.push(name);
+                }
+            }
+            return (!names.is_empty())
+                .then_some(names)
+                .ok_or("no on-demand views found");
+        }
+    }
+    Err("missing WebAssembly code section")
 }
 
 fn push_u32(value: usize, out: &mut Vec<u8>) -> Result<()> {

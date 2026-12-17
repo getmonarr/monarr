@@ -1,5 +1,6 @@
 /* Transfer queue. Keep the virtualized row sizes in sync with the renderer. */
 .pipeline-transfers { min-width: 0; }
+.transfer-hash { overflow-wrap:anywhere; white-space:normal; }
 .queue-actions,
 .queue-filters {
   display: flex;
@@ -118,22 +119,64 @@
   }
   .pipeline-transfers .vscroll-table th:nth-child(8) { z-index:3; }
 }
+.pipeline-transfers .queue-sort { display:none; }
+.pipeline-transfers .drawer-body .banner { overflow-wrap:anywhere; }
+.pipeline-transfers .drawer-body .banner .btn { justify-self:start; align-self:start; }
+
 @media (max-width:700px) {
+  /* A fixed-height card keeps the virtual window aligned. Detail metrics
+     stay available in Inspect, with all sorts in the compact header. */
+  .pipeline-transfers .vscroll-table > table {
+    display:block;
+    min-width:0;
+    width:100%;
+  }
   .pipeline-transfers .vscroll-table :is(thead,tbody) { display:block; }
+  .pipeline-transfers .vscroll-table thead {
+    position:sticky;
+    top:0;
+    z-index:3;
+    background:var(--bg-surface);
+  }
   .pipeline-transfers .vscroll-table tr:not(.vpad-row) {
     display:grid;
-    grid-template-columns:36px minmax(228px,calc(100vw - 84px)) 9rem 9rem 9rem 7rem 8rem;
+    grid-template-columns:44px minmax(0,1fr);
     align-items:center;
   }
-  .pipeline-transfers .vscroll-table thead { position:sticky; top:0; z-index:3; background:var(--bg-surface); }
-  .pipeline-transfers .vscroll-table th:nth-child(n) { width:auto; }
-  .pipeline-transfers .vscroll-table th:nth-child(8) { display:none; }
-  .pipeline-transfers .vscroll-table tbody tr.clickable {
-    grid-template-rows:54px 46px;
-    height:100px !important;
+  .pipeline-transfers .vscroll-table th { position:static; padding:4px; }
+  .pipeline-transfers .vscroll-table th:not(:first-child,.queue-sort) { display:none; }
+  .pipeline-transfers .vscroll-table .queue-sort { display:block; min-width:0; }
+  .pipeline-transfers .queue-sort select { min-width:0; flex:1; min-height:44px; }
+  .pipeline-transfers .vscroll-table input[type=checkbox] { width:24px; height:24px; margin:0; }
+  .pipeline-transfers .vscroll-table :is(th,td):first-child { text-align:center; padding-inline:0; }
+  .pipeline-transfers .vscroll-table tr.clickable {
+    grid-template-columns:44px minmax(0,2fr) minmax(0,3fr);
+    grid-template-rows:54px 42px 54px;
+    height:152px !important;
     border-bottom:1px solid var(--border);
   }
-  .pipeline-transfers .vscroll-table tr.clickable td { border:none; padding:4px 6px; min-width:0; }
-  .pipeline-transfers .vscroll-table tr.clickable td:nth-child(8) { grid-column:1 / 3; grid-row:2; }
-  .pipeline-transfers .vscroll-table tr.clickable td:nth-child(8) .btn { min-height:38px; flex:1; }
+  .pipeline-transfers .vscroll-table tr.clickable td {
+    border:none;
+    padding:4px 6px;
+    min-width:0 !important;
+    overflow:hidden;
+  }
+  .pipeline-transfers .vscroll-table td:nth-child(2) { grid-column:2 / -1; }
+  .pipeline-transfers .vscroll-table td:nth-child(3) { grid-column:1 / 3; }
+  .pipeline-transfers .vscroll-table td:nth-child(3) .badge {
+    max-width:100%;
+    overflow:hidden;
+    text-overflow:ellipsis;
+  }
+  .pipeline-transfers .vscroll-table td:nth-child(4) .mono {
+    white-space:nowrap;
+    overflow:hidden;
+    text-overflow:ellipsis;
+  }
+  .pipeline-transfers .vscroll-table td:is(:nth-child(5),:nth-child(6),:nth-child(7)) { display:none; }
+  .pipeline-transfers .vscroll-table td:nth-child(8) { grid-column:1 / -1; }
+  .pipeline-transfers .vscroll-table td:nth-child(8) .btn { flex:1; }
+  .pipeline-transfers :is(.queue-sort,.batch-bar,.drawer-body,.vscroll-table) .btn { min-height:44px; }
+  .pipeline-transfers .batch-bar { position:static; min-width:0; }
+  .pipeline-transfers .batch-bar :is(input,select) { min-width:0; max-width:100%; }
 }

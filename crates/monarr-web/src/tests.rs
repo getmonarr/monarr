@@ -2019,10 +2019,12 @@ async fn dashboard_summaries_count_visible_matches_before_paging_without_sending
     let mut busy = make_transfer("2", "Two", None, &[], "downloading", None);
     busy.download_rate_bps = 100;
     busy.upload_rate_bps = 29;
+    let mut stalled = make_transfer("3", "Three", None, &[], "downloading", None);
+    stalled.client_state = Some("stalledDL".into());
     *tc.transfers.write().await = vec![
         seed,
         busy,
-        make_transfer("3", "Three", None, &[], "downloading", None),
+        stalled,
         make_transfer("4", "Four", None, &[], "paused", None),
     ];
     let app = build_router(
@@ -2046,6 +2048,11 @@ async fn dashboard_summaries_count_visible_matches_before_paging_without_sending
         (
             "/api/v1/transfers?summary=true",
             json!({"total": 4, "active": 3, "download_rate_bps": 100, "upload_rate_bps": 100}),
+        ),
+        (
+            "/api/v1/transfers?summary=true&attention=true",
+            json!({"total": 4, "active": 3, "download_rate_bps": 100, "upload_rate_bps": 100,
+                "blocked": 1, "attention": [{"info_hash":"3","name":"Three","state":"Stalled"}]}),
         ),
         (
             "/api/v1/transfers?summary=true&state=downloading&limit=1",

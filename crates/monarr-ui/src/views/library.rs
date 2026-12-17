@@ -711,13 +711,24 @@ fn poster_card_view(
     if !right_corner.is_empty() {
         corner.push(el("flex g-4 ai-c", right_corner));
     }
-    let pct_str = fmt_fixed0(pct);
-    let sub_txt = if yr > 0 {
-        crate::api::sbuf!(yr, " · ", pct_str, "%")
-    } else {
-        crate::api::fmt_suf(&(pct_str), "%")
-    };
     let is_show = canonical_item_kind(&it) == "tv";
+    let meta = &it["metadata_json"];
+    let episodes = i_field(meta, &["episode_count"]);
+    let available = if is_show && episodes > 0 && meta.get("episode_file_count").and_then(Value::as_i64).is_some() {
+        format!("{} of {episodes} episodes available", i_field(meta, &["episode_file_count"]))
+    } else if pct >= 100.0 || s_field(&it, &["status"]) == "available" {
+        "Available".to_string()
+    } else if pct > 0.0 {
+        format!("{}% available", fmt_fixed0(pct))
+    } else {
+        match s_field(&it, &["status"]) {
+            "partial" | "partially_available" => "Partially available",
+            "wanted" | "missing" => "Waiting for media",
+            "downloading" => "Downloading",
+            _ => "Availability unknown",
+        }.to_string()
+    };
+    let sub_txt = if yr > 0 { format!("{yr} · {available}") } else { available };
     let mut meta = vec![
         library_title("poster-title sensitive-text", title),
         div_t("poster-sub", sub_txt),
@@ -756,13 +767,7 @@ fn poster_card_view(
                 vec![
                     art,
                     el("poster-corner", corner),
-                    progress_bar(
-                        pct,
-                        "poster-progress",
-                        "poster-progress-bar",
-                        pct.round() as i64,
-                        100,
-                    ),
+
                 ],
             ),
             el("poster-meta", meta),
@@ -783,10 +788,10 @@ fn overlay_thumb(label: &'static str, url: String, alt: &'static str) -> AnyView
 pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
     let app = expect_context::<AppState>();
     let tabs: Vec<AnyView> = [
+        (LibraryTab::All, "All Media", IconKind::Library),
         (LibraryTab::Tv, "Series", IconKind::Tv),
         (LibraryTab::Movies, "Movies", IconKind::Movie),
         (LibraryTab::Youtube, "YouTube & Feeds", IconKind::Youtube),
-        (LibraryTab::All, "All Media", IconKind::Library),
         (
             LibraryTab::Collections,
             "Collections & Overlays",
@@ -1363,7 +1368,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                         "Bucket",
                         "Year",
                         "Monitored",
-                        "Progress",
+                        "Availability",
                         "Profile",
                     ],
                     rows,

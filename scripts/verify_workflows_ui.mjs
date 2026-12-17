@@ -25,6 +25,7 @@ class MockElement {
     this.placeholder = '';
     this.textContent = '';
     this.classList = {
+      contains: cls => this.className.split(/\s+/).includes(cls),
       toggle: (cls, force) => {
         const set = new Set(this.className.split(/\s+/).filter(Boolean));
         if (force === undefined ? !set.has(cls) : force) set.add(cls);
@@ -783,9 +784,12 @@ async function runBootHarness(sourceText) {
     'location',
     'localStorage',
     'MutationObserver',
+    'ResizeObserver',
+    'requestAnimationFrame',
     rewritten,
   );
-  runner(spyInit, spyImport, docProxy, window, globalThis.location, storage, MockMutationObserver);
+  runner(spyInit, spyImport, docProxy, window, globalThis.location, storage, MockMutationObserver,
+    class { observe() {} disconnect() {} }, callback => setTimeout(callback, 0));
   await flush();
   return {importedUrls, observers, appEl, gate};
 }
@@ -803,6 +807,7 @@ assert.equal(document.getElementById('monarr-boot-splash'), null, 'boot splash m
 
 const wfNav = document.getElementById('monarr-workflows-bar');
 assert.ok(wfNav, '#monarr-workflows-bar must be mounted inline by monarr_boot.js');
+assert.equal(wfNav.findOne(e => e.tagName === 'SUMMARY').textContent, 'More tools');
 assert.equal(wfNav.hidden, true, 'workflows bar must stay hidden while .auth-gate is shown');
 const pillLabels = wfNav.findAll(e => e.tagName === 'BUTTON').map(b => [b.dataset.workflow, b.textContent]);
 assert.deepEqual(pillLabels, [
@@ -826,6 +831,9 @@ const usenetPill = wfNav.findOne(e => e.dataset.workflow === 'usenet');
 const mediaPill = wfNav.findOne(e => e.dataset.workflow === 'media');
 assert.ok(usenetPill.className.includes('primary'), 'active /pipeline route must highlight Usenet pill');
 assert.equal(mediaPill.className.includes('primary'), false);
+globalThis.location.pathname = '/pipeline/transfers';
+for (const obs of cleanBoot.observers) obs.trigger();
+assert.equal(usenetPill.className.includes('primary'), false, 'Transfers is not the Usenet tool');
 assert.equal(cleanBoot.importedUrls.length, 0, 'still 0 eager imports before user click');
 assert.equal(calls.length, 0, 'still 0 fetches before user click');
 
@@ -840,7 +848,7 @@ assert.ok(usenetDialog.findOne(e => e.id === 'monarr-workflow-title').textConten
 
 // (7c) Mutated boot with eager startup import is caught by the runtime spy harness.
 const mutatedBootSrc = bootSrc.replace(
-  /await init\([^)]+\);/,
+  /await primary;/,
   "$& await import('/assets/monarr-workflows.js?v=__WORKFLOWS_V__');",
 );
 const mutatedBoot = await runBootHarness(mutatedBootSrc);

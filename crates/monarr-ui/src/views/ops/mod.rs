@@ -48,35 +48,48 @@ fn btn_expanded_kids(
     .into_any()
 }
 
-#[component]
-pub fn OpsView(tab: Signal<OpsTab>) -> impl IntoView {
-    let app = expect_context::<AppState>();
-
-    let mut tab_btns: Vec<AnyView> = [
-        (OpsTab::Guardian, "Guardian"),
+pub(super) fn manage_nav(app: AppState) -> AnyView {
+    let mut tab_btns = vec![dom::subnav_tab(
+        Box::new(move || matches!(app.route.get(), Route::Settings(_))),
+        "Settings",
+        Box::new(move || app.navigate(Route::Settings(SettingsTab::Setup))),
+    )];
+    tab_btns.push(dom::subnav_tab(
+        Box::new(move || app.route.get() == Route::Requests(crate::state::RequestsTab::Users)),
+        "Users & invites",
+        Box::new(move || app.navigate(Route::Requests(crate::state::RequestsTab::Users))),
+    ));
+    tab_btns.extend([
+        (OpsTab::Guardian, "Seeding protection"),
         (OpsTab::Automation, "Automation"),
         (OpsTab::Plex, "Plex"),
     ]
     .into_iter()
     .map(|(t, lbl)| {
         dom::subnav_tab(
-            Box::new(move || tab.get() == t),
+            Box::new(move || app.route.get() == Route::Ops(t)),
             lbl,
             Box::new(move || app.navigate(Route::Ops(t))),
         )
-    })
-    .collect();
+    }));
 
     tab_btns.push(k::show_if(
         Box::new(move || app.is_module_compiled("live-tv")),
         Box::new(move || {
             dom::subnav_tab(
-                Box::new(move || matches!(tab.get(), OpsTab::LiveTv(_))),
+                Box::new(move || matches!(app.route.get(), Route::Ops(OpsTab::LiveTv(_)))),
                 "Live TV",
                 Box::new(move || app.navigate(Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)))),
             )
         }),
     ));
+
+    k::div("subnav-bar", vec![k::div("subnav-tabs", tab_btns)])
+}
+
+#[component]
+pub fn OpsView(tab: Signal<OpsTab>) -> impl IntoView {
+    let app = expect_context::<AppState>();
 
     let body = k::dyn_v(Box::new(move || match tab.get() {
         OpsTab::Guardian => guardian_workspace(),
@@ -143,7 +156,7 @@ pub fn OpsView(tab: Signal<OpsTab>) -> impl IntoView {
     k::div(
         "",
         vec![
-            k::div("subnav-bar", vec![k::div("subnav-tabs", tab_btns)]),
+            manage_nav(app),
             body,
         ],
     )

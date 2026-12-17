@@ -345,37 +345,40 @@ impl Route {
 
     pub fn title(&self) -> &'static str {
         match self {
-            Route::Overview => "System Overview",
+            Route::Overview => "Home",
             Route::Library(LibraryTab::Tv) => "Library · TV Series",
             Route::Library(LibraryTab::Movies) => "Library · Movies",
             Route::Library(LibraryTab::Youtube) => "Library · YouTube & Feeds",
             Route::Library(LibraryTab::All) => "Library · All Media",
             Route::Library(LibraryTab::Collections) => "Library · Collections & Overlays",
             Route::Library(LibraryTab::Schedule) => "Calendar",
-            Route::Requests(_) => "Discover & Requests",
-            Route::Pipeline(PipelineTab::Transfers) => "Pipeline · Transfers",
-            Route::Pipeline(PipelineTab::Wanted) => "Pipeline · Wanted & Subtitles",
-            Route::Pipeline(PipelineTab::CrossSeed) => "Pipeline · Cross-Seed",
-            Route::Pipeline(PipelineTab::History) => "Pipeline · History & Blocklist",
+            Route::Requests(RequestsTab::Discover) => "Discover",
+            Route::Requests(RequestsTab::Requests) => "Activity · Requests",
+            Route::Requests(RequestsTab::Issues) => "Activity · Issues",
+            Route::Requests(RequestsTab::Users) => "Manage · Users & invites",
+            Route::Pipeline(PipelineTab::Transfers) => "Activity · Transfers",
+            Route::Pipeline(PipelineTab::Wanted) => "Activity · Wanted & Subtitles",
+            Route::Pipeline(PipelineTab::CrossSeed) => "Activity · Cross-Seed",
+            Route::Pipeline(PipelineTab::History) => "Activity · History & Blocklist",
             Route::Globe => "Swarm Globe",
-            Route::Ops(OpsTab::Guardian) => "Operations · HnR Guardian & BTN",
-            Route::Ops(OpsTab::Automation) => "Operations · Automation & IRC",
-            Route::Ops(OpsTab::Plex) => "Operations · Plex Server",
-            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)) => "Operations · Live TV Dashboard",
-            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio)) => "Operations · Live TV Studio",
-            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Guide)) => "Operations · Live TV EPG Guide",
-            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dvr)) => "Operations · Live TV DVR",
-            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Vod)) => "Operations · Live TV VOD & Series",
+            Route::Ops(OpsTab::Guardian) => "Manage · Seeding protection",
+            Route::Ops(OpsTab::Automation) => "Manage · Automation & IRC",
+            Route::Ops(OpsTab::Plex) => "Manage · Plex Server",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)) => "Manage · Live TV Dashboard",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio)) => "Manage · Live TV Studio",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Guide)) => "Manage · Live TV EPG Guide",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dvr)) => "Manage · Live TV DVR",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Vod)) => "Manage · Live TV VOD & Series",
             Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints)) => {
-                "Operations · Live TV Sources & Endpoints"
+                "Manage · Live TV Sources & Endpoints"
             }
-            Route::Settings(SettingsTab::Indexers) => "Settings · Indexers & Scorer",
-            Route::Settings(SettingsTab::Profiles) => "Settings · Media preferences",
-            Route::Settings(SettingsTab::Vault) => "Settings · Secrets Vault",
-            Route::Settings(SettingsTab::Notifications) => "Settings · Notifications",
-            Route::Settings(SettingsTab::Setup) => "Settings · Setup & Modules",
-            Route::Settings(SettingsTab::Transition) => "Settings · Transition Studio",
-            Route::Settings(SettingsTab::System) => "Settings · System & MCP",
+            Route::Settings(SettingsTab::Indexers) => "Manage · Indexers & Scorer",
+            Route::Settings(SettingsTab::Profiles) => "Manage · Media preferences",
+            Route::Settings(SettingsTab::Vault) => "Manage · Secrets Vault",
+            Route::Settings(SettingsTab::Notifications) => "Manage · Notifications",
+            Route::Settings(SettingsTab::Setup) => "Manage · Setup & Modules",
+            Route::Settings(SettingsTab::Transition) => "Manage · Migration",
+            Route::Settings(SettingsTab::System) => "Manage · System & MCP",
         }
     }
 }
@@ -624,6 +627,7 @@ pub struct AppState {
     pub delete_target: RwSignal<Option<DeleteTarget>>,
     pub transfer_remove_target: RwSignal<Option<TransferRemoveTarget>>,
     pub focus_transfer_hash: RwSignal<Option<String>>,
+    pub request_filter: RwSignal<String>,
     pub transfer_add_open: RwSignal<bool>,
     pub torrent_create_open: RwSignal<bool>,
     pub qbit_drawer_open: RwSignal<bool>,
@@ -713,6 +717,7 @@ impl AppState {
             delete_target: RwSignal::new(None),
             transfer_remove_target: RwSignal::new(None),
             focus_transfer_hash: RwSignal::new(None),
+            request_filter: RwSignal::new(String::new()),
             transfer_add_open: RwSignal::new(false),
             torrent_create_open: RwSignal::new(false),
             qbit_drawer_open: RwSignal::new(false),
@@ -771,6 +776,7 @@ impl AppState {
     }
 
     pub fn end_session_notifications(&self) {
+        self.request_filter.set(String::new());
         self.session_generation.update(|n| *n = n.wrapping_add(1));
         self.module_epoch.update(|n| *n += 1);
         self.module_change.set(None);

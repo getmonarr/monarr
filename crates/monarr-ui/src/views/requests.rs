@@ -13,19 +13,6 @@ mod suggestions;
 // Local Non-Generic AnyView & Async Helpers (Zero Generic Monomorphization)
 // ---------------------------------------------------------------------------
 
-fn subnav_btn(
-    tab: Signal<RequestsTab>,
-    target: RequestsTab,
-    label: &'static str,
-    app: AppState,
-) -> AnyView {
-    d::subnav_tab(
-        Box::new(move || tab.get() == target),
-        label,
-        Box::new(move || app.navigate(Route::Requests(target))),
-    )
-}
-
 fn num_input_ex(
     cls: &'static str,
     min: &'static str,
@@ -353,6 +340,8 @@ struct ReqState {
     submitted_q: RwSignal<String>,
     submitted_kind: RwSignal<String>,
     discover_items: PortalRead,
+    series_items: PortalRead,
+    receipt: RwSignal<Option<String>>,
     req_items: PortalRead,
     tracking: PortalRead,
     issues: PortalRead,
@@ -385,10 +374,12 @@ impl ReqState {
             issue_cursors: RwSignal::new(Vec::new()),
             quota: PortalRead::new(),
             discover_q: d::sig_str(""),
-            discover_kind: d::sig_str("movie"),
+            discover_kind: d::sig_str("all"),
             submitted_q: d::sig_str(""),
-            submitted_kind: d::sig_str("movie"),
+            submitted_kind: d::sig_str("all"),
             discover_items: PortalRead::new(),
+            series_items: PortalRead::new(),
+            receipt: d::sig_opt_str(),
             req_items: PortalRead::new(),
             tracking: PortalRead::new(),
             issues: PortalRead::new(),
@@ -417,6 +408,7 @@ impl ReqState {
 
     fn run_discover(&self) {
         self.discover_items.reset();
+        self.series_items.reset();
         self.submitted_kind.set(self.discover_kind.get_untracked());
         self.submitted_q
             .set(self.discover_q.get_untracked().trim().to_string());
@@ -433,6 +425,7 @@ impl ReqState {
         let id = epoch.get_untracked();
         let tid = tmdb_id_of(&it);
         let kind = norm_kind(&it);
+        self.receipt.set(None);
         self.selected_item.set(it);
         self.req_is_4k.set(false);
         self.req_seasons.set(String::new());
@@ -538,30 +531,30 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
         // Refresh the submitted search, not the draft currently being typed.
         let q = st.submitted_q.get();
         let kind = st.submitted_kind.get_untracked();
-        let url = if q.is_empty() {
-            "/api/v1/discover/trending".into()
+        if q.is_empty() {
+            let url = if kind == "tv" {
+                "/api/v1/discover/tv"
+            } else {
+                "/api/v1/discover/trending"
+            };
+            read_portal(url.into(), st.discover_items, search_epoch);
         } else {
-            crate::api::sbuf!("/api/v1/discover/search?q=", url_encode(&q), "&kind=", kind)
-        };
-        read_portal(url, st.discover_items, search_epoch);
+            for (source, read) in [("movie", st.discover_items), ("tv", st.series_items)] {
+                if kind == "all" || source == kind {
+                    let url = crate::api::sbuf!("/api/v1/discover/search?q=", url_encode(&q), "&kind=", source);
+                    read_portal(url, read, search_epoch);
+                }
+            }
+        }
     });
 
-    // Non-admin users already have the portal header or bottom bar.
+    // Keep the same secondary navigation on every page in a workspace.
     let subnav = if app.auth.get_untracked().is_admin {
-        d::el(
-            "subnav-bar",
-            vec![d::dyn_v_boxed(Box::new(move || {
-                let mut btns = vec![
-                    subnav_btn(tab, RequestsTab::Discover, "Discover", app),
-                    subnav_btn(tab, RequestsTab::Requests, "Requests", app),
-                    subnav_btn(tab, RequestsTab::Issues, "Issues", app),
-                ];
-                if is_admin(app) {
-                    btns.push(subnav_btn(tab, RequestsTab::Users, "Users & Invites", app));
-                }
-                d::el("subnav-tabs", btns)
-            }))],
-        )
+        d::dyn_v(move || match tab.get() {
+            RequestsTab::Users => super::ops::manage_nav(app),
+            RequestsTab::Requests | RequestsTab::Issues => super::pipeline::activity_nav(app),
+            RequestsTab::Discover => d::empty(),
+        })
     } else {
         d::empty()
     };
@@ -655,17 +648,27 @@ fn quota_text(q: &Value) -> String {
 fn render_discover_tab(app: AppState, st: ReqState, sug: suggestions::SuggestionsState) -> AnyView {
     let available = Memo::new(move |_| requests_portal_available(app));
     d::dyn_v(move || {
-        if !available.get() {
-            return d::el("card", vec![unavailable(app)]);
+        let mut content = Vec::new();
+        if is_admin(app) && !available.get() {
+            content.push(d::el("card discovery-add", vec![
+                d::el("", vec![
+                    d::h2_cls("workspace-title", vec![d::text("Add to library")]),
+                    d::p_t("workspace-description", "Find a series, movie, channel or podcast, or enter a title manually.".into()),
+                ]),
+                d::btn("btn primary", "Find & Add", move || app.open_find_add("")),
+            ]));
         }
-        discover_workspace(app, st, sug)
+        if available.get() {
+            content.push(discover_workspace(app, st, sug));
+        } else {
+            content.push(d::el("card", vec![unavailable(app)]));
+        }
+        d::el("stack discovery-workspace", content)
     })
 }
 
 fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::SuggestionsState) -> AnyView {
-    let heading = d::el(
-        "workspace-heading",
-        vec![d::el(
+    let mut heading_items = vec![d::el(
             "",
             vec![
                 d::h2_cls("workspace-title", vec![d::text("Find a title")]),
@@ -674,8 +677,13 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
                     "Open a movie or TV series to check availability or request it.".into(),
                 ),
             ],
-        )],
-    );
+        )];
+    if is_admin(app) {
+        heading_items.push(d::btn("btn", "Find & Add", move || {
+            app.open_find_add(st.discover_q.get_untracked().trim());
+        }));
+    }
+    let heading = d::el("workspace-heading", heading_items);
     let search = d::el_role(
         "portal-search-bar",
         "search",
@@ -694,7 +702,7 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
                 "",
                 "Media type",
                 st.discover_kind,
-                &[("movie", "Movies"), ("tv", "TV series")],
+                &[("all", "All titles"), ("movie", "Movies"), ("tv", "TV series")],
             ),
             d::btn("btn primary", "Search", move || st.run_discover()),
         ],
@@ -716,19 +724,51 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
         sug,
         std::sync::Arc::new(move |it| st.open_discover_detail(it)),
     );
-    let grid = d::dyn_v_boxed(Box::new(move || {
+    let grid = d::dyn_v(move || {
         let q = st.submitted_q.get();
         let kind = st.submitted_kind.get_untracked();
-        let trending = q.is_empty();
-        let value = match portal_response(
-            app,
-            st.discover_items,
-            if trending {
-                "Loading trending titles…"
-            } else {
-                "Searching…"
-            },
-        ) {
+        let mut sections = Vec::new();
+        if q.is_empty() {
+            let tv = kind == "tv";
+            sections.push(discover_results(app, st, st.discover_items, if tv { "tv" } else { "movie" }, &q));
+        } else {
+            sections.push(d::el("workspace-heading request-results", vec![
+                d::h3_t("", format!("Results for “{q}”")),
+                d::btn("btn", "Clear search", move || {
+                    st.discover_q.set(String::new());
+                    st.run_discover();
+                }),
+            ]));
+            for (source, read) in [("movie", st.discover_items), ("tv", st.series_items)] {
+                if kind == "all" || source == kind {
+                    sections.push(discover_results(app, st, read, source, &q));
+                }
+            }
+        }
+        d::el("stack", sections)
+    });
+    d::el(
+        "request-discovery",
+        vec![
+            d::el("card request-search", vec![heading, search, quota]),
+            grid,
+            panel,
+        ],
+    )
+}
+
+// The API searches one type at a time. Keep successful results usable when
+// the other source is unavailable, and never treat a failure as an empty list.
+fn discover_results(app: AppState, st: ReqState, read: PortalRead, kind: &'static str, q: &str) -> AnyView {
+    let trending = q.is_empty();
+    let label = match (kind, trending) {
+        ("tv", true) => "Explore TV series",
+        ("tv", false) => "TV series",
+        (_, true) => "Trending movies",
+        _ => "Movies",
+    };
+    let results = d::dyn_v(move || {
+        let value = match portal_response(app, read, if trending { "Loading titles…" } else { "Searching…" }) {
             Ok(value) => value,
             Err(view) => return view,
         };
@@ -737,53 +777,27 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
             // The server checks the shared queue. Older feeds can still contain
             // tracked rows, especially during upgrades. Keep direct search intact.
             list.retain(|row| {
-                let kind = s_field(row, &["media_type", "kind"]);
+                let row_kind = s_field(row, &["media_type", "kind"]);
                 let status = s_field(row, &["monarr_status", "availability_status", "availability"]);
-                (kind.is_empty() || kind.eq_ignore_ascii_case("movie"))
+                (row_kind.is_empty() || norm_kind(row) == kind)
                     && matches!(status, "" | "not_requested")
                     && !["queued_hd", "queued_4k", "has_request", "in_library", "available_on_plex"]
                         .iter()
                         .any(|key| b_field(row, &[*key]))
             });
         }
-        let mut results = vec![d::h3_t(
-            "",
-            if trending {
-                "Trending".into()
-            } else {
-                let label = if kind == "tv" { "TV series" } else { "Movies" };
-                crate::api::sbuf!(label, " matching “", q, "” · ", list.len())
-            },
-        )];
-        if !trending {
-            results.push(d::btn("btn", "Show trending", move || {
-                st.discover_q.set(String::new());
-                st.run_discover();
-            }));
-        }
-        let results = d::el("workspace-heading request-results", results);
         if list.is_empty() {
-            return d::el(
-                "stack",
-                vec![
-                    results,
-                    d::p_t(
-                        "workspace-description",
-                        if trending {
-                            "No new trending movies right now. Search above to see all titles."
-                        } else {
-                            "No matches. Check the spelling or try the other media type."
-                        }
-                        .into(),
-                    ),
-                ],
-            );
+            return d::p_t("workspace-description", if trending {
+                "No new titles right now. Search above to check availability."
+            } else {
+                "No matches. Try another title or check the spelling."
+            }.into());
         }
         let cards = list
             .into_iter()
             .map(|mut it| {
-                if !trending && s_field(&it, &["media_type", "kind"]).is_empty() {
-                    insert_nonempty_str(&mut it, "kind", &kind);
+                if s_field(&it, &["media_type", "kind"]).is_empty() {
+                    insert_nonempty_str(&mut it, "kind", kind);
                 }
                 let title = s_field(&it, &["title", "name"]).to_string();
                 let kind = if norm_kind(&it) == "tv" {
@@ -822,16 +836,9 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
                 )
             })
             .collect();
-        d::el("stack", vec![results, d::el("poster-grid", cards)])
-    }));
-    d::el(
-        "request-discovery",
-        vec![
-            d::el("card request-search", vec![heading, search, quota]),
-            grid,
-            panel,
-        ],
-    )
+        d::el("poster-grid", cards)
+    });
+    d::el("stack request-results", vec![d::h3_t("", label.into()), results])
 }
 
 #[derive(Clone, Copy)]
@@ -841,8 +848,7 @@ struct RequestPages {
 }
 
 impl RequestPages {
-    fn new() -> Self {
-        let query = d::sig_str("");
+    fn new(query: RwSignal<String>) -> Self {
         let page = RwSignal::new(0);
         Effect::new(move |_| {
             let _ = query.get();
@@ -903,15 +909,27 @@ impl RequestPages {
     }
 }
 
-fn tracking_panel(app: AppState, st: ReqState) -> AnyView {
-    let pages = RequestPages::new();
+fn tracking_next(row: &Value, admin: bool) -> &str {
+    let next = s_field(row, &["next"]);
+    match s_field(row, &["stage"]) {
+        "Action needed" if !admin => "The server administrator needs to review this download.",
+        "Action needed" => "Review the held or stalled transfer in Activity.",
+        "Available" if b_field(row, &["available_on_plex"]) => "Open Plex to watch this title.",
+        "Available" if !admin => "Look for this title in your media player.",
+        _ => next,
+    }
+}
+
+fn tracking_panel(app: AppState, st: ReqState, query: RwSignal<String>) -> AnyView {
+    let pages = RequestPages::new(query);
     let item = d::sig_null();
     let open = d::sig_bool(false);
     d::el("card stack",vec![
         d::div_t("card-title", "Shared tracking".into()),
         d::p_t("field-hint", "One row per title being monitored, acquired or requested. Imports and collections do not use anyone’s quota.".into()),
-        pages.input("Filter by title, type, source or stage"),
+
         d::dyn_v(move || {
+            if !requests_portal_available(app) { return d::empty(); }
             let response = match portal_response(app, st.tracking, "Checking shared tracking…") {
                 Ok(value) => value,
                 Err(view) => return view,
@@ -924,7 +942,7 @@ fn tracking_panel(app: AppState, st: ReqState) -> AnyView {
                 let mut source = s_field(&r, &["source"]).to_string();
                 if b_field(&r,&["has_request"]) && source != "Request" { source.push_str(" + request"); }
                 let stage = s_field(&r,&["stage"]).to_string();
-                let next = s_field(&r,&["next"]).to_string();
+                let next = tracking_next(&r, is_admin(app)).to_string();
                 let kind = norm_kind(&r);
                 d::tr_cells(vec![
                     d::td_t("sensitive-text",title), d::td_t("", kind.into()),
@@ -937,11 +955,18 @@ fn tracking_panel(app: AppState, st: ReqState) -> AnyView {
         d::modal_narrow(open, "Tracking details", move || {
             let r = item.get_untracked();
             let mut lines = Vec::new();
-            for (field,label) in [("title","Title"),("source","Source"),("stage","Stage"),("date","Release reference"),("next","Next step")] {
+            for (field,label) in [("title","Title"),("source","Source"),("stage","Stage"),("date","Release reference")] {
                 let text = s_field(&r,&[field]);
                 if !text.is_empty() {
                     lines.push(d::div_t("sensitive-text",format!("{label} · {text}")));
                 }
+            }
+            lines.push(d::p_t("", tracking_next(&r, is_admin(app)).into()));
+            if is_admin(app) && s_field(&r, &["stage"]) == "Action needed" {
+                lines.push(d::btn("btn primary", "Open transfers", move || {
+                    open.set(false);
+                    app.navigate(Route::Pipeline(crate::state::PipelineTab::Transfers));
+                }));
             }
             lines.push(d::div_t("field-hint", if b_field(&r,&["has_request"]) {
                 "Includes a formal request. Removing a request does not stop catalog monitoring.".into()
@@ -976,11 +1001,21 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
         }),
     );
 
-    let pages = RequestPages::new();
-    d::el(
-        "stack",
+    // Consume the handoff once. Titles never go into history or persistent storage.
+    let query = RwSignal::new(app.request_filter.get_untracked());
+    app.request_filter.set(String::new());
+    let pages = RequestPages::new(query);
+    let filter = d::el("request-filter", vec![
+        pages.input("Filter requests and shared tracking"),
+        d::show_if(move || !query.get().is_empty(), move || {
+            d::btn("btn", "Clear filter", move || query.set(String::new()))
+        }),
+    ]);
+    let remove_open = d::sig_bool(false);
+    let remove_target = RwSignal::new((String::new(), String::new()));
+    let requests = d::el(
+        "card stack",
         vec![
-            tracking_panel(app,st),
             d::el(
                 "card-head",
                 vec![
@@ -988,8 +1023,8 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                     sync_btn,
                 ],
             ),
-            d::div_t("field-hint", "Approval accepts a request. A title is ready only when available. Removing a request leaves library monitoring in place.".into()),
-            pages.input("Filter formal requests"),
+            d::div_t("field-hint", "Approved titles may still be downloading. Look for Available to start watching. Removing a request leaves library monitoring in place.".into()),
+
             d::dyn_v_boxed(Box::new(move || {
                 if !requests_portal_available(app) {
                     return unavailable(app);
@@ -1016,7 +1051,8 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                     .map(|r| {
                         let id = s_field(&r, &["id"]).to_string();
                         let title = s_field(&r, &["title"]).to_string();
-                        let kind = s_field(&r, &["kind", "media_type"]).to_string();
+                        let mut kind = s_field(&r, &["kind", "media_type"]).to_string();
+                        if b_field(&r, &["is_4k"]) { kind.push_str(" · 4K"); }
                         let user = s_field(&r, &["requested_by", "username"]).to_string();
                         let status = s_field(&r, &["status"]).to_string();
                         let reason = s_field(&r, &["declined_reason"]).to_string();
@@ -1104,19 +1140,8 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                                     st.req_busy_id,
                                     id_sv,
                                     Box::new(move || {
-                                        let i = id_sv.get_value();
-                                        run_id_toast_api(
-                                            app,
-                                            st.req_busy_id,
-                                            i.clone(),
-                                            "DELETE",
-                                            crate::api::fmt_pre(
-                                                "/api/v1/request/",
-                                                &(url_encode(&i)),
-                                            ),
-                                            Value::Null,
-                                            "Request removed",
-                                        );
+                                        remove_target.set((id_sv.get_value(), title_sv.get_value()));
+                                        remove_open.set(true);
                                     }),
                                 ));
                             }
@@ -1136,7 +1161,27 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                 d::el("stack", vec![controls,d::table_wrap(&["Title", "Kind", "Requester", "Decision", "Media", "Actions"],"formal-table", rows)])
             })),
         ],
-    )
+    );
+    let confirm = d::modal_narrow(remove_open, "Remove this request?", move || {
+        let (id, title) = remove_target.get_untracked();
+        d::el("stack", vec![
+            d::h3_t("sensitive-text", title),
+            d::p_t("field-hint", "The request will disappear from this list. Existing files and library monitoring will stay in place.".into()),
+            d::el("flex wrap", vec![
+                d::btn("btn", "Cancel", move || remove_open.set(false)),
+                d::btn("btn danger", "Remove request", move || {
+                    if !remove_open.get_untracked() || id.is_empty() { return; }
+                    remove_open.set(false);
+                    run_id_toast_api(
+                        app, st.req_busy_id, id.clone(), "DELETE",
+                        crate::api::fmt_pre("/api/v1/request/", &url_encode(&id)),
+                        Value::Null, "Request removed",
+                    );
+                }),
+            ]),
+        ])
+    });
+    d::el("stack request-tracker", vec![filter, requests, tracking_panel(app, st, query), confirm])
 }
 
 fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
@@ -1833,6 +1878,38 @@ fn request_blocked(q: &Value, kind: &str, is_4k: bool) -> Option<&'static str> {
     (q.get(left).and_then(Value::as_u64) == Some(0)).then_some("Request limit reached")
 }
 
+fn track_title(app: AppState, st: ReqState, title: String) -> AnyView {
+    d::btn("btn primary", "Track this title", move || {
+        st.close_detail();
+        app.request_filter.set(title.clone());
+        app.navigate(Route::Requests(RequestsTab::Requests));
+    })
+}
+
+fn request_scope(kind: &str, seasons: &str, is_4k: bool) -> String {
+    let mut label = if kind == "movie" {
+        "Movie".to_string()
+    } else if seasons.trim().is_empty() {
+        "TV series · All seasons".to_string()
+    } else {
+        format!("TV series · Seasons {}", seasons.trim())
+    };
+    if is_4k {
+        label.push_str(" · 4K");
+    }
+    label
+}
+
+fn request_outcome(response: &Value) -> &'static str {
+    match s_field(response, &["status"]) {
+        "pending" => "Waiting for a manager to approve your request.",
+        "approved" | "processing" => "Approved. Check tracking for availability.",
+        "available" => "This title is available.",
+        "partially_available" => "Some episodes are available.",
+        _ => "Check tracking for the latest status.",
+    }
+}
+
 fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
     d::show_if_boxed(
         Box::new(move || !st.selected_item.get().is_null()),
@@ -1916,6 +1993,20 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
             } else {
                 title.clone()
             };
+            if let Some(receipt) = st.receipt.get() {
+                return detail_modal_shell(Box::new(move || st.close_detail()), vec![
+                    d::el_role("modal-body stack request-receipt", "status", String::new(), false, vec![
+                        d::span_t("badge ok", "Request submitted".into()),
+                        d::h3_t("sensitive-text", heading),
+                        d::p_t("", receipt),
+                    ]),
+                    d::el("modal-foot", vec![
+                        d::btn("btn", "Back to Discover", move || st.close_detail()),
+                        track_title(app, st, title),
+                    ]),
+                ]);
+            }
+            let additional = kind == "tv" && (is_available || already_queued) && quality_taken;
             let runtime_lbl = if kind == "tv" && seasons > 0 {
                 crate::api::sbuf!(seasons, " Season", if seasons == 1 { "" } else { "s" })
             } else if runtime > 0 {
@@ -2021,6 +2112,18 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                 ));
             }
 
+            if already_queued && kind == "tv" {
+                link_kids.push(track_title(app, st, title_req.clone()));
+            }
+            if is_available {
+                let destination = if b_field(&it, &["available_on_plex"]) {
+                    "Available on Plex. Open Plex and search for this title."
+                } else {
+                    "Available in the library. Search for this title in your media player."
+                };
+                link_kids.push(d::p_t("request-destination", destination.into()));
+            }
+
             let body = d::el(
                 "modal-body",
                 vec![
@@ -2043,9 +2146,9 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                     d::el("req-detail-links", link_kids),
                     if kind == "tv" {
                         d::field_input_ty(
-                            if already_queued || is_available { "Additional seasons" } else { "Seasons" },
+                            if additional { "Additional seasons (required)" } else { "Seasons" },
                             "text",
-                            "All seasons, or enter 1, 3, 4",
+                            if additional { "Enter season numbers, e.g. 3, 4" } else { "Leave blank for all, or enter 1, 3, 4" },
                             st.req_seasons,
                         )
                     } else {
@@ -2075,29 +2178,27 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                     .with(|q| request_blocked(q, kind, st.req_is_4k.get()))
             };
             let primary_action = if is_available && !selected_4k && kind != "tv" {
-                d::btn_dis("btn", "Already Available".to_string(), true, || {})
-            } else if monarr_status == "unknown" {
-                d::btn_dis("btn", "Check the queue before requesting".into(), true, || {})
-            } else if is_requested {
-                let label = if tracked { "Already tracking" } else { "Already in queue" };
-                d::btn_dis("btn", label.to_string(), true, || {})
+                d::empty()
+            } else if monarr_status == "unknown" || is_requested {
+                track_title(app, st, title_req.clone())
             } else if let Some(reason) = blocked {
                 d::btn_dis("btn", reason.into(), true, || {})
             } else {
                 let selection = st.detail_epoch.get_untracked();
-                d::btn_busy_lbl(
+                d::btn_busy_dis(
                     "btn primary",
                     "Submit Request",
                     "Submitting...",
                     Box::new(move || st.req_submitting.get()),
+                    Box::new(move || st.req_submitting.get()
+                        || (additional && st.req_seasons.with(|s| s.trim().is_empty()))),
                     Box::new(move || {
                         if st.req_submitting.get_untracked()
                             || st.detail_epoch.get_untracked() != selection
                         {
                             return;
                         }
-                        if kind == "tv" && (is_available || already_queued) && quality_taken
-                            && st.req_seasons.get_untracked().trim().is_empty() {
+                        if additional && st.req_seasons.get_untracked().trim().is_empty() {
                             app.toast("warn", "Enter the additional seasons you need.");
                             return;
                         }
@@ -2116,17 +2217,19 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                                 return;
                             }
                         };
+                        let scope = request_scope(kind, &st.req_seasons.get_untracked(), selected_4k);
                         st.req_submitting.set(true);
                         run_api(
                             "POST",
                             "/api/v1/request".to_string(),
                             body,
-                            Box::new(move |_| {
+                            Box::new(move |response| {
                                 if st.detail_epoch.try_get_untracked() == Some(selection) {
-                                    st.close_detail();
-                                    st.req_submitting.set(false);
+                                    let outcome = request_outcome(&response);
+                                    st.receipt.set(Some(format!("{scope} · {outcome}")));
+                                } else {
+                                    app.toast("ok", "Request submitted");
                                 }
-                                app.toast("ok", "Request submitted");
                                 app.trigger_refresh();
                             }),
                             Box::new(move |e| app.toast("danger", e)),
@@ -2145,7 +2248,7 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                 vec![
                     d::btn_dis_fn(
                         "btn",
-                        "Cancel",
+                        "Back to Discover",
                         Box::new(move || st.req_submitting.get()),
                         "",
                         Box::new(move || st.close_detail()),
@@ -3124,6 +3227,24 @@ mod tests {
     use crate::api::{arr_field, s_field};
     use crate::json_lite::json;
     use crate::state::AuthSession;
+
+    #[test]
+    fn tracking_instructions_respect_workspace_access_and_verified_plex_availability() {
+        let held = json!({"stage":"Action needed","next":"Review the held transfer in Pipeline."});
+        assert!(!super::tracking_next(&held, false).contains("Pipeline"));
+        assert!(super::tracking_next(&held, true).contains("Activity"));
+        let available = json!({"stage":"Available","available_on_plex":true});
+        assert!(super::tracking_next(&available, false).contains("Plex"));
+        assert!(!super::tracking_next(&json!({"stage":"Available"}), false).contains("Plex"));
+    }
+
+    #[test]
+    fn receipt_distinguishes_approval_from_available_media() {
+        assert_eq!(super::request_scope("tv", "1, 3", true), "TV series · Seasons 1, 3 · 4K");
+        assert_eq!(super::request_scope("tv", "", false), "TV series · All seasons");
+        assert!(!super::request_outcome(&json!({"status":"approved"})).contains("is available"));
+        assert!(super::request_outcome(&json!({"status":"available"})).contains("is available"));
+    }
 
     #[test]
     fn validate_invite_and_mail_limits_without_coercion() {

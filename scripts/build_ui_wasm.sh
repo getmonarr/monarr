@@ -89,8 +89,10 @@ package_wasm_module monarr-globe monarr_globe
 # Split only closures owned by pages gated in main.rs. Shared functions,
 # shell actions and the reusable Setup module controls stay in the primary.
 echo "==> Packaging the on-demand Operations and Settings views"
-grep -E '^[0-9]+:monarr_ui::views::(ops|livetv|settings_profiles|settings_indexers|settings_system|transition)::.*::\{\{closure\}\}' \
-  "$DIST_DIR/symbols" | cut -d: -f2- > "$DIST_DIR/admin-functions"
+JS_TOOL="$(mktemp "$WASM_TARGET_DIR/monarr-js.XXXXXXXX")"
+trap 'rm -rf "$DIST_DIR"; rm -f "$JS_TOOL"' EXIT
+rustc --edition=2021 "$ROOT_DIR/scripts/monarr_js.rs" -o "$JS_TOOL"
+"$JS_TOOL" --split-functions "$DIST_DIR"
 wasm-split --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
   --enable-mutable-globals --enable-reference-types --enable-multivalue \
   --no-placeholders --split-funcs="@$DIST_DIR/admin-functions" --import-namespace=primary \
@@ -169,23 +171,25 @@ D.addEventListener('click', async e => {
     await primary;
     const sp = Q('#monarr-boot-splash');
     if (sp) sp.remove();
-    const nav = M('nav', 'card flex wrap g-6');
+    const nav = M('details', 'card');
     nav.id = 'monarr-workflows-bar';
-    nav.setAttribute('aria-label', 'Native workflows');
+    const tools = M('nav', 'flex wrap g-6');
+    tools.setAttribute('aria-label', 'More tools');
+    nav.append(M('summary', '', 'More tools'), tools);
     const pills = 'requests,Requests,|usenet,Usenet,/pipeline|media,Media Files,/library|music,Music,|offline-import,Offline Import,/transition|indexers,Indexers,/settings'
       .split('|')
       .map(s => {
         const [k, l, p] = s.split(','), b = M('button', C, l);
         b.type = 'button';
         b.dataset.workflow = k;
-        nav.append(b);
+        tools.append(b);
         return [b, p || '/' + k];
       });
     const sync = () => {
       const p = location.pathname || '', show = !Q('.auth-gate') && !!Q('.app-shell') && !p.startsWith('/globe') && !Q('#tab-globe,.mass-bar,.confirm-layer');
       nav.hidden = !show;
       nav.style.display = show ? '' : 'none';
-      for (const [b, x] of pills) b.className = p.startsWith(x) ? C + ' primary' : C;
+      for (const [b, x] of pills) b.className = p === x ? C + ' primary' : C;
     };
     D.body.append(nav);
     sync();
@@ -236,12 +240,7 @@ EOF
 echo "==> Minifying JavaScript and compacting wasm-bindgen imports"
 sed "s/__ADMIN_HASH__/$ADMIN_HASH/g" "$DIST_DIR/monarr_boot.js" > "$DIST_DIR/boot"
 mv "$DIST_DIR/boot" "$DIST_DIR/monarr_boot.js"
-(
-  JS_TOOL="$(mktemp "$WASM_TARGET_DIR/monarr-js.XXXXXXXX")"
-  trap 'if [[ -e "$JS_TOOL" ]]; then unlink "$JS_TOOL"; fi' EXIT
-  rustc --edition=2021 "$ROOT_DIR/scripts/monarr_js.rs" -o "$JS_TOOL"
-  "$JS_TOOL" "$GLOBE_JS" "$DIST_DIR"
-)
+"$JS_TOOL" "$GLOBE_JS" "$DIST_DIR"
 
 if command -v node >/dev/null 2>&1; then
   node --check "$GLOBE_JS"

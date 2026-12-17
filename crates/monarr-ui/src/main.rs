@@ -61,29 +61,17 @@ fn App() -> impl IntoView {
                 let now = ev.time_stamp();
                 let armed = now < chord_until.get_untracked();
                 chord_until.set(0.0);
+                if ev.default_prevented() || ev.is_composing() {
+                    return;
+                }
                 if (ev.meta_key() || ev.ctrl_key()) && key.eq_ignore_ascii_case("k") {
                     ev.prevent_default();
                     app.cmd_open.update(|v| *v = !*v);
                     return;
                 }
-                if key == "Escape" {
-                    app.cmd_open.set(false);
-                    app.mobile_rail_open.set(false);
-                    app.shortcuts_open.set(false);
-                    app.modules_popover_open.set(false);
-                    app.speed_popover_open.set(false);
-                    app.danger_confirm.set(None);
-                    app.delete_target.set(None);
-                    app.transfer_remove_target.set(None);
-                    app.transfer_add_open.set(false);
-                    app.torrent_create_open.set(false);
-                    app.qbit_drawer_open.set(false);
-                    app.qbit_cats_open.set(false);
-                    app.isearch_target.set(None);
-                    app.find_add_open.set(None);
-                    app.help_ctx.set(None);
-                    app.pr_merge_target.set(None);
-                    app.detail_target.set(None);
+                // shell.js handles the top layer first. Escape here is for
+                // inline controls, e.g. an armed indexer removal.
+                if key == "Escape" && !ev.repeat() {
                     app.escape_tick.update(|n| *n += 1);
                     return;
                 }
@@ -245,7 +233,9 @@ fn App() -> impl IntoView {
     let admin_loading = RwSignal::new(false);
     let route_body = move || {
         let r = app.route.get();
-        if matches!(r, Route::Ops(_) | Route::Settings(_)) {
+        // Pipeline also calls shared controls that the optimizer can fold into
+        // the split administrative module. Wait for its table entries on cold links.
+        if matches!(r, Route::Pipeline(_) | Route::Ops(_) | Route::Settings(_) | Route::Requests(RequestsTab::Users)) {
             let status = admin_ready.get();
             if status == Some(false) {
                 return view! {
@@ -271,7 +261,7 @@ fn App() -> impl IntoView {
                             let _ = admin_ready.try_set(Some(ok));
                         });
                     }
-                    return view! { <p role="status">"Loading administration tools…"</p> }.into_any();
+                    return view! { <p role="status">"Loading workspace…"</p> }.into_any();
                 }
             }
         }

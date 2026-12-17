@@ -29,10 +29,10 @@ const globeLoader = {
 window.MonarrGlobe = globeLoader;
 
 // Keep focus inside the active layer, even when Leptos replaces its children.
-const focusable = root => [...root.querySelectorAll('a[href],button,input,select,textarea,[tabindex]')]
+const focusable = root => [...root.querySelectorAll('a[href],button,input,select,textarea,summary,[tabindex]')]
   .filter(el => el.tabIndex >= 0 && !el.disabled && !el.closest('[inert]') && el.getClientRects().length && getComputedStyle(el).visibility === 'visible');
 const openers = new WeakMap();
-let layer, selected;
+let layer, selected, trigger, route = location.pathname, headingId = 0;
 // During a burst the page scrolls inside a shorter viewport. Carry over the
 // current scroll offset in both directions, including any scrolling during it.
 let newestNotice;
@@ -59,16 +59,42 @@ function syncNoticeSpace() {
 }
 function syncFocus() {
   syncNoticeSpace();
-  const modal = [...D.querySelectorAll('.backdrop [role=dialog],.confirm-layer [role=alertdialog],dialog[open]')].at(-1);
-  const next = modal || Q('.popover-card') || Q('.app-rail.open') || Q('.status-toggle[aria-expanded=true] + .topbar-tools');
+  // Native dialogs manage their own focus and may be mounted outside #app.
+  if (Q('dialog[open]')) return;
+  const changed = route !== location.pathname;
+  route = location.pathname;
+  const last = selector => [...D.querySelectorAll(selector)].at(-1);
+  const next = last('.confirm-layer > [aria-modal]') || last('.backdrop > [aria-modal]')
+    || Q('.app-rail.open') || last('.drawer-backdrop > [aria-modal]') || Q('.popover-card')
+    || Q('.status-toggle[aria-expanded=true] + .topbar-tools');
   if (next !== layer) {
     const previous = openers.get(layer);
-    if (previous?.isConnected && (!next || next.contains(previous))) previous.focus({preventScroll:true});
-    if (next && !next.contains(D.activeElement)) {
-      openers.set(next, D.activeElement);
-      (next.querySelector('.cmd-input') || focusable(next)[0])?.focus({preventScroll:true});
+    if (previous?.isConnected && (!next || next.contains(previous))) {
+      openers.delete(layer);
+      previous.focus();
+    }
+    if (next && !openers.has(next)) {
+      // Loading and loaded drawers are separate nodes with the same trigger.
+      const opener = layer && !layer.getClientRects().length && previous?.isConnected ? previous : trigger || D.activeElement;
+      openers.set(next, opener);
+      const title = next.querySelector('.modal-head :is(h2,h3,strong),.drawer-head h3');
+      if (title && !next.matches('[aria-label],[aria-labelledby]')) {
+        if (!title.id) title.id = 'dialog-title-' + ++headingId;
+        next.setAttribute('aria-labelledby', title.id);
+      }
     }
     layer = next;
+  }
+  if (layer && !layer.contains(D.activeElement)) {
+    layer.tabIndex = -1;
+    (layer.querySelector('.cmd-input,#find-media') || focusable(layer)[0] || layer).focus({preventScroll:true});
+  }
+  if (changed && !layer) {
+    const heading = Q('main .workspace-title') || Q('main h2') || Q('.topbar-title') || Q('main');
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.focus();
+    }
   }
   const row = layer?.querySelector('.cmd-item.selected');
   if (row && selected !== row) row.scrollIntoView({block:'nearest'});
@@ -78,14 +104,49 @@ function closeStatus() {
   Q('.status-toggle[aria-expanded=true]')?.setAttribute('aria-expanded', 'false');
 }
 D.addEventListener('click', e => {
+  // A click on artwork or a row need not move browser focus.
+  trigger = e.target.closest('button,a[href],[tabindex="0"]')
+    || e.target.closest('.poster-card,tr.clickable')?.querySelector('button');
+  requestAnimationFrame(() => { trigger = null; });
   const button = e.target.closest('.status-toggle');
   if (button) button.setAttribute('aria-expanded', String(button.getAttribute('aria-expanded') !== 'true'));
   else closeStatus();
 });
 D.addEventListener('keydown', e => {
-  if (e.key === 'Escape') closeStatus();
-  if (e.key !== 'Tab' || !layer?.isConnected) return;
-  const items = [...focusable(layer), ...D.querySelectorAll('.toast-stack .toast button')];
+  if (e.target.closest?.('dialog[open]')) return e.stopImmediatePropagation();
+  if (e.target.matches?.('[role=tab]') && !e.altKey && !e.ctrlKey && !e.metaKey &&
+      ['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) {
+    const group = e.target.closest('[role=tablist]');
+    const tabs = group && focusable(group).filter(el => el.matches('[role=tab]'));
+    if (tabs?.length) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      const step = e.key === 'ArrowLeft' ? -1 : 1;
+      const index = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1
+        : (tabs.indexOf(e.target) + step + tabs.length) % tabs.length;
+      tabs[index].focus();
+      tabs[index].click();
+      return;
+    }
+  }
+  if (!layer?.isConnected) return;
+  // Leptos delegates input key handlers (including palette arrows) to window.
+  if (e.key === 'Escape' && e.target.matches?.('.show-tags input')) return e.preventDefault();
+  if (e.target.matches?.('input,textarea,select') && e.key !== 'Escape' && e.key !== 'Tab'
+    && !e.metaKey && !e.ctrlKey) return;
+  e.stopImmediatePropagation();
+  if (e.defaultPrevented || e.isComposing) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    if (e.repeat) return;
+    // Respect each backdrop's own cancel handler, including busy guards.
+    if (layer.matches('.topbar-tools')) closeStatus();
+    else if (layer.matches('.popover-card,.app-rail')) layer.previousElementSibling.click();
+    else layer.parentElement.click();
+    return;
+  }
+  if (e.key !== 'Tab') return;
+  const items = focusable(layer);
   const index = items.indexOf(D.activeElement);
   if (index < 0 || (e.shiftKey ? index === 0 : index === items.length - 1)) {
     e.preventDefault();

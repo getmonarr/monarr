@@ -393,3 +393,38 @@
 @media (max-width: 365px) {
   .overview-date > span:first-child { font-size: .6875rem; white-space: nowrap; letter-spacing: -.025em; }
 }
+
+/* Exceptions and the signed-in viewer's shelf precede aggregate counts. */
+.overview-attention, .overview-alerts, .home-shelf { display:grid; gap:12px; min-width:0; }
+.overview-attention:empty { display:none; }
+.overview-attention .banner { gap:12px; padding:14px 16px; }
+.overview-attention .banner .f-1 { min-width:min(100%,13rem); }
+.overview-alerts .overview-detail:only-child { margin:0; }
+.resume-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr)); gap:12px; }
+.resume-title {
+  display:flex; gap:14px; align-items:center; min-width:0; text-align:left;
+  padding:16px; border-radius:var(--radius-md); background:var(--bg-surface);
+  border:1px solid var(--border); color:var(--ink-1); overflow-wrap:anywhere;
+}
+.resume-title svg { flex:none; color:var(--accent-fg); }
+.resume-title .field-hint { display:block; margin-top:4px; }
+.resume-title:hover { background:var(--bg-active); border-color:var(--accent-border); }
+.overview-page .overview-stats { grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr)); background:var(--bg-surface); }
+.overview-page .overview-stat { padding:1rem 1.25rem; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:6px 12px; }
+.overview-page .overview-stat .overview-label { grid-column:1; grid-row:1; }
+.overview-page .overview-stat .overview-value { grid-column:2; grid-row:1; font-size:1.3rem; }
+.overview-page .overview-stat .overview-detail { grid-column:1/-1; grid-row:2; }
+.overview-page .overview-stat .btn.ghost { grid-column:1/-1; grid-row:3; margin:0 0 0 -.55rem; }
+.overview-tools .overview-health { padding:0 0 12px; display:grid; gap:8px; }
+@media (max-width:700px), (pointer:coarse) {
+  .overview-page .workspace-heading .btn, .overview-page .overview-stat .btn.ghost, .overview-attention .btn { min-height:44px; }
+  .overview-page .workspace-heading > .flex { width:100%; }
+  .overview-page .workspace-heading > .flex .btn { flex:1 1 auto; }
+}
+@media (max-width:700px) {
+  .overview-page .overview-stats {grid-template-columns:1fr}
+  .overview-page .overview-stat { padding:12px 14px; }
+  .overview-page .overview-stat .overview-detail { grid-column:1; }
+  .overview-page .overview-stat .btn.ghost { grid-column:2; grid-row:2; margin:0; padding:0; }
+  .overview-page .overview-stat .overview-value { justify-self:end; }
+}

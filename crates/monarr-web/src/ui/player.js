@@ -981,8 +981,19 @@ export async function openPlayer({play, file}) {
       picker.append(option);
     }
     picker.hidden = files.length < 2;
-    picker.onchange = () => select(picker.value);
-    await select(picker.value);
+    picker.onchange = () => { if (picker.value) select(picker.value); };
+    if (files.length === 1) {
+      await select(picker.value);
+    } else {
+      const prompt = element('option', '', 'Choose an episode or file');
+      prompt.value = '';
+      prompt.disabled = true;
+      picker.prepend(prompt);
+      picker.value = '';
+      modeBadge.textContent = 'Choose file';
+      status.textContent = 'Choose a file to play from its saved position.';
+      picker.focus();
+    }
   } catch (e) {
     error(e);
   }

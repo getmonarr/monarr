@@ -9,7 +9,7 @@ use crate::components::modals::global_modals;
 use crate::components::overlays::{danger_confirm_modal, toast_stack, tv_nag_banner};
 use crate::json_lite::{json, Value};
 use crate::state::{
-    parse_module_status, AppState, HelpContext, LibraryTab, OpsTab, PipelineTab,
+    parse_module_status, AppState, HelpContext, LibraryTab, PipelineTab,
     RequestsTab, Route, SettingsTab,
 };
 use crate::views::settings::SETTINGS_SECTIONS;
@@ -393,19 +393,16 @@ fn qbit_topbar_summary(insts: &[Value]) -> Option<(&'static str, IconKind, Strin
 
 #[inline(never)]
 fn route_matches_group(cur: &Route, target: &Route) -> bool {
-    if matches!(cur, Route::Library(LibraryTab::Schedule)) || matches!(target, Route::Library(LibraryTab::Schedule)) {
-        return target == cur;
+    fn destination(r: &Route) -> &'static str {
+        match r {
+            Route::Overview | Route::Library(LibraryTab::Schedule) => "Home",
+            Route::Requests(RequestsTab::Discover) => "Discover",
+            Route::Library(_) => "Library",
+            Route::Pipeline(_) | Route::Globe | Route::Requests(RequestsTab::Requests | RequestsTab::Issues) => "Activity",
+            Route::Settings(_) | Route::Ops(_) | Route::Requests(RequestsTab::Users) => "Manage",
+        }
     }
-    matches!(
-        (target, cur),
-        (Route::Overview, Route::Overview)
-            | (Route::Library(_), Route::Library(_))
-            | (Route::Requests(_), Route::Requests(_))
-            | (Route::Pipeline(_), Route::Pipeline(_))
-            | (Route::Globe, Route::Globe)
-            | (Route::Ops(_), Route::Ops(_))
-            | (Route::Settings(_), Route::Settings(_))
-    )
+    destination(cur) == destination(target)
 }
 
 #[inline(never)]
@@ -431,26 +428,27 @@ fn rate_spans(dl: u64, ul: u64) -> Vec<AnyView> {
 
 #[inline(never)]
 fn rail_nav_btn(app: AppState, target: Route, ico: IconKind, label: &'static str) -> AnyView {
-    let t_cls = target.clone();
+    let group = target.clone();
+    let active = Memo::new(move |_| route_matches_group(&app.route.get(), &group));
+    let path = target.to_path();
     view! {
-        <button
-            class=move || {
-                if route_matches_group(&app.route.get(), &t_cls) {
-                    "rail-item active"
-                } else {
-                    "rail-item"
-                }
-            }
-            type="button"
+        <a class="rail-item" class:active=move || active.get()
+            href=path
+            aria-current=move || active.get().then_some("page")
             aria-label=label
             title=move || app.rail_collapsed.get().then_some(label)
-            on:click=move |_| app.navigate(target.clone())
+            on:click=move |ev| {
+                if ev.button() == 0 && !ev.meta_key() && !ev.ctrl_key() && !ev.shift_key() && !ev.alt_key() {
+                    ev.prevent_default();
+                    app.navigate(target.clone());
+                }
+            }
         >
             <span class="rail-item-main">
-                {dom::icon(ico, 16)}
+                {dom::icon(ico, 18)}
                 <span class="rail-label">{label}</span>
             </span>
-        </button>
+        </a>
     }
     .into_any()
 }
@@ -1233,18 +1231,14 @@ fn speed_popover_view(
 
 #[inline(never)]
 fn portal_seg_tab(app: AppState, tab: RequestsTab, label: &'static str) -> AnyView {
-    dom::btn_dyn_boxed(
-        Box::new(move || {
-            if matches!(app.route.get(), Route::Requests(cur) if cur == tab) {
-                "seg-btn active"
-            } else {
-                "seg-btn"
-            }
-        }),
-        Box::new(|| false),
-        Box::new(move || label.to_string()),
-        Box::new(move || app.navigate(Route::Requests(tab))),
-    )
+    let current = move || app.route.get() == Route::Requests(tab);
+    view! {
+        <button type="button" class="seg-btn" class:active=current
+            aria-current=move || current().then_some("page")
+            on:click=move |_| app.navigate(Route::Requests(tab))>
+            {label}
+        </button>
+    }.into_any()
 }
 
 #[inline(never)]
@@ -1263,6 +1257,7 @@ fn portal_bottom_btn(
                     "portal-bottom-btn"
                 }
             }
+            aria-current=move || (app.route.get() == Route::Requests(tab)).then_some("page")
             type="button"
             on:click=move |_| app.navigate(Route::Requests(tab))
         >
@@ -1373,7 +1368,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         </span>
                         <span class="brand-meta">
                             <span class="brand-title">"MONARR"</span>
-                            <span class="brand-sub trunc">"Control Plane"</span>
+                            <span class="brand-sub trunc">"Media server"</span>
                         </span>
                     </button>
                     <button
@@ -1391,33 +1386,22 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                     </button>
                 </div>
 
-                <nav class="rail-scroll">
+                <nav class="rail-scroll" aria-label="Workspaces">
                     {rail_group(
                         app,
-                        "Observe & Browse",
+                        "Workspaces",
                         vec![
-                            (Route::Overview, IconKind::Overview, "Overview"),
-                            (Route::Library(LibraryTab::Schedule), IconKind::Schedule, "Calendar"),
-                            (Route::Library(LibraryTab::Tv), IconKind::Library, "Library"),
-                            (Route::Requests(RequestsTab::Discover), IconKind::Requests, "Requests"),
+                            (Route::Overview, IconKind::Overview, "Home"),
+                            (Route::Requests(RequestsTab::Discover), IconKind::Search, "Discover"),
+                            (Route::Library(LibraryTab::All), IconKind::Library, "Library"),
+                            (Route::Pipeline(PipelineTab::Transfers), IconKind::Pipeline, "Activity"),
+                            (Route::Settings(SettingsTab::Setup), IconKind::Settings, "Manage"),
                         ],
                     )}
-                    {rail_group(
-                        app,
-                        "Move & Protect",
-                        vec![
-                            (Route::Pipeline(PipelineTab::Transfers), IconKind::Pipeline, "Pipeline"),
-                            (Route::Globe, IconKind::Globe, "Swarm Globe"),
-                            (Route::Ops(OpsTab::Guardian), IconKind::Ops, "Operations"),
-                        ],
+                    {dom::show_if(
+                        move || matches!(app.route.get(), Route::Settings(_)),
+                        move || settings_rail(app),
                     )}
-                    <div class="rail-group">
-                        {rail_nav_btn(app, Route::Settings(SettingsTab::Indexers), IconKind::Settings, "Settings")}
-                        {dom::show_if(
-                            move || matches!(app.route.get(), Route::Settings(_)),
-                            move || settings_rail(app),
-                        )}
-                    </div>
                 </nav>
 
                 <div class="rail-footer">
@@ -1819,7 +1803,7 @@ pub fn portal_shell(children: AnyView) -> AnyView {
 
             <nav class="portal-bottom-nav" aria-label="Requests Portal Navigation">
                 {portal_bottom_btn(app, RequestsTab::Discover, IconKind::Requests, "Discover")}
-                {portal_bottom_btn(app, RequestsTab::Requests, IconKind::Schedule, "Requests")}
+                {portal_bottom_btn(app, RequestsTab::Requests, IconKind::Schedule, requests_label)}
                 {portal_bottom_btn(app, RequestsTab::Issues, IconKind::Help, "Issues")}
             </nav>
 
@@ -1976,10 +1960,16 @@ mod shell_sync_tests {
             &Route::Library(LibraryTab::Movies),
             &Route::Library(LibraryTab::Tv),
         ));
-        assert!(route_matches_group(
+        assert!(!route_matches_group(
             &Route::Requests(RequestsTab::Issues),
             &Route::Requests(RequestsTab::Discover),
         ));
+        assert!(route_matches_group(
+            &Route::Requests(RequestsTab::Issues),
+            &Route::Pipeline(PipelineTab::Transfers),
+        ));
+        assert!(route_matches_group(&Route::Ops(OpsTab::Guardian), &Route::Settings(SettingsTab::Setup)));
+        assert!(route_matches_group(&Route::Library(LibraryTab::Schedule), &Route::Overview));
         assert!(route_matches_group(
             &Route::Pipeline(PipelineTab::History),
             &Route::Pipeline(PipelineTab::Transfers),

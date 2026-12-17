@@ -170,6 +170,8 @@ pub(crate) struct GuardianHistoryParams {
 pub(crate) struct TransfersParams {
     #[serde(default)]
     summary: bool,
+    #[serde(default)]
+    attention: bool,
     q: Option<String>,
     category: Option<String>,
     tag: Option<String>,
@@ -483,7 +485,21 @@ pub(crate) async fn api_transfers_list(
     if p.summary {
         let (mut total, mut active) = (0usize, 0usize);
         let (mut dl, mut ul) = (0u64, 0u64);
+        let mut attention = Vec::new();
+        let mut blocked = 0;
         for t in matched {
+            if p.attention {
+                let stalled = t.client_state.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("stalledDL"));
+                if t.state == TransferState::Error || stalled {
+                    blocked += 1;
+                    if attention.len() < 3 {
+                        attention.push(json!({
+                            "name": t.name, "info_hash": t.info_hash,
+                            "state": if t.state == TransferState::Error { "Error" } else { "Stalled" }
+                        }));
+                    }
+                }
+            }
             total += 1;
             dl = dl.saturating_add(t.download_rate_bps);
             ul = ul.saturating_add(t.upload_rate_bps);
@@ -494,11 +510,15 @@ pub(crate) async fn api_transfers_list(
                 active += 1;
             }
         }
-        return Json(json!({
+        let mut summary = json!({
             "total": total, "active": active,
             "download_rate_bps": dl, "upload_rate_bps": ul,
-        }))
-        .into_response();
+        });
+        if p.attention {
+            summary["attention"] = json!(attention);
+            summary["blocked"] = json!(blocked);
+        }
+        return Json(summary).into_response();
     }
     let matched: Vec<&TransferInfo> = matched.collect();
     let total = matched.len();

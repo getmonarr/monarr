@@ -34,7 +34,7 @@
 .workspace-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
 .workspace-title { margin: 0; font-size: 1.625rem; line-height: 1.25; font-weight: 650; letter-spacing: -.025em; }
 .workspace-description { margin: 5px 0 0; color: var(--ink-2); font-size: var(--text-base); line-height: 1.55; max-width: 68ch; }
-:root:not([data-density="compact"]) .page-wrap:not(.full-bleed) .btn:not(.xs):not(.sm) { min-height: 38px; }
+:root:not([data-density="compact"]) .page-wrap:not(.full-bleed) .btn:not(.xs):not(.sm) { min-height: var(--workspace-target,38px); }
 :root[data-density="compact"] .workspace-title {font-size: 1.375rem;}
 :root[data-density="compact"] .subnav-tab {min-height: 36px; padding-block: 6px;}
 .preferences { --workspace-width: 1200px; }
@@ -136,7 +136,32 @@
 .quality-preview { min-height: 100%; }
 @media(max-width: 700px) {
   .display-label { display: none; }
-  .topbar-right .btn.sm, .app-topbar .cmd-trigger { min-width: 40px; min-height: 40px; }
+  .topbar-right .btn.sm, .app-topbar .cmd-trigger { min-width: 44px; min-height: 44px; }
   .topbar-title-group {position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden;}
   .subnav-bar { padding-inline: 10px; }
+}
+
+/* Keep task names readable in either density and at system text zoom. */
+.rail-item { text-decoration:none; gap:.8rem; min-height:44px; }
+.rail-item[aria-current="page"] { font-weight:650; box-shadow:inset 3px 0 var(--accent); }
+.rail-scroll .rail-group { gap:5px; }
+.rail-scroll .rail-group-label { padding-block:8px; }
+.discovery-workspace { gap:var(--gap-section); }
+.discovery-add { display:flex; flex-direction:row; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:14px; }
+.discovery-add > div { flex:1 1 22rem; }
+.discovery-add .workspace-title { font-size:1.2rem; }
+.find-media-search { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:center; }
+.find-media-search .field-label { grid-column:1/-1; }
+.find-media-search input { min-width:0; width:100%; }
+.removal-files { overflow-wrap:anywhere; font-size:var(--text-sm); }
+.removal-files summary { cursor:pointer; color:var(--accent-fg); padding:8px 0; }
+.removal-files .sensitive-text { padding-block:5px; border-bottom:1px solid var(--border); }
+#monarr-workflows-bar { padding:0 14px; background:transparent; }
+#monarr-workflows-bar summary { cursor:pointer; line-height:44px; color:var(--ink-2); }
+#monarr-workflows-bar nav { padding-bottom:12px; justify-content:center; }
+@media (max-width:700px), (pointer:coarse) {
+  .app-shell { --workspace-target:44px; }
+  :root[data-density="compact"] .subnav-tab { min-height:44px; }
+  .app-shell :is(.rail-item,.subnav-tab,.find-media-search .btn,.removal-files summary,.check-row,.modal-foot .btn,.discovery-add .btn) { min-height:44px; }
+  .find-media-search input { font-size:max(16px,var(--text-base)); min-height:44px; }
 }

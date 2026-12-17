@@ -11,7 +11,7 @@ pub(crate) const SETTINGS_SECTIONS: [(SettingsTab, &str); 7] = [
     (SettingsTab::Vault, "Secrets Vault"),
     (SettingsTab::Setup, "Setup & modules"),
     (SettingsTab::Notifications, "Notifications"),
-    (SettingsTab::Transition, "Transition"),
+    (SettingsTab::Transition, "Migration"),
     (SettingsTab::System, "System & MCP"),
 ];
 
@@ -21,6 +21,7 @@ pub fn settings_view(tab: Signal<SettingsTab>) -> AnyView {
     sk::el(
         "",
         vec![
+            super::ops::manage_nav(app),
             sk::el(
                 "settings-switch",
                 vec![

@@ -37,6 +37,7 @@ fn drawer_shell(on_close: Box<dyn Fn()>, kids: Vec<AnyView>) -> AnyView {
         <div class="drawer-backdrop" on:click=move |_| on_close()>
             <aside
                 class="drawer-panel wide"
+                aria-label="Title details"
                 role="dialog"
                 aria-modal="true"
                 on:click=move |ev| ev.stop_propagation()
@@ -121,11 +122,12 @@ fn radio_row(
     .into_any()
 }
 
-fn check_dyn(sig: RwSignal<bool>, label: Box<dyn Fn() -> String + Send + Sync>) -> AnyView {
+fn check_dyn(sig: RwSignal<bool>, disabled: impl Fn() -> bool + Send + Sync + 'static, label: Box<dyn Fn() -> String + Send + Sync>) -> AnyView {
     view! {
         <label class="check-row">
             <input
                 type="checkbox"
+                disabled=disabled
                 prop:checked=move || sig.get()
                 on:change=move |ev| sig.set(event_target_checked(&ev))
             />
@@ -686,7 +688,15 @@ fn parse_transfer_remove_safety(
     let review_digest = s_field(dry_run, &["review_digest"]).trim().to_string();
     let policy_digest = s_field(dry_run, &["policy_digest"]).trim().to_string();
 
+    let targets = arr_field(dry_run, &["target_results"]);
+    let unsafe_target = targets.iter().any(|target| {
+        target.pointer("/permissions/detach").and_then(Value::as_str) != Some("known_safe")
+    });
     let dr_unknown = row_unknown
+        || unsafe_target
+        || (targets.is_empty() && dr_safe_opt.is_none())
+        || dry_run.get("ok").and_then(Value::as_bool) == Some(false)
+        || !arr_field(dry_run, &["holds"]).is_empty()
         || dr_disp.eq_ignore_ascii_case("unknown")
         || crate::api::is_uncertain_text(dr_note)
         || review_digest.is_empty()
@@ -703,10 +713,9 @@ fn parse_transfer_remove_safety(
             review_digest,
             policy_digest,
             unknown_reason: if missing_receipt {
-                "Safety Unknown: missing scoped preview receipt (review_digest/policy_digest)."
-                    .to_string()
+                "Missing removal receipt. Close and reopen this preview.".to_string()
             } else {
-                "Safety Unknown: unverified transfer ownership.".to_string()
+                "The server could not clear all transfers for removal. Check seeding protection.".to_string()
             },
         };
     }
@@ -943,6 +952,104 @@ fn node_status_badge(node: &Value, covered_by_coverage: bool) -> (&'static str, 
 
 fn drawer_scroll() -> Option<web_sys::Element> {
     crate::api::window().document()?.query_selector(".drawer-panel .drawer-body").ok()?
+}
+
+// Catalog coverage, file inventory and transfer state describe different things.
+// A partial season may already be playable while another episode is on hold.
+fn title_availability(data: &Value, nodes: &[Value], files: usize) -> String {
+    let item = &data["item"];
+    if let Some(coverage) = data.get("coverage") {
+        let have = arr_field(coverage, &["covered"]).len();
+        let total = have + arr_field(coverage, &["missing"]).len();
+        if total > 0 {
+            return format!("{have} of {total} entries available");
+        }
+    }
+    let mut total = 0;
+    let mut have = 0;
+    for node in nodes {
+        if s_field(node, &["node_kind"]) == "episode" {
+            total += 1;
+            if node_status_badge(node, false).1 == "Available" {
+                have += 1;
+            }
+        }
+    }
+    if total > 0 {
+        return format!("{have} of {total} episodes available");
+    }
+    match s_field(item, &["status"]) {
+        "available" => "Available".into(),
+        "partial" | "partially_available" => "Partially available".into(),
+        _ if files == 0 => "No linked files".into(),
+        _ if files == 1 => "1 linked file".into(),
+        _ => format!("{files} linked files"),
+    }
+}
+
+fn title_next_step(
+    summary: &ProvenanceSummaryUi,
+    item: &Value,
+) -> (&'static str, &'static str, &'static str) {
+    let mut activity = None;
+    let mut failed = false;
+    for row in summary.transfers.iter().filter(|row| !row.blocklisted) {
+        match row.binding_state.as_str() {
+            "held" => return ("Transfer on hold", "Review hold", "transfers"),
+            "stalled" => return ("Transfer stalled", "Review stall", "transfers"),
+            "failed" => failed = true,
+            "pending_unpack" => activity = Some("Waiting to unpack"),
+            "ready_to_import" => activity = Some("Waiting for import"),
+            "snatched" | "downloading" => {
+                let label = match row.live_state.as_str() {
+                    "error" => return ("Transfer error", "Review error", "transfers"),
+                    "paused" => return ("Transfer paused", "Review pause", "transfers"),
+                    "downloading" => "Downloading",
+                    "queued" | "fetching_metadata" => "Queued",
+                    "checking" => "Checking download",
+                    "completed" | "seeding" => "Download complete",
+                    _ => "Live transfer status unavailable",
+                };
+                activity.get_or_insert(label);
+            }
+            _ => {}
+        }
+    }
+    if let Some(label) = activity {
+        (label, "Check progress", "transfers")
+    } else if summary.overall.hnr_locked {
+        ("Seeding protection active", "Review protection", "files")
+    } else if !summary.files.is_empty() {
+        ("", "Inspect files", "files")
+    } else if s_field(item, &["status"]) == "available" {
+        ("No local file linked", "Review inventory", "files")
+    } else if failed {
+        ("Previous transfer failed", "Review failure", "transfers")
+    } else if !b_field(item, &["monitored"]) {
+        ("", "Review monitoring", "edit")
+    } else {
+        ("Use Interactive Search to review releases.", "", "")
+    }
+}
+
+#[test]
+fn drawer_separates_episode_coverage_from_active_holds() {
+    let data = json!({
+        "item":{"status":"partial","monitored":true},
+        "nodes":[
+            {"node_kind":"season"},
+            {"node_kind":"episode","status":"available"},
+            {"node_kind":"episode","status":"missing"}
+        ],
+        "transfers":[
+            {"binding":{"state":"held","blocklisted":true}},
+            {"binding":{"state":"downloading"}},
+            {"binding":{"state":"stalled"}}
+        ]
+    });
+    let summary = parse_provenance_summary(&data, None, false);
+    assert_eq!(title_availability(&data, arr_field(&data, &["nodes"]), 1), "1 of 2 episodes available");
+    assert_eq!(title_next_step(&summary, &data["item"]).0, "Transfer stalled");
 }
 
 fn detail_drawer(app: AppState) -> AnyView {
@@ -1188,6 +1295,27 @@ fn detail_drawer(app: AppState) -> AnyView {
                     ],
                 );
 
+                let select_tab = move |tab: &'static str| {
+                    active_tab.set(tab.to_string());
+                    if tab == "files" && rename_out.get_untracked().is_null() {
+                        let epoch = request_epoch.get_untracked();
+                        spawn_req_res(
+                            "GET",
+                            crate::api::fmt_wrap(
+                                "/api/v1/library/",
+                                &(url_encode(&id_for_art.get_value())),
+                                "/rename-preview",
+                            ),
+                            None,
+                            Box::new(move |res| {
+                                if request_epoch.try_get_untracked() != Some(epoch) { return; }
+                                if let Ok(v) = res {
+                                    let _ = rename_out.try_set(v);
+                                }
+                            }),
+                        );
+                    }
+                };
                 let overview = node_card_title(&kind);
                 let mut tab_btns: Vec<AnyView> = [
                     ("overview", overview.as_str()),
@@ -1199,7 +1327,6 @@ fn detail_drawer(app: AppState) -> AnyView {
                 .into_iter()
                 .map(|(t, label)| {
                     let label = label.to_string();
-                    let id_ren = id_for_art.get_value();
                     dom::btn_dyn(
                         move || {
                             if active_tab.get() == t {
@@ -1210,27 +1337,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                         },
                         || false,
                         move || label.to_string(),
-                        move || {
-                            active_tab.set(t.to_string());
-                            if t == "files" && rename_out.get_untracked().is_null() {
-                                let epoch = request_epoch.get_untracked();
-                                spawn_req_res(
-                                    "GET",
-                                    crate::api::fmt_wrap(
-                                        "/api/v1/library/",
-                                        &(url_encode(&id_ren)),
-                                        "/rename-preview",
-                                    ),
-                                    None,
-                                    Box::new(move |res| {
-                                        if request_epoch.try_get_untracked() != Some(epoch) { return; }
-                                        if let Ok(v) = res {
-                                            let _ = rename_out.try_set(v);
-                                        }
-                                    }),
-                                );
-                            }
-                        },
+                        move || select_tab(t),
                     )
                 })
                 .collect();
@@ -1276,6 +1383,9 @@ fn detail_drawer(app: AppState) -> AnyView {
                     .iter()
                     .filter_map(|v| v.as_str().map(ToOwned::to_owned))
                     .collect();
+                let availability = StoredValue::new(title_availability(&data, &nodes, raw_files.len()));
+                let (stage, action, destination) = title_next_step(&summary, &item);
+                let show_status = !item.is_null();
                 let nodes_sv = StoredValue::new(nodes);
                 let covered_sv = StoredValue::new(covered_ids);
                 let item_id_sv = StoredValue::new(item_id);
@@ -1293,6 +1403,16 @@ fn detail_drawer(app: AppState) -> AnyView {
                         let iid = item_id_sv.get_value();
                         let item_kind = kind_sv.get_value().to_ascii_lowercase();
                         let mut pane_kids = vec![];
+                        if show_status {
+                            let mut status = vec![dom::strong_t(availability.get_value())];
+                            if !stage.is_empty() {
+                                status.push(dom::span_t("field-hint", stage.into()));
+                            }
+                            if !destination.is_empty() {
+                                status.push(dom::btn("btn sm", action, move || select_tab(destination)));
+                            }
+                            pane_kids.push(dom::el("item-lifecycle", status));
+                        }
                         if ns.is_empty() {
                             pane_kids.push(k::div_text("field-hint", "No entries recorded for this title.".into()));
                         } else {
@@ -3362,7 +3482,7 @@ fn find_add_modal(app: AppState) -> AnyView {
     k::show_if(
         Box::new(move || app.find_add_open.get().is_some()),
         Box::new(move || {
-            let bucket_bar = k::div(
+            let bucket_bar = move || k::div(
                 "subbox stack g-8",
                 vec![
                     k::div(
@@ -3502,10 +3622,11 @@ fn find_add_modal(app: AppState) -> AnyView {
                 }),
                 Box::new(move || {
                     let search_bar = k::div(
-                        "flex wrap g-8",
+                        "find-media-search",
                         vec![
+                            dom::label_for("find-media", "Title, channel or feed URL".into()),
                             dom::input_ex(dom::InputCfg {
-                                id: "",
+                                id: "find-media",
                                 cls: "f-180",
                                 min: "",
                                 step: "",
@@ -3805,6 +3926,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                         vec![
                             search_bar,
                             k::div("chip-bar", src_chips),
+                            bucket_bar(),
                             status_strip,
                             results_view,
                         ],
@@ -3816,7 +3938,10 @@ fn find_add_modal(app: AppState) -> AnyView {
                     mode.get() == "manual" && !catalog_entry::active_native_kinds(app).is_empty()
                 }),
                 Box::new(move || {
-                    catalog_entry::native_manual_add_panel(app, sel_bucket, monitored, open_tick)
+                    k::div("stack", vec![
+                        bucket_bar(),
+                        catalog_entry::native_manual_add_panel(app, sel_bucket, monitored, open_tick),
+                    ])
                 }),
             );
 
@@ -3832,7 +3957,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                             h3_el("", "Find & Add".to_string()),
                             k::div_text(
                                 "card-sub",
-                                "Search TV, Movies, YouTube channels & Podcasts in one place"
+                                "Monitoring lets Monarr look for releases automatically."
                                     .to_string(),
                             ),
                         ],
@@ -3843,7 +3968,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                         Box::new(move || app.find_add_open.set(None)),
                     ),
                 ],
-                vec![mode_tabs, bucket_bar, search_flow, manual_flow],
+                vec![mode_tabs, search_flow, manual_flow],
                 None,
             )
         }),
@@ -4507,6 +4632,9 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
     let review_digest = dom::sig_str("");
     let policy_digest = dom::sig_str("");
     let remove_blocked = dom::sig_bool(true);
+    let audit_epoch = RwSignal::new(0u64);
+    let preview_epoch = RwSignal::new(0u64);
+    let unavailable = move || busy.get() || audit_loading.get() || dry_run_busy.get() || remove_blocked.get();
 
     k::effect(Box::new(move || {
         let rows = audit_matches.get();
@@ -4519,6 +4647,8 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
     }));
 
     k::effect(Box::new(move || {
+        audit_epoch.update(|n| *n = n.wrapping_add(1));
+        let epoch = audit_epoch.get_untracked();
         if let Some(target) = app.transfer_remove_target.get() {
             delete_policy.set("torrent_only".to_string());
             ack.set(false);
@@ -4533,6 +4663,9 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                 "/api/v1/guardian/audit".to_string(),
                 None,
                 Box::new(move |res| {
+                    if audit_epoch.try_get_untracked() != Some(epoch) {
+                        return;
+                    }
                     let _ = audit_loading.try_set(false);
                     match res {
                         Ok(v) => {
@@ -4559,6 +4692,12 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
     }));
 
     k::effect(Box::new(move || {
+        // Consent belongs to a single completed preview, even for A → B → A.
+        preview_epoch.update(|n| *n = n.wrapping_add(1));
+        let epoch = preview_epoch.get_untracked();
+        ack.set(false);
+        remove_blocked.set(true);
+        dry_run_preview.set(Value::Null);
         let pol = delete_policy.get();
         let Some(target) = app.transfer_remove_target.get() else {
             dry_run_preview.set(Value::Null);
@@ -4588,9 +4727,25 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                 "dry_run": true
             })),
             Box::new(move |res| {
+                if preview_epoch.try_get_untracked() != Some(epoch) {
+                    return;
+                }
                 let _ = dry_run_busy.try_set(false);
                 match res {
                     Ok(v) => {
+                        let deleting = pol == "safe_hardlink";
+                        let files = v.get("unshared_files_to_delete").and_then(Value::as_u64);
+                        if v.get("delete_policy").is_some_and(|p| p.as_str() != Some(pol.as_str()))
+                            || v.get("dry_run").is_some_and(|p| p.as_bool() != Some(true))
+                            || (deleting && files.is_none())
+                            || (!deleting && files.unwrap_or(0) != 0)
+                            || v.get("files_to_remove").is_some_and(|names| {
+                                names.as_array().map(|a| a.len() as u64) != files
+                            })
+                        {
+                            let _ = dry_run_err.try_set("File impact could not be verified. Reopen the preview.".into());
+                            return;
+                        }
                         let _ = dry_run_err.try_set(String::new());
                         let _ = review_digest
                             .try_set(s_field(&v, &["review_digest"]).trim().to_string());
@@ -4626,7 +4781,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                     if audit_loading.get() || dry_run_busy.get() {
                         return k::div_text(
                             "subbox field-hint",
-                            "Checking HnR obligations & hardlink (nlink > 1) safety...".to_string(),
+                            "Checking seeding requirements and shared files…".to_string(),
                         );
                     }
                     let rows = audit_matches.get();
@@ -4673,7 +4828,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                                 ),
                                 k::span(
                                     "",
-                                    "Shared library / cross-seed hardlinks detected. safe_hardlink preserves shared inodes (nlink > 1); torrent_only leaves all disk files untouched.".to_string(),
+                                    "Shared files remain on disk for your library and other transfers.".to_string(),
                                 ),
                             ],
                         ));
@@ -4720,7 +4875,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                     {
                         kids.push(k::div_text(
                             "subbox field-hint",
-                            "Verified safe: no active HnR lock or shared hardlink (nlink > 1) conflicts reported. Default policy keeps all files on disk.".to_string(),
+                            "Checks passed. No outstanding seeding obligations or shared files reported.".to_string(),
                         ));
                     }
                     if !dr.is_null() {
@@ -4738,27 +4893,30 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                             ],
                         )
                         .max(0);
-                        let note = s_field(&dr, &["summary", "message"]).to_string();
-                        let summary_line = if !note.is_empty() {
-                            note
+                        let deleting = delete_policy.get() == "safe_hardlink";
+                        let impact = if deleting {
+                            let files = if unshared == 1 { "file" } else { "files" };
+                            format!("{unshared} unshared {files} to delete · {preserved} shared hardlinks preserved")
                         } else {
-                            crate::api::sbuf!(
-                                "Dry-run preview: ",
-                                unshared,
-                                " unshared file(s) will be removed · ",
-                                preserved,
-                                " shared hardlink(s) preserved"
-                            )
+                            "All files stay on disk. Seeding stops.".into()
                         };
                         kids.push(div_role(
-                            if safety.remove_blocked {
-                                "banner warn"
-                            } else {
-                                "banner info"
-                            },
+                            if safety.remove_blocked || deleting { "banner warn" } else { "banner info" },
                             "status",
-                            vec![k::span("mono fs-12 sensitive-text", summary_line)],
+                            vec![k::strong(impact)],
                         ));
+                        let note = s_field(&dr, &["summary", "message"]);
+                        if !note.is_empty() {
+                            kids.push(k::div_text("field-hint sensitive-text", note.into()));
+                        }
+                        let names = arr_field(&dr, &["files_to_remove"]);
+                        if deleting && !names.is_empty() {
+                            kids.push(dom::details_box(
+                                "removal-files", "", dom::text("Review files to delete"),
+                                names.iter().filter_map(Value::as_str)
+                                    .map(|name| k::div_text("sensitive-text", name.into())).collect(),
+                            ));
+                        }
                     }
                     if !safety.review_digest.is_empty() {
                         let mut txt = crate::api::fmt_pre("review: ", &safety.review_digest);
@@ -4766,7 +4924,10 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                             txt.push_str(" · policy: ");
                             txt.push_str(&safety.policy_digest);
                         }
-                        kids.push(k::div_text("mono field-hint", txt));
+                        kids.push(dom::details_box(
+                            "removal-files", "", dom::text("Review receipt"),
+                            vec![k::div_text("mono field-hint", txt)],
+                        ));
                     }
                     dom::el("stack g-8", kids)
                 }));
@@ -4774,14 +4935,13 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                 let policy_box = dom::el(
                     "subbox stack g-8",
                     vec![
-                        k::div_text("field-label", "Delete Policy".to_string()),
+                        k::div_text("field-label", "What should happen to the files?".to_string()),
                         radio_row(
                             "transfer_remove_policy",
                             "torrent_only",
                             delete_policy,
                             vec![
-                                k::strong("Remove torrent only — keep disk files".to_string()),
-                                dom::text(" (torrent_only · default)"),
+                                k::strong("Keep all files on disk".into()),
                             ],
                         ),
                         radio_row(
@@ -4789,8 +4949,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                             "safe_hardlink",
                             delete_policy,
                             vec![
-                                k::strong("Remove torrent + unshared files".to_string()),
-                                dom::text(" (safe_hardlink — preserves nlink > 1 inodes)"),
+                                k::strong("Delete unshared files only".into()),
                             ],
                         ),
                     ],
@@ -4798,14 +4957,14 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
 
                 let phase2 = check_dyn(
                     ack,
+                    unavailable,
                     Box::new(move || {
-                        crate::api::sbuf!(
-                            "Phase-2 Confirm: remove ",
-                            count,
-                            " transfer(s) using policy '",
-                            delete_policy.get(),
-                            "'"
-                        )
+                        let noun = if count == 1 { "transfer" } else { "transfers" };
+                        if delete_policy.get() == "safe_hardlink" {
+                            format!("I reviewed which files will be deleted when removing {count} {noun}.")
+                        } else {
+                            format!("Remove {count} {noun} and keep all files on disk.")
+                        }
                     }),
                 );
 
@@ -4815,24 +4974,35 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                         "Cancel",
                         Box::new(move || app.transfer_remove_target.set(None)),
                     ),
-                    k::btn_dis(
-                        "btn danger",
-                        "Remove Transfer",
+                    dom::btn_dyn_boxed(
+                        Box::new(|| "btn danger"),
+                        Box::new(move || !ack.get() || unavailable()),
                         Box::new(move || {
-                            !ack.get()
-                                || busy.get()
-                                || audit_loading.get()
-                                || dry_run_busy.get()
-                                || remove_blocked.get()
+                            if busy.get() {
+                                "Removing…".into()
+                            } else if delete_policy.get() == "torrent_only" {
+                                "Remove and keep files".into()
+                            } else if let Some(n) = dry_run_preview.with(|v| opt_i_field(v, &["unshared_files_to_delete", "unshared_files", "files_to_delete"])) {
+                                if n == 1 { "Remove and delete 1 file".into() } else { format!("Remove and delete {n} files") }
+                            } else {
+                                "Remove and delete unshared files".into()
+                            }
                         }),
-                        "",
                         Box::new(move || {
+                            if !ack.get_untracked() || untrack(unavailable) {
+                                return;
+                            }
+                            let epoch = preview_epoch.get_untracked();
+                            ack.set(false);
                             let list = hashes.clone();
                             let cnt = list.len();
                             let pol = delete_policy.get_untracked();
-                            let pol_msg = pol.clone();
+
                             let rd = review_digest.get_untracked();
                             let pd = policy_digest.get_untracked();
+                            if rd.is_empty() || pd.is_empty() {
+                                return;
+                            }
                             let mut payload = json!({
                                 "hashes": list,
                                 "action": { "action": "remove", "delete_policy": pol },
@@ -4853,19 +5023,21 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                                 Some(payload),
                                 Some(busy),
                                 "Remove failed",
-                                Box::new(move |_| {
-                                    app.transfer_remove_target.set(None);
-                                    app.escape_tick.update(|n| *n += 1);
-                                    app.toast(
-                                        "ok",
-                                        crate::api::sbuf!(
-                                            "Removed ",
-                                            cnt,
-                                            " transfer(s) (",
-                                            pol_msg,
-                                            ")"
-                                        ),
-                                    );
+                                Box::new(move |result| {
+                                    if preview_epoch.try_get_untracked() == Some(epoch) {
+                                        app.transfer_remove_target.set(None);
+                                        app.escape_tick.update(|n| *n += 1);
+                                    }
+                                    let held = !arr_field(&result, &["holds"]).is_empty()
+                                        || result.get("ok").and_then(Value::as_bool) == Some(false);
+                                    if held {
+                                        app.toast("warn", "Removal incomplete. Review the transfer and remaining files.");
+                                    } else {
+                                        let n = i_field(&result, &["deleted_files"]);
+                                        let noun = if cnt == 1 { "transfer" } else { "transfers" };
+                                        let files = if n == 1 { "file" } else { "files" };
+                                        app.toast("ok", format!("Removed {cnt} {noun} · {n} {files} deleted"));
+                                    }
                                     app.trigger_refresh();
                                 }),
                             );
@@ -4890,7 +5062,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                                     "card-sub sensitive-text",
                                     crate::api::sbuf!(
                                         count,
-                                        " transfer(s) · ",
+                                        if count == 1 { " transfer · " } else { " transfers · " },
                                         tracker,
                                         if is_private {
                                             " · Private Tracker"
@@ -4907,7 +5079,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                             Box::new(move || app.transfer_remove_target.set(None)),
                         ),
                     ],
-                    vec![safety_ctx, policy_box, phase2],
+                    vec![policy_box, safety_ctx, phase2],
                     Some(foot),
                 )
             }))
@@ -5267,6 +5439,19 @@ mod provenance_verdict_tests {
             safety_badge_spec(&s_sum.overall, false),
             ("ok", "Safety: Verified Safe")
         );
+    }
+
+    #[test]
+    fn removal_requires_clearance_for_each_target_even_with_receipts() {
+        for (permission, blocked) in [("known_safe", false), ("protected", true), ("unknown", true)] {
+            let result = json!({
+                "ok": true,
+                "policy_digest": "policy",
+                "review_digest": "preview",
+                "target_results": [{"permissions":{"detach":"known_safe"}},{"permissions":{"detach":permission}}]
+            });
+            assert_eq!(parse_transfer_remove_safety(&[], "", &result, "", false).remove_blocked, blocked);
+        }
     }
 
     #[test]

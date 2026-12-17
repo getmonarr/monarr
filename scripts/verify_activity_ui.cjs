@@ -1,0 +1,181 @@
+// python3 scripts/verify_catalog_ui.py --activity --binary /path/to/monarr [--assets /path/to/dist]
+'use strict';
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
+const { runWithBrowserSession } = require('./verify_catalog_ui.cjs');
+
+runWithBrowserSession(async ({ page, base, errors }) => {
+  // A cold Pipeline link also needs the matching split module and its loader.
+  const assets = process.env.MONARR_TEST_ASSETS;
+  if (assets) {
+    await page.route(base + '/assets/monarr-ui.css*', route => route.fulfill({
+      path: path.join(assets, 'monarr_ui.css'), contentType: 'text/css',
+    }));
+    const body = readFileSync(path.join(assets, 'monarr_admin.wasm'));
+    const version = createHash('sha256').update(body).digest('hex').slice(0, 16);
+    await page.route(base + '/assets/monarr-admin.wasm*', route => route.fulfill({
+      body, contentType: 'application/wasm', headers: { ETag: '"' + version + '"' },
+    }));
+    await page.route(base + '/assets/monarr-boot.js*', route => route.fulfill({
+      path: path.join(assets, 'monarr_boot.js'), contentType: 'application/javascript',
+    }));
+  }
+  const rates = [900000, 450000];
+  const rows = () => ['Night Ferry', 'Glass Harbor'].map((name, i) => ({
+    name, backend: 'qbittorrent', instance_id: 'demo', progress: i ? 0.12 : 0.62,
+    info_hash: (i ? 'b' : 'a').repeat(40), client_state: 'downloading',
+    state: 'downloading', download_rate_bps: rates[i], total_bytes: 2e9,
+  }));
+  const batch = base + '/api/v1/transfers/batch';
+  // Use a local event stream. Never issue a real ticket or contact a client.
+  const socket = base.replace(/^http:/, 'ws:') + '/ws/events?ticket=fixture';
+  let stream;
+  await page.routeWebSocket(socket, ws => { stream = ws; });
+  let pending;
+  let delayDelete = true;
+  // Never forward mutations, including malformed or unexpected batch requests.
+  await page.route(base + '/**', async route => {
+    const request = route.request();
+    if (request.method() === 'GET') return route.fallback();
+    if (request.url() === base + '/api/v1/auth/ws-ticket' && request.method() === 'POST' &&
+        request.postDataJSON().scope === 'events') {
+      return route.fulfill({ json: { ticket: 'fixture' } });
+    }
+    if (request.url() === batch && request.method() === 'POST') {
+      const body = request.postDataJSON();
+      const policy = body.action?.delete_policy;
+      if (body.dry_run === true && body.action?.action === 'remove' &&
+          body.hashes?.length === 1 && body.hashes[0] === rows()[0].info_hash &&
+          ['torrent_only', 'safe_hardlink'].includes(policy)) {
+        if (policy === 'safe_hardlink' && delayDelete) {
+          delayDelete = false;
+          pending = route;
+          return;
+        }
+        return route.fulfill({ json: {
+          review_digest: 'review-' + policy, policy_digest: 'example-policy',
+          ok: true, dry_run: true, delete_policy: policy,
+          target_results: [{ permissions: { detach: 'known_safe' } }],
+          unshared_files_to_delete: policy === 'safe_hardlink' ? 3 : 0,
+          files_to_remove: policy === 'safe_hardlink' ? ['one.mkv', 'two.mkv', 'three.mkv'] : [],
+        } });
+      }
+    }
+    errors.push('unexpected_mutation');
+    return route.abort();
+  });
+  const mock = (path, data) => page.route(base + '/api/v1/' + path, route =>
+    route.request().method() === 'GET' ? route.fulfill({ json: data() }) : route.fallback());
+  await mock('modules', () => ({
+    modules: [{ id: 'bt-external', compiled: true, enabled: true, state: 'running' }],
+  }));
+  await mock('transfers', () => ({ transfers: rows() }));
+  await mock('transfers/routing', () => ({ default_backend: 'qbittorrent' }));
+  await mock('guardian/audit', () => ({ entries: [] }));
+
+  await page.goto(base + '/pipeline/transfers');
+  const queue = page.getByRole('region', { name: 'Transfer queue' });
+  const first = queue.locator('tr.clickable').first();
+  await first.filter({ hasText: 'Night Ferry' }).waitFor();
+  console.log('PASS cold transfer route');
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await first.scrollIntoViewIfNeeded();
+  await first.getByText('downloading', { exact: true }).waitFor();
+  await first.getByText(/62(?:\.0)?%/).waitFor();
+  for (const name of ['Inspect', 'Pause', 'Globe']) {
+    await first.getByRole('button', { name, exact: true }).waitFor();
+  }
+  assert.ok(await queue.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  assert.ok(await first.evaluate(row => [...row.querySelectorAll('button')].every(button =>
+    button.getBoundingClientRect().height >= 44)));
+  console.log('PASS phone row context and touch targets');
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await queue.focus();
+  await page.keyboard.press('j');
+  const focused = queue.locator('.row-focused', { hasText: 'Night Ferry' });
+  await focused.waitFor();
+  rates.reverse();
+  stream.send(JSON.stringify({ type: 'transfer_delta', instance_id: 'demo', updated: rows(), removed: [] }));
+  await first.filter({ hasText: 'Glass Harbor' }).waitFor();
+  await focused.waitFor();
+  await queue.focus();
+  await page.keyboard.press('Space');
+  await queue.locator('.row-selected', { hasText: 'Night Ferry' }).waitFor();
+  await page.getByRole('searchbox', { name: 'Search transfers' }).fill('Glass');
+  await page.getByText(/1 selected · 1 hidden/).waitFor();
+  const remove = page.locator('.batch-bar').getByRole('button', { name: 'Remove', exact: true });
+  assert.equal(await remove.count(), 0);
+  await page.locator('.batch-bar').getByRole('button', { name: 'Show all' }).click();
+  await remove.click();
+  console.log('PASS stable keyboard target and hidden-selection protection');
+
+  const dialog = page.locator('.confirm-layer');
+  const ack = dialog.getByRole('checkbox');
+  const submit = dialog.getByRole('button', { name: /^Remove and / });
+  const keep = dialog.locator('[value=torrent_only]');
+  const del = dialog.locator('[value=safe_hardlink]');
+  await ack.check();
+  assert.ok(await submit.isEnabled());
+  const request = page.waitForRequest(req =>
+    req.url() === batch && req.postDataJSON().action.delete_policy === 'safe_hardlink');
+  await del.check();
+  await request;
+  await dialog.locator('input[type=checkbox]:disabled').waitFor();
+  assert.ok(!await ack.isChecked() && await submit.isDisabled());
+  await keep.check();
+  await dialog.locator('input[type=checkbox]:enabled').waitFor();
+  assert.ok(!await ack.isChecked() && await submit.isDisabled());
+
+  // A delayed rejection of the earlier delete preview must not replace the newer receipt.
+  await ack.check();
+  const done = page.waitForEvent('requestfinished', req => req === pending.request());
+  await pending.fulfill({ json: { safe_to_remove: false, blocked_transfers: 1 } });
+  await done;
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.ok(await ack.isChecked() && await submit.isEnabled());
+  await del.check();
+  await dialog.getByText(/3 unshared files to delete/).waitFor();
+  assert.ok(!await ack.isChecked() && await submit.isDisabled());
+  await dialog.getByText('Review files to delete').click();
+  await dialog.getByText('three.mkv').waitFor();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  assert.deepEqual(errors, []);
+  console.log('PASS removal preview reset and stale-response rejection');
+
+  // My Requests must work in a fresh WASM instance with no admin function table.
+  let loadedAdmin = false;
+  page.on('request', req => {
+    if (new URL(req.url()).pathname === '/assets/monarr-admin.wasm') loadedAdmin = true;
+  });
+  await mock('auth/me', () => ({
+    auth_required: true, authenticated: true, is_admin: false, kind: 'session',
+    user_id: 'viewer', role: 'requester', username: 'viewer',
+  }));
+  const title = { title: 'Night Ferry', year: 2024, kind: 'movie', tmdb_id: 37 };
+  await mock('requests/tracking', () => ({ items: [{ ...title, source: 'Request', has_request: true,
+    stage: 'Action needed', next: 'Review the held transfer in Pipeline.' }] }));
+  await mock('requests/mine', () => ({ items: [
+    { ...title, status: 'approved', media_status: 'processing' },
+    { id: 'pending', title: 'Glass Harbor', kind: 'movie', status: 'pending' },
+  ] }));
+  await page.goto(base + '/requests/list');
+  await page.getByText('The server administrator needs to review this download.').waitFor();
+  assert.equal(await page.getByText(/Pipeline/).count(), 0);
+  assert.equal(loadedAdmin, false);
+  assert.deepEqual(errors, []);
+  console.log('PASS cold requester tracking and role-specific guidance');
+
+  const cancelRequest = page.getByRole('button', { name: 'Remove request', exact: true });
+  await cancelRequest.click();
+  const review = page.getByRole('dialog', { name: 'Remove this request?' });
+  await review.getByText('Glass Harbor').waitFor();
+  await page.keyboard.press('Escape');
+  await review.waitFor({ state: 'detached' });
+  assert.ok(await cancelRequest.evaluate(el => el === document.activeElement));
+  assert.deepEqual(errors, []);
+  console.log('PASS request removal review, cancellation and focus restoration');
+});

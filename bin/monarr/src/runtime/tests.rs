@@ -3807,6 +3807,10 @@ async fn control_transfer_safe_hardlink_preserves_nlink2_and_unlinks_unshared_fi
     assert_eq!(preview["dry_run"], json!(true));
     assert_eq!(preview["hardlinks_preserved"], json!(1));
     assert_eq!(preview["unshared_files_to_delete"], json!(1));
+    assert_eq!(
+        preview["files_to_remove"],
+        json!([unshared_file.file_name().unwrap().to_string_lossy()])
+    );
     assert!(unshared_file.exists());
     assert!(shared_file.exists());
 

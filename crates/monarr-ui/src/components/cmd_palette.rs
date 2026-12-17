@@ -175,8 +175,8 @@ pub fn cmd_palette() -> AnyView {
         let routes: Vec<(&str, &str, Route)> = if is_admin {
             vec![
                 (
-                    "System Overview",
-                    "g o · KPIs, Readiness, Event Feed",
+                    "Home",
+                    "g o · Overview, upcoming releases and service health",
                     Route::Overview,
                 ),
                 (
@@ -210,27 +210,30 @@ pub fn cmd_palette() -> AnyView {
                     Route::Library(LibraryTab::Schedule),
                 ),
                 (
-                    "Discover & Requests",
-                    "g r · Browse, Requests, Issues, Users",
+                    "Discover",
+                    "g r · Browse and request titles",
                     Route::Requests(RequestsTab::Discover),
                 ),
+                ("Activity · Requests", "Review requests and track media", Route::Requests(RequestsTab::Requests)),
+                ("Activity · Issues", "Playback and subtitle reports", Route::Requests(RequestsTab::Issues)),
+                ("Manage · Users & invites", "Accounts and invitations", Route::Requests(RequestsTab::Users)),
                 (
-                    "Pipeline · Transfers",
-                    "g p · Active Torrents & qBittorrent Control",
+                    "Activity · Transfers",
+                    "g p · Pipeline, downloads and seeding",
                     Route::Pipeline(PipelineTab::Transfers),
                 ),
                 (
-                    "Pipeline · Wanted & Subtitles",
+                    "Activity · Wanted & Subtitles",
                     "Missing, Cutoff, Unreleased, Subtitles",
                     Route::Pipeline(PipelineTab::Wanted),
                 ),
                 (
-                    "Pipeline · Cross-Seed",
+                    "Activity · Cross-Seed",
                     "Piece SHA-1 & Season-Pack Matcher",
                     Route::Pipeline(PipelineTab::CrossSeed),
                 ),
                 (
-                    "Pipeline · History & Blocklist",
+                    "Activity · History & Blocklist",
                     "Grab History & Blocklist",
                     Route::Pipeline(PipelineTab::History),
                 ),
@@ -240,77 +243,77 @@ pub fn cmd_palette() -> AnyView {
                     Route::Globe,
                 ),
                 (
-                    "Operations · HnR Guardian & BTN",
+                    "Manage · Seeding protection",
                     "g x · Safety Ledger, Prunes, BTN",
                     Route::Ops(OpsTab::Guardian),
                 ),
                 (
-                    "Operations · Automation & IRC",
+                    "Manage · Automation & IRC",
                     "IRC Monitor, Hygiene, Retention, Alerts",
                     Route::Ops(OpsTab::Automation),
                 ),
                 (
-                    "Operations · Plex Server",
+                    "Manage · Plex Server",
                     "PIN OAuth, Drift Audit, Sessions",
                     Route::Ops(OpsTab::Plex),
                 ),
                 (
-                    "Operations · Live TV Dashboard",
+                    "Manage · Live TV Dashboard",
                     "g v · Active Channels, Viewers, Slots & Live Sessions",
                     Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)),
                 ),
                 (
-                    "Operations · Live TV Channel & Stream Studio",
+                    "Manage · Live TV Channel & Stream Studio",
                     "Virtualized 10k+ Streams, Failover Priority & Curation Rules",
                     Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio)),
                 ),
                 (
-                    "Operations · Live TV EPG Guide & Matcher",
+                    "Manage · Live TV EPG Guide & Matcher",
                     "3h/6h/12h Grid, Confidence Auto-Match & Timeshift",
                     Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Guide)),
                 ),
                 (
-                    "Operations · Live TV DVR",
+                    "Manage · Live TV DVR",
                     "Scheduled Recordings, Rules & Live Preemption",
                     Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dvr)),
                 ),
                 (
-                    "Operations · Live TV VOD & Series",
+                    "Manage · Live TV VOD & Series",
                     "On-Demand Movies, Series Episodes, Play & Download",
                     Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Vod)),
                 ),
                 (
-                    "Operations · Live TV Sources & Client Endpoints",
+                    "Manage · Live TV Sources & Client Endpoints",
                     "M3U/Xtream Vault, Profiles, Tokens & HDHR/XC Copy Cards",
                     Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints)),
                 ),
                 (
-                    "Settings · Indexers & Scorer",
+                    "Manage · Indexers & Scorer",
                     "g s · Indexer Hub & Scorer Lab",
                     Route::Settings(SettingsTab::Indexers),
                 ),
                 (
-                    "Settings · Profiles & Naming",
+                    "Manage · Profiles & Naming",
                     "Quality, Custom Formats, Naming",
                     Route::Settings(SettingsTab::Profiles),
                 ),
                 (
-                    "Settings · Secrets Vault",
+                    "Manage · Secrets Vault",
                     "AES-256-GCM Credentials & Passkey Extractor",
                     Route::Settings(SettingsTab::Vault),
                 ),
                 (
-                    "Settings · Setup & Modules",
+                    "Manage · Setup & Modules",
                     "Setup Guide, Modules & *arr Port",
                     Route::Settings(SettingsTab::Setup),
                 ),
                 (
-                    "Settings · Transition Studio",
+                    "Manage · Migration",
                     "g t · 4-Step Zero-Config *arr Migration & Rollback",
                     Route::Settings(SettingsTab::Transition),
                 ),
                 (
-                    "Settings · System & MCP",
+                    "Manage · System & MCP",
                     "Compat Config, /mcp & Telemetry",
                     Route::Settings(SettingsTab::System),
                 ),
@@ -698,21 +701,21 @@ pub fn cmd_palette() -> AnyView {
                                     <table>
                                         <tbody>
                                             <tr><td><kbd>"⌘K / Ctrl+K"</kbd></td><td>"Open Command Palette"</td></tr>
-                                            <tr><td><kbd>"g o"</kbd></td><td>"System Overview"</td></tr>
+                                            <tr><td><kbd>"g o"</kbd></td><td>"Home"</td></tr>
                                             <tr><td><kbd>"g l"</kbd></td><td>"Library (TV Series)"</td></tr>
                                             <tr><td><kbd>"g c"</kbd></td><td>"Calendar"</td></tr>
                                             <tr><td><kbd>"g r"</kbd></td><td>"Discover & Requests"</td></tr>
-                                            <tr><td><kbd>"g p"</kbd></td><td>"Pipeline (Transfers)"</td></tr>
+                                            <tr><td><kbd>"g p"</kbd></td><td>"Activity (Transfers)"</td></tr>
                                             <tr><td><kbd>"g g"</kbd></td><td>"Swarm Globe"</td></tr>
-                                            <tr><td><kbd>"g x"</kbd></td><td>"Operations (HnR Guardian & BTN)"</td></tr>
+                                            <tr><td><kbd>"g x"</kbd></td><td>"Manage (Seeding protection)"</td></tr>
                                             {dom::show_if(
                                                 move || app.is_module_compiled("live-tv"),
                                                 || {
-                                                    view! { <tr><td><kbd>"g v"</kbd></td><td>"Operations (Live TV Dashboard)"</td></tr> }.into_any()
+                                                    view! { <tr><td><kbd>"g v"</kbd></td><td>"Manage (Live TV Dashboard)"</td></tr> }.into_any()
                                                 },
                                             )}
-                                            <tr><td><kbd>"g s"</kbd></td><td>"Settings (Indexers & Scorer)"</td></tr>
-                                            <tr><td><kbd>"g t"</kbd></td><td>"Settings (Transition Studio)"</td></tr>
+                                            <tr><td><kbd>"g s"</kbd></td><td>"Manage (Indexers & Scorer)"</td></tr>
+                                            <tr><td><kbd>"g t"</kbd></td><td>"Manage (Migration)"</td></tr>
                                             <tr><td><kbd>"Shift+I"</kbd></td><td>"Toggle Incognito Screenshot Mask"</td></tr>
                                             <tr><td><kbd>"?"</kbd></td><td>"Toggle Shortcuts Help"</td></tr>
                                         </tbody>
