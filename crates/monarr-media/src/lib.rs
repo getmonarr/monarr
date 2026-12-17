@@ -245,6 +245,13 @@ pub trait WatchlistSubmitter: Send + Sync {
     ) -> Result<()>;
 }
 
+/// Exclusive access for a review that can authorize changes, or a mutation.
+#[must_use]
+pub struct TransferPublicationGuard {
+    _visibility: tokio::sync::OwnedRwLockWriteGuard<()>,
+    _completion: tokio::sync::OwnedMutexGuard<()>,
+}
+
 /// Polymorphic `*arr` catalog manager unifying TV, Movies, Music, Books, and Subtitles
 /// over one shared DB, release scorer, indexer hub, transfer router, and atomic hardlink importer.
 #[derive(Clone)]
@@ -264,6 +271,8 @@ pub struct MediaManager {
     shared_runtime: Arc<tokio::sync::Mutex<MediaSharedRuntime>>,
     // Serialize completion, blocklist and recovery writes across event and polling paths.
     completion_lock: Arc<tokio::sync::Mutex<()>>,
+    // Read-only vetoes can overlap import verification, but not operator changes.
+    transfer_visibility: Arc<tokio::sync::RwLock<()>>,
     #[cfg(any(feature = "tv", feature = "movies"))]
     item_dispatch_locks:
         Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
@@ -428,6 +437,7 @@ impl MediaManager {
             boot_discovered: Arc::new(AtomicBool::new(false)),
             shared_runtime: Arc::new(tokio::sync::Mutex::new(MediaSharedRuntime::default())),
             completion_lock: Arc::new(tokio::sync::Mutex::new(())),
+            transfer_visibility: Arc::new(tokio::sync::RwLock::new(())),
             #[cfg(any(feature = "tv", feature = "movies"))]
             item_dispatch_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pending_vault: Arc::new(std::sync::OnceLock::new()),
@@ -2354,7 +2364,7 @@ impl MediaManager {
         title_hint: Option<&str>,
     ) -> Result<usize> {
         // Serialize the decision with the final binding check and publication.
-        let _guard = self.completion_lock.lock().await;
+        let _guard = self.lock_transfer_publication().await;
         let ih = info_hash.trim().to_ascii_lowercase();
         for binding in self.db.find_transfer_bindings_by_hash(&ih).await? {
             self.db
@@ -3136,7 +3146,7 @@ impl MediaManager {
         self.db.ensure_catalog_acquisition_allowed(item_id).await?;
 
         let ih = info_hash.trim().to_ascii_lowercase();
-        let _publication = self.completion_lock.lock().await;
+        let _publication = self.lock_transfer_publication().await;
         let detail = self.transfers.inspect_transfer(&ih).await?;
         movie_owner_import::check_manual_binding(&self.db, &item, &detail.info).await?;
         let now = Utc::now();
@@ -3280,7 +3290,7 @@ impl MediaManager {
         self.ensure_domain_mutation_allowed(item.kind, "set_node_file_priority")?;
         self.db.ensure_catalog_acquisition_allowed(item_id).await?;
 
-        let _publication = self.completion_lock.lock().await;
+        let _publication = self.lock_transfer_publication().await;
         let mut matching = self.db.list_transfer_file_bindings_by_node(node_id).await?;
         matching.retain(|fb| fb.catalog_item_id == item_id);
 

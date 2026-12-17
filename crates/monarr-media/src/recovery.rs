@@ -269,10 +269,24 @@ impl MediaManager {
         Ok((outcome.imported.len(), recovery_outcome))
     }
 
-    /// Serialize an operator's removal with the final ownership check and
-    /// publication. Do not hold the SQLite actor during client I/O.
-    pub async fn lock_transfer_publication(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.completion_lock.clone().lock_owned().await
+    /// Serialize with imports and operator changes. Take completion first so
+    /// a writer queued behind a long file verification cannot stall vetoes.
+    pub async fn lock_transfer_publication(&self) -> TransferPublicationGuard {
+        let completion = self.completion_lock.clone().lock_owned().await;
+        TransferPublicationGuard {
+            _visibility: self.transfer_visibility.clone().write_owned().await,
+            _completion: completion,
+        }
+    }
+
+    /// For read-only vetoes only. Imports can still update bindings, so
+    /// recheck visibility before disclosure. Drop before taking publication.
+    pub async fn lock_transfer_visibility(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        let guard = self.transfer_visibility.clone().read_owned().await;
+        if self.completion_lock.try_lock().is_err() {
+            tracing::info!("checking removal protection during media completion");
+        }
+        guard
     }
 }
 
@@ -284,6 +298,39 @@ mod tests {
     use monarr_db::rusqlite::OptionalExtension;
     use std::sync::Mutex;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn removal_veto_can_read_during_import_but_excludes_publication() -> Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open(&dir.path().join("library.db"))?;
+        let events = EventBus::new(16);
+        let mgr = MediaManager::new(
+            MediaConfig::default(),
+            ImportMode::Hardlink,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db, events.clone())?,
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+        let importing = mgr.completion_lock.lock().await;
+        let mut writer = Box::pin(mgr.lock_transfer_publication());
+        let mut veto = Box::pin(mgr.lock_transfer_visibility());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+        let Poll::Ready(reader) = veto.as_mut().poll(&mut cx) else {
+            panic!("a queued writer must not stall a read-only veto during import");
+        };
+        drop(importing);
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+        drop(reader);
+        let publication = writer.await;
+        let mut next = Box::pin(mgr.lock_transfer_visibility());
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        drop(publication);
+        drop(next.await);
+        Ok(())
+    }
 
     struct RecoveryMockBackend {
         instance: &'static str,

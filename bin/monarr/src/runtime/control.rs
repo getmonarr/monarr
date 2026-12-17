@@ -325,8 +325,8 @@ impl MonarrRuntime {
         if !dry_run {
             return check.await;
         }
-        // Only the read-only preflight can be cancelled. Never time out a
-        // submitted detach or continue without the publication lock.
+        // Only the read-only preflight can be cancelled. A successful
+        // preflight still needs exclusive review before issuing a receipt.
         tokio::time::timeout(std::time::Duration::from_secs(15), check)
             .await
             .map_err(|_| {
@@ -342,8 +342,14 @@ impl MonarrRuntime {
         instance_id: Option<&str>,
         dry_run: bool,
     ) -> Result<()> {
+        // This scope can veto, never approve. Drop the reader before
+        // remove_attempts_reviewed takes publication and repeats visibility.
         #[cfg(feature = "media-library")]
-        let _publication = self.media.lock_transfer_publication().await;
+        let (_visibility, _publication) = if dry_run {
+            (Some(self.media.lock_transfer_visibility().await), None)
+        } else {
+            (None, Some(self.media.lock_transfer_publication().await))
+        };
         let mut present = None;
         let mut targets = Vec::new();
         for raw in hashes {
@@ -408,6 +414,17 @@ impl MonarrRuntime {
                     check = removal_preflight(&detail, &cfg, &rules, now, true);
                 }
                 if let RemovalPreflight::Blocked(reason) = check {
+                    // Imports can refresh file bindings during client I/O.
+                    // Recheck the whole batch in one snapshot before disclosure.
+                    let restricted = self.db.restricted_transfer_hashes().await?;
+                    for raw in hashes {
+                        let key = raw.trim().to_ascii_lowercase();
+                        if restricted.contains(&key) {
+                            return Err(MonarrError::NotFound(format!(
+                                "transfer '{key}' not found on selected instance"
+                            )));
+                        }
+                    }
                     return Err(MonarrError::Policy(reason.into()));
                 }
             }
