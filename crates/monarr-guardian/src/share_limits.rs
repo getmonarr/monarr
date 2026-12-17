@@ -243,6 +243,48 @@ pub fn is_hnr_satisfied_with_rules(
     evaluate_hnr_obligation(t, &resolve_tracker_policy(t, cfg, rules), now).0
 }
 
+/// A cheap veto only. Continuing still requires the full safety decision,
+/// including fresh file, reader, sibling and ownership evidence.
+pub enum RemovalPreflight {
+    Blocked(&'static str),
+    NeedsFileCount,
+    Continue,
+}
+
+pub fn removal_preflight(
+    t: &TransferInfo,
+    cfg: &GuardianConfig,
+    rules: &GuardianRuleSet,
+    now: DateTime<Utc>,
+    files_verified: bool,
+) -> RemovalPreflight {
+    use crate::BtnTorrentKind;
+    let policy = resolve_tracker_policy(t, cfg, rules);
+    // A listing can have a single synthetic content_path for an entire pack.
+    // Between the two time thresholds, only real file slots settle the duty.
+    let hours = t.seed_time_secs as f64 / 3600.0;
+    let needs_count = !files_verified
+        && policy.enforce_hnr
+        && is_btn_tracker_domain(t.tracker_domain.as_deref())
+        && t.progress >= 0.9999
+        && (BtnTorrentKind::Episode.required_seed_hours()
+            ..BtnTorrentKind::SeasonPack.required_seed_hours())
+            .contains(&hours);
+    if !needs_count && !evaluate_hnr_obligation(t, &policy, now).0 {
+        RemovalPreflight::Blocked(
+            "HnR obligation active. Keep seeding before removing this transfer.",
+        )
+    } else if has_protected_tag_or_category(t, cfg).is_some() {
+        RemovalPreflight::Blocked("Removal blocked by a protected tag or category.")
+    } else if policy.protect_bonus_points {
+        RemovalPreflight::Blocked("Removal blocked by the tracker's bonus-point retention rule.")
+    } else if needs_count {
+        RemovalPreflight::NeedsFileCount
+    } else {
+        RemovalPreflight::Continue
+    }
+}
+
 fn evaluate_hnr_obligation(
     t: &TransferInfo,
     policy: &ResolvedTrackerPolicy,

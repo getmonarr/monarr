@@ -351,6 +351,51 @@ impl MonarrRuntime {
         feeds_cfg.allowed_output_roots = cfg.arr.feeds.allowed_output_roots.clone();
     }
 
+    // Only operator toggles are durable. Transition fencing and rollback use
+    // apply_module_toggle directly and manage their own configuration snapshot.
+    pub(super) async fn cp_toggle_module(
+        &self,
+        id: ModuleId,
+        enabled: bool,
+    ) -> Result<ModuleDescriptor> {
+        // Keep Web file-controlled. An overlay enabling it would override an
+        // offline disable and the live self-disable guard prevents undo.
+        if id == ModuleId::Web {
+            return self.apply_module_toggle(id, enabled).await;
+        }
+        if !self.registry.is_compiled_sync(id) {
+            return Err(MonarrError::ModuleNotCompiled(id));
+        }
+        let key = monarr_transition::module_config_key(id);
+        let patch = json!({ "modules": { (key): enabled } });
+        let configured = {
+            let mut candidate = self.config.read().await.clone();
+            let previous = candidate.modules.is_enabled(id);
+            candidate.apply_json_patch(&patch)?;
+            previous
+        };
+        let was_enabled = self.registry.is_enabled_sync(id);
+        let result = async {
+            let descriptor = self.apply_module_toggle(id, enabled).await?;
+            self.persist_config_overlay(patch, PrimaryTransmissionSlot::Keep)
+                .await?;
+            Ok(descriptor)
+        }
+        .await;
+        if result.is_err() {
+            // Backend reconciliation can fail after the registry changed.
+            if self.registry.is_enabled_sync(id) != was_enabled {
+                self.apply_module_toggle(id, was_enabled).await?;
+            }
+            self.config
+                .write()
+                .await
+                .modules
+                .set_enabled(id, configured);
+        }
+        result
+    }
+
     pub(super) async fn cp_patch_config(&self, patch: Value) -> Result<Value> {
         let (redacted, _) = self
             .apply_config_patch_with_primary_meta(patch, None, false)
@@ -364,6 +409,11 @@ impl MonarrRuntime {
         primary_meta: Option<(&str, &str)>,
         require_primary_transmission: bool,
     ) -> Result<(Value, bool)> {
+        let _module_guard = if patch.get("modules").is_some() {
+            Some(self.module_change.lock().await)
+        } else {
+            None
+        };
         self.ensure_mutations_allowed("patch_config").await?;
         if let Some(mods_obj) = patch.get("modules").and_then(Value::as_object) {
             for (raw_key, raw_val) in mods_obj {

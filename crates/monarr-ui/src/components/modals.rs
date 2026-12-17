@@ -616,6 +616,13 @@ struct TransferRemoveSafetyUi {
     unknown_reason: String,
 }
 
+fn guardian_hnr_protected(row: &Value) -> bool {
+    let class = s_field(row, &["classification"]);
+    class.contains("hn_r")
+        || matches!(class, "protected_hnr" | "protectedhnr")
+        || b_field(row, &["hnr_protected"])
+}
+
 #[inline(never)]
 fn parse_transfer_remove_safety(
     rows: &[Value],
@@ -624,11 +631,15 @@ fn parse_transfer_remove_safety(
     dry_run_err: &str,
     loading: bool,
 ) -> TransferRemoveSafetyUi {
-    if !audit_err.trim().is_empty() || !dry_run_err.trim().is_empty() {
-        let err = if !dry_run_err.trim().is_empty() {
-            dry_run_err.trim()
-        } else {
+    let hnr_count = rows.iter().filter(|r| guardian_hnr_protected(r)).count();
+    // A matching Guardian hold blocks removal even when the preview is denied
+    // without a receipt. Only a successful audit can establish the hold.
+    let seeding_hold = !loading && audit_err.trim().is_empty() && hnr_count > 0;
+    if !audit_err.trim().is_empty() || (!seeding_hold && !dry_run_err.trim().is_empty()) {
+        let err = if !audit_err.trim().is_empty() {
             audit_err.trim()
+        } else {
+            dry_run_err.trim()
         };
         return TransferRemoveSafetyUi {
             kind: SafetyVerdictKind::Unknown,
@@ -642,12 +653,6 @@ fn parse_transfer_remove_safety(
         };
     }
 
-    let hnr_count = rows
-        .iter()
-        .filter(|r| {
-            s_field(r, &["classification"]).contains("hn_r") || b_field(r, &["hnr_protected"])
-        })
-        .count();
     let hardlink_files: i64 = rows
         .iter()
         .map(|r| i_field(r, &["shared_hardlinks"]).max(0))
@@ -659,21 +664,21 @@ fn parse_transfer_remove_safety(
                 || s_field(r, &["classification"]).contains("hardlink")
         })
         .count();
-    let row_unknown = rows.iter().any(|r| {
-        crate::api::is_uncertain_text(s_field(r, &["classification"]))
-            || crate::api::is_uncertain_text(s_field(r, &["reason"]))
-    });
 
-    if loading || dry_run.is_null() {
+    if seeding_hold || loading || dry_run.is_null() {
         return TransferRemoveSafetyUi {
-            kind: SafetyVerdictKind::Unknown,
+            kind: if seeding_hold {
+                SafetyVerdictKind::Protected
+            } else {
+                SafetyVerdictKind::Unknown
+            },
             hnr_count,
             hardlink_files,
             hl_torrents,
             remove_blocked: true,
             review_digest: String::new(),
             policy_digest: String::new(),
-            unknown_reason: if loading {
+            unknown_reason: if loading || seeding_hold {
                 String::new()
             } else {
                 "Dry-run impact verdict unavailable.".to_string()
@@ -681,6 +686,10 @@ fn parse_transfer_remove_safety(
         };
     }
 
+    let row_unknown = rows.iter().any(|r| {
+        crate::api::is_uncertain_text(s_field(r, &["classification"]))
+            || crate::api::is_uncertain_text(s_field(r, &["reason"]))
+    });
     let dr_disp = s_field(dry_run, &["disposition", "verdict"]).trim();
     let dr_safe_opt = opt_b_field(dry_run, &["safe_to_remove", "safe"]);
     let dr_blocked = i_field(dry_run, &["blocked_transfers", "hnr_blocked"]).max(0);
@@ -720,7 +729,7 @@ fn parse_transfer_remove_safety(
         };
     }
 
-    let blocked_by_policy = hnr_count > 0 || dr_blocked > 0 || dr_safe_opt == Some(false);
+    let blocked_by_policy = dr_blocked > 0 || dr_safe_opt == Some(false);
     let kind = if blocked_by_policy || hardlink_files > 0 || hl_torrents > 0 {
         SafetyVerdictKind::Protected
     } else {
@@ -4784,7 +4793,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                             "Checking seeding requirements and shared files…".to_string(),
                         );
                     }
-                    let rows = audit_matches.get();
+                    let mut rows = audit_matches.get();
                     let dr = dry_run_preview.get();
                     let a_err = audit_err.get();
                     let dr_err = dry_run_err.get();
@@ -4805,14 +4814,18 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                         ));
                     }
                     if hnr_count > 0 {
+                        // Keep a seeding reason visible even in a large selection.
+                        if let Some(idx) = rows.iter().position(guardian_hnr_protected) {
+                            rows.swap(0, idx);
+                        }
                         kids.push(div_role(
                             "banner danger",
                             "alert",
                             vec![
-                                sk::status_badge("danger", crate::api::fmt_wrap("HnR Risk (", &(hnr_count), ")")),
+                                sk::status_badge("danger", crate::api::fmt_wrap("Seeding protected (", &(hnr_count), ")")),
                                 k::span(
                                     "",
-                                    "Active Hit-and-Run obligation detected! Removing before meeting seed time/ratio may incur tracker penalties.".to_string(),
+                                    "Removal is blocked. Keep seeding until the tracker’s hit-and-run (HnR) requirements are met.".to_string(),
                                 ),
                             ],
                         ));
@@ -4843,7 +4856,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                             let cls = s_field(&r, &["classification"]).to_string();
                             let reason = s_field(&r, &["reason"]).to_string();
                             let hl = i_field(&r, &["shared_hardlinks"]).max(0);
-                            let tone = if cls.contains("hn_r") {
+                            let tone = if guardian_hnr_protected(&r) {
                                 "danger"
                             } else if cls.contains("hardlink") || hl > 0 {
                                 "warn"
@@ -4878,7 +4891,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                             "Checks passed. No outstanding seeding obligations or shared files reported.".to_string(),
                         ));
                     }
-                    if !dr.is_null() {
+                    if hnr_count == 0 && !dr.is_null() {
                         let preserved = i_field(
                             &dr,
                             &["hardlinks_preserved", "preserved_files", "shared_hardlinks"],
@@ -5439,6 +5452,35 @@ mod provenance_verdict_tests {
             safety_badge_spec(&s_sum.overall, false),
             ("ok", "Safety: Verified Safe")
         );
+    }
+
+    #[test]
+    fn matching_guardian_hnr_hold_blocks_removal_even_without_a_preview_receipt() {
+        let rows = [json!({
+            "classification": "protected_hn_r",
+            "reason": "Seed time remaining"
+        })];
+        for (preview, error) in [
+            (Value::Null, "denied"),
+            (json!({"ok": false}), ""),
+            (json!({"safe_to_remove": true, "review_digest": "r", "policy_digest": "p"}), ""),
+        ] {
+            let result = parse_transfer_remove_safety(&rows, "", &preview, error, false);
+            assert_eq!(result.kind, SafetyVerdictKind::Protected);
+            assert_eq!(result.hnr_count, 1);
+            assert!(result.remove_blocked && result.unknown_reason.is_empty());
+            assert!(result.review_digest.is_empty() && result.policy_digest.is_empty());
+        }
+
+        for result in [
+            parse_transfer_remove_safety(&rows, "audit offline", &Value::Null, "denied", false),
+            parse_transfer_remove_safety(&[], "", &Value::Null, "HnR obligation active", false),
+        ] {
+            assert_eq!(result.kind, SafetyVerdictKind::Unknown);
+            assert_eq!(result.hnr_count, 0);
+            assert!(result.remove_blocked);
+            assert!(result.review_digest.is_empty() && result.policy_digest.is_empty());
+        }
     }
 
     #[test]

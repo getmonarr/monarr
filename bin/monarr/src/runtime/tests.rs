@@ -1949,6 +1949,73 @@ fn sanitize_config_patch_normalizes_module_kebab_aliases() {
     assert!(sanitized.get("web").is_none());
 }
 
+#[cfg(feature = "media-music")]
+#[tokio::test]
+async fn module_toggle_survives_restart_and_preserves_other_settings() -> Result<()> {
+    let tmp = TempDirGuard::new("monarr-module-restart");
+    let mut cfg = test_monarr_config(&tmp.0);
+    cfg.modules.web = false;
+    cfg.modules.music_catalog = false;
+    let rt = MonarrRuntime::build_for_inspection(cfg.clone()).await?;
+    rt.patch_config(json!({
+        "general": { "instance_name": "saved" },
+        "modules": { "indexers": false }
+    }))
+    .await?;
+    assert!(rt.toggle_module(ModuleId::MediaMusic, true).await?.enabled);
+    rt.shutdown(std::time::Duration::from_secs(2)).await;
+    drop(rt);
+
+    let reopened = MonarrRuntime::build_for_inspection(cfg).await?;
+    assert!(reopened.registry.is_enabled_sync(ModuleId::MediaMusic));
+    assert!(!reopened.registry.is_enabled_sync(ModuleId::Indexers));
+    {
+        let current = reopened.config.read().await;
+        assert!(current.modules.music_catalog);
+        assert!(!current.modules.web);
+        assert_eq!(current.general.instance_name, "saved");
+    }
+    let off = reopened.toggle_module(ModuleId::MediaMusic, false).await?;
+    assert!(!off.enabled);
+    let overlay = reopened.db.get_kv("runtime:config_overlay").await?.unwrap();
+    assert_eq!(
+        overlay["modules"],
+        json!({"music_catalog": false, "indexers": false})
+    );
+    reopened.shutdown(std::time::Duration::from_secs(2)).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn module_toggle_rolls_back_when_save_fails() -> Result<()> {
+    let tmp = TempDirGuard::new("monarr-module-save-failed");
+    let mut cfg = test_monarr_config(&tmp.0);
+    cfg.modules.indexers = false;
+    cfg.modules.web = false;
+    let rt = MonarrRuntime::build_for_inspection(cfg).await?;
+    let before = rt.db.get_kv("runtime:config_overlay").await?;
+    rt.db
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_toggle BEFORE INSERT ON kv_settings
+                 WHEN new.key='runtime:config_overlay'
+                 BEGIN SELECT RAISE(ABORT, 'module save denied'); END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await?;
+    let err = rt
+        .toggle_module(ModuleId::Indexers, true)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("module save denied"), "{err}");
+    assert!(!rt.registry.is_enabled_sync(ModuleId::Indexers));
+    assert!(!rt.config.read().await.modules.indexers);
+    assert_eq!(rt.db.get_kv("runtime:config_overlay").await?, before);
+    rt.shutdown(std::time::Duration::from_secs(2)).await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn phase1_runtime_status_postprocess_telemetry_and_invites_consolidations() {
     let tmp = TempDirGuard::new("monarr-phase1");
@@ -3712,7 +3779,9 @@ async fn control_transfer_safe_hardlink_preserves_nlink2_and_unlinks_unshared_fi
     cfg.storage.download_roots = vec![dl_root.clone()];
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
     struct SafeHlMockBackend {
+        file_inventories: AtomicUsize,
         name: &'static str,
         transfers: tokio::sync::Mutex<Vec<TransferInfo>>,
         removed_policies: tokio::sync::Mutex<Vec<(String, DeletePolicy)>>,
@@ -3727,6 +3796,18 @@ async fn control_transfer_safe_hardlink_preserves_nlink2_and_unlinks_unshared_fi
         }
         async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
             Ok(self.transfers.lock().await.clone())
+        }
+        async fn removal_inventory(&self, with_files: bool) -> Result<Vec<TransferInfo>> {
+            let mut rows = self.list_transfers().await?;
+            if with_files {
+                self.file_inventories.fetch_add(1, Ordering::Relaxed);
+            } else {
+                // A qBit listing can show just content_path for a whole pack.
+                for row in &mut rows {
+                    row.files.truncate(1);
+                }
+            }
+            Ok(rows)
         }
         async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
             Ok(self
@@ -3765,6 +3846,7 @@ async fn control_transfer_safe_hardlink_preserves_nlink2_and_unlinks_unshared_fi
 
     let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let backend = Arc::new(SafeHlMockBackend {
+        file_inventories: AtomicUsize::new(0),
         name: "safe_hl_mock_qbit",
         transfers: tokio::sync::Mutex::new(vec![TransferInfo {
             id: hash.into(),
@@ -3870,6 +3952,7 @@ async fn control_transfer_safe_hardlink_preserves_nlink2_and_unlinks_unshared_fi
     };
     backend.transfers.lock().await.push(first.clone());
     let second = Arc::new(SafeHlMockBackend {
+        file_inventories: AtomicUsize::new(0),
         name: "second",
         transfers: tokio::sync::Mutex::new(vec![TransferInfo {
             files: vec![file(&same_path), file(&only_second)],
@@ -3922,10 +4005,34 @@ async fn control_transfer_safe_hardlink_preserves_nlink2_and_unlinks_unshared_fi
             Err(MonarrError::Policy(msg)) if msg.contains("review_digest")
         ));
         invalid_batch["dry_run"] = json!(true);
+        let before = second.file_inventories.load(Ordering::Relaxed);
+        assert!(backend.file_inventories.load(Ordering::Relaxed) > 0);
+        for policy in ["torrent_only", "safe_hardlink", "force_delete"] {
+            invalid_batch["action"]["delete_policy"] = json!(policy);
+            assert!(matches!(
+                rt.transfer_batch_control(invalid_batch.clone()).await,
+                Err(MonarrError::Policy(msg)) if msg.contains("HnR")
+            ));
+        }
+        // The listing looks like an episode whose one-day duty is complete.
+        // The selected transfer actually contains a still-protected season.
+        {
+            let mut rows = second.transfers.lock().await;
+            let pack = rows.last_mut().unwrap();
+            pack.instance_id = "second".into();
+            pack.tracker_domain = Some("landof.tv".into());
+            pack.seed_time_secs = 48 * 3600;
+            pack.files = vec![file(&only_second); 4];
+        }
         assert!(matches!(
             rt.transfer_batch_control(invalid_batch).await,
             Err(MonarrError::Policy(msg)) if msg.contains("HnR")
         ));
+        assert_eq!(
+            second.file_inventories.load(Ordering::Relaxed),
+            before,
+            "a protected preview must not fetch the fleet's file lists"
+        );
         second.transfers.lock().await.pop();
     }
     req["instance_id"] = json!("unknown");

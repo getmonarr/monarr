@@ -1532,6 +1532,7 @@ impl MonarrRuntime {
             incidents: Default::default(),
             core_tasks: tokio::sync::Mutex::new(Vec::new()),
             transition_mutation_gate: Arc::new(RwLock::new(())),
+            module_change: tokio::sync::Mutex::new(()),
             artwork_enrichment_cache,
             globe_inputs_cache,
             #[cfg(feature = "media-subtitles")]

@@ -321,38 +321,99 @@ impl MonarrRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        let check = self.check_remove_targets(&hashes, instance_id, dry_run);
+        if !dry_run {
+            return check.await;
+        }
+        // Only the read-only preflight can be cancelled. Never time out a
+        // submitted detach or continue without the publication lock.
+        tokio::time::timeout(std::time::Duration::from_secs(15), check)
+            .await
+            .map_err(|_| {
+                MonarrError::Policy(
+                    "Transfer safety checks are busy. Try the removal preview again.".into(),
+                )
+            })?
+    }
+
+    async fn check_remove_targets(
+        &self,
+        hashes: &[String],
+        instance_id: Option<&str>,
+        dry_run: bool,
+    ) -> Result<()> {
         #[cfg(feature = "media-library")]
         let _publication = self.media.lock_transfer_publication().await;
-        let mut present: Option<std::collections::HashSet<String>> = None;
-        for raw in &hashes {
+        let mut present = None;
+        let mut targets = Vec::new();
+        for raw in hashes {
             let key = raw.trim().to_ascii_lowercase();
-            if self.transfer_hash_is_restricted(&key).await? {
-                return Err(MonarrError::NotFound(format!(
-                    "transfer '{key}' not found on selected instance"
-                )));
-            }
-            let present_set = match present.as_ref() {
-                Some(set) => set,
-                None => {
-                    let set = self
-                        .transfers
-                        .list_transfers_fresh(false)
-                        .await?
-                        .into_iter()
-                        .filter(|t| {
-                            instance_id.is_none_or(|id| t.instance_id.eq_ignore_ascii_case(id))
-                        })
-                        .map(|t| t.info_hash.trim().to_ascii_lowercase())
-                        .collect();
-                    present.insert(set)
-                }
+            let not_found = || {
+                MonarrError::NotFound(format!("transfer '{key}' not found on selected instance"))
             };
-            if !present_set.contains(&key) {
-                return Err(MonarrError::NotFound(format!(
-                    "transfer '{key}' not found on selected instance"
-                )));
+            if self.transfer_hash_is_restricted(&key).await? {
+                return Err(not_found());
+            }
+            if present.is_none() {
+                let mut map = std::collections::HashMap::<_, Vec<_>>::new();
+                for row in self.transfers.list_transfers_fresh(false).await? {
+                    if instance_id.is_none_or(|id| row.instance_id.eq_ignore_ascii_case(id)) {
+                        map.entry(row.info_hash.trim().to_ascii_lowercase())
+                            .or_default()
+                            .push(row);
+                    }
+                }
+                present = Some(map);
+            }
+            let rows = present
+                .as_mut()
+                .and_then(|map| map.get_mut(&key))
+                .ok_or_else(not_found)?;
+            if !rows.is_empty() {
+                targets.push(std::mem::take(rows));
             }
         }
+        // Only after the entire batch is visible and present may we disclose
+        // the reason for a veto. A listing can never authorize a removal.
+        #[cfg(feature = "guardian")]
+        if dry_run && self.gate(ModuleId::Guardian).is_ok() {
+            use monarr_guardian::share_limits::{removal_preflight, RemovalPreflight};
+            let cfg = self.guardian.config();
+            let rules = self.guardian.store().load_rule_set().await?;
+            let now = Utc::now();
+            for rows in targets {
+                let [row] = rows.as_slice() else {
+                    return Err(MonarrError::Policy(
+                        "ambiguous transfer, specify a unique instance_id".into(),
+                    ));
+                };
+                let mut check = removal_preflight(row, &cfg, &rules, now, false);
+                if matches!(check, RemovalPreflight::NeedsFileCount) {
+                    let owner = self
+                        .transfers
+                        .backend_for_instance(&row.instance_id)
+                        .await
+                        .ok_or_else(|| MonarrError::Policy("transfer owner unavailable".into()))?;
+                    let detail = owner.inspect_transfer(&row.info_hash).await?.info;
+                    if detail.instance_id != row.instance_id
+                        || detail.id != row.id
+                        || !detail.info_hash.eq_ignore_ascii_case(&row.info_hash)
+                        || detail.added_at != row.added_at
+                        || detail.files.is_empty()
+                    {
+                        return Err(MonarrError::Policy(
+                            "Could not verify the transfer's file list. Reopen the preview.".into(),
+                        ));
+                    }
+                    check = removal_preflight(&detail, &cfg, &rules, now, true);
+                }
+                if let RemovalPreflight::Blocked(reason) = check {
+                    return Err(MonarrError::Policy(reason.into()));
+                }
+            }
+        }
+        #[cfg(not(feature = "guardian"))]
+        let _ = dry_run;
         Ok(())
     }
 }
@@ -496,8 +557,9 @@ impl ControlPlane for MonarrRuntime {
 
     async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
         let _mutation_guard = self.try_acquire_transition_read_gate("toggle_module")?;
+        let _module_guard = self.module_change.lock().await;
         self.ensure_mutations_allowed("toggle_module").await?;
-        self.apply_module_toggle(id, enabled).await
+        self.cp_toggle_module(id, enabled).await
     }
 
     async fn live_mcp_config(&self) -> Option<monarr_core::config::McpConfig> {

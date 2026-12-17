@@ -5821,19 +5821,31 @@ mod tests {
         let hashes = vec!["deadbeef".to_string()];
         let peers = vec!["127.0.0.1:6881".to_string()];
 
-        // 1. cp_control_transfer Remove
+        // 1. Unreviewed calls cannot inspect a target or detach it. The
+        // single-transfer preview must wait for publication before visibility.
         {
             let pub_guard = rt.media.lock_transfer_publication().await;
-            let mut fut = Box::pin(rt.cp_control_transfer(
+            let unreviewed = tokio::time::timeout(
+                Duration::from_secs(3),
+                rt.cp_control_transfer("deadbeef", TransferAction::Remove, DeletePolicy::TorrentOnly),
+            )
+            .await
+            .expect("unreviewed removal must be rejected without reading the target");
+            assert!(matches!(unreviewed, Err(MonarrError::Policy(msg)) if msg.contains("receipt")));
+            let mut fut = Box::pin(rt.control_transfer_reviewed(
                 "deadbeef",
-                TransferAction::Remove,
-                monarr_core::DeletePolicy::TorrentOnly,
+                DeletePolicy::TorrentOnly,
+                Some(true),
+                "local-default",
+                None,
+                None,
+                None,
             ));
             assert!(
                 tokio::time::timeout(Duration::from_millis(40), &mut fut)
                     .await
                     .is_err(),
-                "cp_control_transfer Remove must wait for publication lock before visibility check"
+                "removal preview must wait for publication lock before visibility check"
             );
             drop(pub_guard);
             let res = tokio::time::timeout(Duration::from_secs(3), fut)
@@ -5991,10 +6003,14 @@ mod tests {
             .contains("cafebabe"));
 
         let rm_res = rt
-            .cp_control_transfer(
+            .control_transfer_reviewed(
                 "cafebabe",
-                TransferAction::Remove,
-                monarr_core::DeletePolicy::TorrentOnly,
+                DeletePolicy::TorrentOnly,
+                Some(true),
+                "local-default",
+                None,
+                None,
+                None,
             )
             .await;
         assert!(

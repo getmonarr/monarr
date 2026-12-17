@@ -498,6 +498,8 @@ pub struct MonarrRuntime {
     incidents: incidents::NativeIncidents,
     pub core_tasks: tokio::sync::Mutex<Vec<(&'static str, tokio::task::JoinHandle<()>)>>,
     pub(crate) transition_mutation_gate: Arc<RwLock<()>>,
+    // Keep module changes and their overlay writes in the same order.
+    module_change: tokio::sync::Mutex<()>,
     artwork_enrichment_cache: Arc<ArtworkEnrichmentCache>,
     globe_inputs_cache: Arc<GlobeInputsCache>,
     #[cfg(feature = "media-subtitles")]
