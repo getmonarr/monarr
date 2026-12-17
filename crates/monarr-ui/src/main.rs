@@ -332,7 +332,8 @@ fn App() -> impl IntoView {
                     views::requests::requests_view(req_sig),
                 );
             }
-            shell::admin_shell(route_body())
+            shell::services::provide(app);
+            components::dom::dyn_v(move || shell::admin_shell(route_body()))
         }}
     }
 }

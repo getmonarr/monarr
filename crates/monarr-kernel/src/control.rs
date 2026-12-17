@@ -110,6 +110,10 @@ pub trait ControlPlane: Send + Sync {
     async fn list_indexers(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
+    /// Include account-specific recovery information only for the settings UI.
+    async fn list_indexers_for_settings(&self) -> Result<Value> {
+        self.list_indexers().await
+    }
     async fn sync_indexers(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }

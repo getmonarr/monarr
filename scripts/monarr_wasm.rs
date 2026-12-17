@@ -130,6 +130,21 @@ pub(super) fn admin_functions<'a>(bytes: &[u8], symbols: &'a str) -> Result<Vec<
                 let Some(view) = name.strip_prefix("monarr_ui::views::") else {
                     continue;
                 };
+                // Pipeline waits for the admin module. Defer queue-specific views
+                // with it, keeping activity_nav and inspection::transfer_preview
+                // available to the requester and library routes on cold links.
+                let transfer_view = view.strip_prefix("pipeline::").is_some_and(|path| {
+                    matches!(
+                        path.split("::").next(),
+                        Some(
+                            "columns"
+                                | "filters"
+                                | "grid"
+                                | "transfers_workspace"
+                                | "transfer_inspector_drawer"
+                        )
+                    )
+                });
                 if matches!(
                     view.split("::").next(),
                     Some(
@@ -140,7 +155,8 @@ pub(super) fn admin_functions<'a>(bytes: &[u8], symbols: &'a str) -> Result<Vec<
                             | "settings_system"
                             | "transition"
                     )
-                ) {
+                ) || transfer_view
+                {
                     names.push(name);
                 }
             }

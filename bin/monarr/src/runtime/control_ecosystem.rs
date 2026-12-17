@@ -2661,6 +2661,11 @@ pub(super) fn build_discover_tmdb_endpoint(
             Some(MediaKind::Movie),
         )),
         "upcoming_tv" => Ok(("tv/on_the_air".to_string(), q_pairs, Some(MediaKind::Tv))),
+        "company_search" => {
+            let q = query_str.ok_or_else(|| MonarrError::Parse("missing company query".into()))?;
+            q_pairs.push(("query".to_string(), q.to_string()));
+            Ok(("search/company".to_string(), q_pairs, None))
+        }
         "search_multi" => {
             let q = query_str.ok_or_else(|| MonarrError::Parse("missing search query".into()))?;
             q_pairs.push(("query".to_string(), q.to_string()));
@@ -2687,6 +2692,14 @@ pub(super) fn build_discover_tmdb_endpoint(
                 .unwrap_or(false)
             {
                 return Ok((format!("trending/{mt}/week"), q_pairs, Some(kind)));
+            }
+            if let Some(studio) = params.get("studio").and_then(Value::as_str) {
+                // TMDB uses a pipe for the union of production company credits.
+                if !studio.split('|').all(|id| id.parse::<u64>().is_ok_and(|n| n > 0)) {
+                    return Err(MonarrError::Parse("invalid studio id".into()));
+                }
+                q_pairs.push(("with_companies".to_string(), studio.to_string()));
+                q_pairs.push(("include_adult".to_string(), "false".to_string()));
             }
             if let Some(genre) = params
                 .get("genre")
@@ -2719,6 +2732,44 @@ pub(super) fn build_discover_tmdb_endpoint(
             }
             Ok((format!("discover/{mt}"), q_pairs, Some(kind)))
         }
+    }
+}
+
+#[cfg(all(test, feature = "requests"))]
+#[test]
+fn studio_search_resolves_company_names_before_movie_discovery() {
+    let plan = |params: &Value| {
+        build_discover_tmdb_endpoint(params, "company_search", MediaKind::Movie, "movie", 2)
+    };
+    let (path, params, scope) = plan(&json!({"query":"  Warner Bros.  "})).unwrap();
+    assert_eq!(path, "search/company");
+    assert_eq!(scope, None);
+    assert!(params.contains(&("query".into(), "Warner Bros.".into())));
+    assert!(params.contains(&("page".into(), "2".into())));
+    assert!(plan(&json!({})).is_err());
+    assert!(plan(&json!({"query":"   "})).is_err());
+}
+
+#[cfg(all(test, feature = "requests"))]
+#[test]
+fn studio_search_uses_company_union_and_upstream_pages() {
+    let (path, params, scope) = build_discover_tmdb_endpoint(
+        &json!({"studio":"2|6125|3","year":2013}),
+        "studio_search",
+        MediaKind::Movie,
+        "movie",
+        2,
+    )
+    .unwrap();
+    assert_eq!(path, "discover/movie");
+    assert_eq!(scope, Some(MediaKind::Movie));
+    for (key, value) in [
+        ("with_companies", "2|6125|3"),
+        ("page", "2"),
+        ("primary_release_year", "2013"),
+        ("include_adult", "false"),
+    ] {
+        assert!(params.contains(&(key.into(), value.into())));
     }
 }
 

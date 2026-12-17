@@ -291,9 +291,9 @@ pub fn has_token(haystack: &str, needle: &str) -> bool {
 }
 
 fn has_token_str(lower_haystack: &str, lower_needle: &str) -> bool {
-    if lower_needle.is_empty() {
+    let Some(first) = lower_needle.chars().next() else {
         return false;
-    }
+    };
     let bytes = lower_haystack.as_bytes();
     let nlen = lower_needle.len();
     let mut start = 0usize;
@@ -305,7 +305,8 @@ fn has_token_str(lower_haystack: &str, lower_needle: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        start = abs_pos + 1;
+        // Keep overlapping matches possible without splitting a UTF-8 character.
+        start = abs_pos + first.len_utf8();
     }
     false
 }
@@ -316,15 +317,18 @@ fn has_any_token(lower: &str, needles: &[&str]) -> bool {
 
 fn strip_media_extension(raw: &str) -> &str {
     let trimmed = raw.trim();
-    for ext in [
-        ".mkv", ".mp4", ".avi", ".m4v", ".ts", ".m2ts", ".mov", ".wmv", ".webm", ".flv", ".mpg",
-        ".mpeg", ".iso",
-    ] {
-        if trimmed.len() > ext.len()
-            && trimmed[trimmed.len() - ext.len()..].eq_ignore_ascii_case(ext)
-        {
-            return &trimmed[..trimmed.len() - ext.len()];
-        }
+    let Some((stem, suffix)) = trimmed.rsplit_once('.') else {
+        return trimmed;
+    };
+    let extensions = [
+        "mkv", "mp4", "avi", "m4v", "ts", "m2ts", "mov", "wmv", "webm", "flv", "mpg", "mpeg", "iso",
+    ];
+    if !stem.is_empty()
+        && extensions
+            .iter()
+            .any(|ext| suffix.eq_ignore_ascii_case(ext))
+    {
+        return stem;
     }
     trimmed
 }
@@ -1023,6 +1027,16 @@ pub fn parse_movie_title(raw_title: &str) -> ParsedMovieInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unicode_titles_preserve_character_boundaries() {
+        assert_eq!(strip_media_extension("𐀅"), "𐀅");
+        assert_eq!(strip_media_extension("é123"), "é123");
+        assert_eq!(strip_media_extension("春.Ts"), "春");
+        assert_eq!(strip_media_extension(".mkv"), ".mkv");
+        assert!(!has_token("Caféine", "é"));
+        assert!(has_token("Caféine é", "é"));
+    }
 
     #[test]
     fn no_false_positives_on_dvd_and_camera() {

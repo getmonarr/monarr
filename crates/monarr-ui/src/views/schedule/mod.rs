@@ -89,6 +89,92 @@ fn format_date_range_title(start: CalDate, end: CalDate) -> String {
     }
 }
 
+/// The widget and full calendar use the same local boundaries and navigation.
+#[derive(Clone, Copy)]
+struct CalendarPeriod {
+    mode: CalViewMode,
+    anchor: CalDate,
+    week_start: WeekStart,
+}
+
+impl CalendarPeriod {
+    fn dates(self) -> (CalDate, CalDate) {
+        let cur = self.anchor;
+        match self.mode {
+            CalViewMode::Month | CalViewMode::Premieres => {
+                let grid = month_grid_days(cur.year, cur.month, self.week_start);
+                (grid[0], grid[grid.len() - 1])
+            }
+            CalViewMode::Week => {
+                let week = week_days(cur, self.week_start);
+                (week[0], week[6])
+            }
+            CalViewMode::Agenda => (cur.add_days(-7), cur.add_days(45)),
+        }
+    }
+
+    fn title(self) -> String {
+        match self.mode {
+            CalViewMode::Month | CalViewMode::Premieres => {
+                crate::api::sbuf!(self.anchor.month_name(), " ", self.anchor.year)
+            }
+            CalViewMode::Week | CalViewMode::Agenda => {
+                let (start, end) = self.dates();
+                format_date_range_title(start, end)
+            }
+        }
+    }
+
+    fn shifted(self, delta: i32, today: CalDate) -> CalDate {
+        let cur = self.anchor;
+        match self.mode {
+            CalViewMode::Month | CalViewMode::Premieres => {
+                let first = CalDate::new(cur.year, cur.month, 1).unwrap_or(cur);
+                let target_month = first.add_months(delta);
+                if target_month.year == today.year && target_month.month == today.month {
+                    today
+                } else {
+                    target_month
+                }
+            }
+            CalViewMode::Week => cur.add_days(i64::from(delta) * 7),
+            CalViewMode::Agenda => cur.add_days(i64::from(delta) * 30),
+        }
+    }
+
+    fn endpoint(self, unmonitored: bool, overlay: HorizonOverlay) -> String {
+        if self.mode == CalViewMode::Premieres {
+            return crate::api::sbuf!(
+                "/api/v1/horizon/premieres?month=",
+                crate::api::PadVal(&(self.anchor.year), 4),
+                "-",
+                crate::api::PadVal(&(self.anchor.month), 2)
+            );
+        }
+        // Pad the UTC request, then clip events to the visible local days.
+        let (start, end) = self.dates();
+        crate::api::sbuf!(
+            "/api/v1/calendar?start=",
+            start.add_days(-1).format_iso(),
+            "&end=",
+            end.add_days(1).format_iso(),
+            "&include_unmonitored=",
+            unmonitored,
+            "&horizon_overlay=",
+            overlay.as_str()
+        )
+    }
+
+    fn events(self, response: &Value, today: CalDate) -> Vec<CalendarEvent> {
+        let (start, end) = self.dates();
+        arr_field(response, &["items", "events"])
+            .iter()
+            .map(|item| parse_calendar_event(item, today, false))
+            .filter(|e| e.date.is_none_or(|d| (start..=end).contains(&d)))
+            .collect()
+    }
+}
+
 fn any_global_overlay_open(app: AppState, radar_drawer_open: RwSignal<bool>) -> bool {
     app.cmd_open.get_untracked()
         || app.shortcuts_open.get_untracked()
@@ -285,13 +371,17 @@ pub fn schedule_view() -> AnyView {
         }
     });
 
+    let period = move || CalendarPeriod {
+        anchor: anchor.get(),
+        week_start: week_start.get(),
+        mode: CalViewMode::from_str(&view_mode.get()),
+    };
+
     // Single-source-of-truth async fetch Effect for Calendar & Premieres.
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
         let _retry = retry_tick.get();
-        let cur_anchor = anchor.get();
-        let ws = week_start.get();
-        let mode = CalViewMode::from_str(&view_mode.get());
+        let current = period();
         let unmon = include_unmonitored.get();
         let h_mode = HorizonOverlay::from_str(&horizon_mode.get());
         let horizon_on = app.module_active("horizon");
@@ -301,7 +391,7 @@ pub fn schedule_view() -> AnyView {
         fetch_state.set(FetchState::Loading);
         let today = local_today();
 
-        if mode == CalViewMode::Premieres {
+        if current.mode == CalViewMode::Premieres {
             if !horizon_on {
                 premieres.set(PremieresGroups::default());
                 has_loaded_once.set(true);
@@ -310,12 +400,7 @@ pub fn schedule_view() -> AnyView {
                 });
                 return;
             }
-            let ep = crate::api::sbuf!(
-                "/api/v1/horizon/premieres?month=",
-                crate::api::PadVal(&(cur_anchor.year), 4),
-                "-",
-                crate::api::PadVal(&(cur_anchor.month), 2)
-            );
+            let ep = current.endpoint(unmon, h_mode);
             leptos::task::spawn_local_scoped_with_cancellation(async move {
                 let res = api_get(&ep).await;
                 if fetch_gen.try_get_untracked() != Some(gen) {
@@ -337,32 +422,7 @@ pub fn schedule_view() -> AnyView {
             return;
         }
 
-        let (start, end) = match mode {
-            CalViewMode::Month => {
-                let grid = month_grid_days(cur_anchor.year, cur_anchor.month, ws);
-                let s = grid.first().copied().unwrap_or(cur_anchor);
-                let e = grid.last().copied().unwrap_or(cur_anchor);
-                (s, e)
-            }
-            CalViewMode::Week => {
-                let wd = week_days(cur_anchor, ws);
-                (wd[0], wd[6])
-            }
-            CalViewMode::Agenda | CalViewMode::Premieres => {
-                (cur_anchor.add_days(-7), cur_anchor.add_days(45))
-            }
-        };
-
-        let ep = crate::api::sbuf!(
-            "/api/v1/calendar?start=",
-            start.add_days(-1).format_iso(),
-            "&end=",
-            end.add_days(1).format_iso(),
-            "&include_unmonitored=",
-            unmon,
-            "&horizon_overlay=",
-            h_mode.as_str()
-        );
+        let ep = current.endpoint(unmon, h_mode);
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             let res = api_get(&ep).await;
             if fetch_gen.try_get_untracked() != Some(gen) {
@@ -377,12 +437,7 @@ pub fn schedule_view() -> AnyView {
                     {
                         conflict_count.set(oc);
                     }
-                    let parsed: Vec<CalendarEvent> = arr_field(&v, &["items", "events"])
-                        .iter()
-                        .map(|item| parse_calendar_event(item, today, false))
-                        .filter(|e|e.date.is_none_or(|d| (start..=end).contains(&d)))
-                        .collect();
-                    events.set(parsed);
+                    events.set(current.events(&v, today));
                     has_loaded_once.set(true);
                     fetch_state.set(FetchState::Loaded {
                         synced_hm: current_local_hm(),
@@ -454,22 +509,7 @@ pub fn schedule_view() -> AnyView {
     });
 
     let shift_period = move |delta: i32| {
-        let mode = CalViewMode::from_str(&view_mode.get_untracked());
-        let cur = anchor.get_untracked();
-        let today = local_today();
-        let next = match mode {
-            CalViewMode::Month | CalViewMode::Premieres => {
-                let first = CalDate::new(cur.year, cur.month, 1).unwrap_or(cur);
-                let target_month = first.add_months(delta);
-                if target_month.year == today.year && target_month.month == today.month {
-                    today
-                } else {
-                    target_month
-                }
-            }
-            CalViewMode::Week => cur.add_days(i64::from(delta) * 7),
-            CalViewMode::Agenda => cur.add_days(i64::from(delta) * 30),
-        };
+        let next = untrack(period).shifted(delta, local_today());
         anchor.set(next);
         selected_day.set(next);
     };
@@ -611,20 +651,7 @@ pub fn schedule_view() -> AnyView {
         }));
     });
 
-    let period_title = move || {
-        let cur = anchor.get();
-        let ws = week_start.get();
-        match CalViewMode::from_str(&view_mode.get()) {
-            CalViewMode::Month | CalViewMode::Premieres => {
-                crate::api::sbuf!(cur.month_name(), " ", cur.year)
-            }
-            CalViewMode::Week => {
-                let wd = week_days(cur, ws);
-                format_date_range_title(wd[0], wd[6])
-            }
-            CalViewMode::Agenda => format_date_range_title(cur.add_days(-7), cur.add_days(45)),
-        }
-    };
+    let period_title = move || period().title();
 
     let toolbar = view! {
         <header class="cal-toolbar" aria-label="Calendar controls">

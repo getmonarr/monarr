@@ -623,6 +623,12 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "indexers")]
+    async fn list_indexers_for_settings(&self) -> Result<Value> {
+        self.gate(ModuleId::Indexers)?;
+        Ok(self.indexers.settings_status_report().await)
+    }
+
+    #[cfg(feature = "indexers")]
     async fn sync_indexers(&self) -> Result<Value> {
         self.gate(ModuleId::Indexers)?;
         let rep = self.indexers.sync_from_arr().await?;

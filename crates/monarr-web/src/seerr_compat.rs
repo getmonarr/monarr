@@ -2620,8 +2620,14 @@ mod tests {
             Ok(self.tracking_reply.lock().unwrap().clone())
         }
 
-        async fn metadata_lookup(&self, kind: &str, query: &str, _year: Option<i32>) -> Result<Value> {
-            Ok(json!({"candidates":[{"kind":kind, "tmdb_id":550, "title":query, "request_id":"private"}]}))
+        async fn metadata_lookup(&self, kind: &str, query: &str, year: Option<i32>) -> Result<Value> {
+            let mut candidates = vec![json!({
+                "kind":kind, "tmdb_id":550, "title":query, "year":year, "request_id":"private"
+            })];
+            if kind == "movie" && query.eq_ignore_ascii_case("disney") && year.is_none() {
+                candidates.push(json!({"kind":"movie","tmdb_id":552,"title":"Disney on Ice"}));
+            }
+            Ok(json!({"candidates":candidates}))
         }
 
         async fn list_requests(&self) -> Result<Value> {
@@ -2706,6 +2712,51 @@ mod tests {
             };
             let mode = d.get("mode").and_then(Value::as_str).unwrap_or("");
             match mode {
+                "company_search" => {
+                    let query = d["query"].as_str().unwrap().to_lowercase();
+                    let results = match query.as_str() {
+                        "disney" => json!([
+                            {"id":2, "name":"Walt Disney Pictures"},
+                            {"id":6125, "name":"Walt Disney Animation Studios"}
+                        ]),
+                        "pixar" => json!([{"id":3, "name":"Pixar"}]),
+                        "dreamworks" if d["page"] == 1 => return Ok(json!({
+                            "page":1, "total_pages":2,
+                            "results":[{"id":91001, "name":"DreamWorks Animation"}]
+                        })),
+                        "dreamworks" => json!([{"id":91002, "name":"DreamWorks Pictures"}]),
+                        "universal" => json!([
+                            {"id":92001, "name":"Universal Pictures"},
+                            {"id":92001, "name":"Universal Pictures"},
+                            {"id":0, "name":"Universal Studios"},
+                            {"id":-1, "name":"Universal Films"},
+                            {"id":92002, "name":"Universalist Collective"}
+                        ]),
+                        "warner bros" | "warner bros." => {
+                            json!([{"id":93001, "name":"Warner Bros. Pictures"}])
+                        }
+                        "glass orchard films" => {
+                            json!([{"id":94001, "name":"Glass Orchard Films"}])
+                        }
+                        "disney on ice" => json!([{"id":2, "name":"Walt Disney Pictures"}]),
+                        "offline" => return Err(MonarrError::Network("offline".into())),
+                        _ => json!([]),
+                    };
+                    Ok(json!({"page":1, "total_pages":1, "results":results}))
+                }
+                "studio_search" if d["year"] == 1900 => Err(MonarrError::Network("offline".into())),
+                "studio_search" => Ok(json!({
+                    "page": d["page"], "total_pages": 2, "total_results": 3,
+                    "results": if d["page"] == 2 {
+                        json!([{"id": 277834, "title": "Moana"}])
+                    } else {
+                        json!([
+                            {"id":109445, "title":"Frozen", "release_date":"2013-11-27"},
+                            {"id":109445, "title":"Frozen"},
+                            {"id":550, "title":"Disney Story"},
+                        ])
+                    }
+                })),
                 "genres" => Ok(json!({
                     "genres": [{ "id": 28, "name": "Action" }]
                 })),
@@ -4077,6 +4128,121 @@ mod tests {
         assert_eq!(native_disc["results"].as_array().unwrap().len(), 1);
         assert_eq!(native_disc["results"][0]["title"], "New Arrival");
         assert_eq!(native_disc["results"][0]["monarr_status"], "not_requested");
+    }
+
+    async fn native_search(app: &axum::Router, query: &str) -> Value {
+        let req = Request::builder()
+            .uri(format!("/api/v1/discover/search?{query}"))
+            .header(header::AUTHORIZATION, "Bearer admin-tok")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-store");
+        serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap()
+    }
+
+    fn studio_ids(call: &Value) -> Vec<u64> {
+        let mut ids: Vec<u64> = call["studio"]
+            .as_str()
+            .unwrap()
+            .split('|')
+            .map(|id| id.parse().unwrap())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[tokio::test]
+    async fn studio_search_pages_keep_tracked_movies_and_preserve_title_search() {
+        let ctrl = Arc::new(SeerrCompatTestControl::new());
+        *ctrl.tracking_reply.lock().unwrap() = Some(json!({"items":[
+            {"kind":"movie","tmdb_id":109445,"visible":false,"monarr_status":"pending","request_id":"private"}
+        ]}));
+        let app = compat_app(ctrl.clone());
+        let first = native_search(&app, "q=%20Disney%20&kind=movie").await;
+        assert_eq!(first["studio"], "Disney");
+        assert_eq!(first["total_pages"], 2);
+        let films = first["candidates"].as_array().unwrap();
+        assert_eq!(films.len(), 3, "deduplicate within and across sources");
+        assert_eq!(films[0]["title"], "Frozen");
+        assert_eq!(films[0]["tmdb_id"], 109445);
+        assert_eq!(films[0]["studio_match"], true);
+        assert_eq!(films[0]["monarr_status"], "pending");
+        assert!(films[0].get("request_id").is_none());
+        assert_eq!(films[2]["title"], "Disney on Ice");
+        assert!(films[2].get("studio_match").is_none());
+        let second = native_search(&app, "q=disney&kind=movie&page=2").await;
+        assert_eq!(second["page"], 2);
+        assert_eq!(second["candidates"][0]["title"], "Moana");
+        assert_eq!(second["candidates"].as_array().unwrap().len(), 1);
+        let fallback = native_search(&app, "q=disney&kind=movie&year=1900").await;
+        assert_eq!(fallback["candidates"][0]["title"], "disney");
+        let submitted = ctrl.submitted.lock().unwrap();
+        let calls = submitted.iter().map(|v| &v["__discover"]);
+        for name in ["Disney", "Pixar"] {
+            let count = calls
+                .clone()
+                .filter(|d| {
+                    d["mode"] == "company_search"
+                        && d["query"].as_str().unwrap().eq_ignore_ascii_case(name)
+                })
+                .count();
+            assert_eq!(count, 1, "reuse {name} company IDs across pages and filters");
+        }
+        let studios: Vec<_> = calls.filter(|d| d["mode"] == "studio_search").collect();
+        assert_eq!(studios.len(), 3);
+        assert_eq!(studios[1]["page"], 2);
+        assert_eq!(studios[2]["year"], 1900);
+        for call in studios {
+            assert_eq!(studio_ids(call), [2_u64, 3, 6125]);
+        }
+    }
+
+    #[tokio::test]
+    async fn studio_search_uses_provider_ids_for_known_and_unlisted_companies() {
+        let ctrl = Arc::new(SeerrCompatTestControl::new());
+        let app = compat_app(ctrl.clone());
+        for (query, expected) in [
+            ("q=DreamWorks&kind=movie", vec![91001_u64, 91002]),
+            ("q=universal&kind=movie", vec![92001]),
+            ("q=Warner%20Bros&kind=movie", vec![93001]),
+            ("q=Glass%20Orchard%20Films&kind=movie", vec![94001]),
+            ("q=Pixar&kind=movie", vec![3]),
+        ] {
+            let body = native_search(&app, query).await;
+            assert_eq!(body["candidates"][0]["studio_match"], true, "{query}");
+            let calls = std::mem::take(&mut *ctrl.submitted.lock().unwrap());
+            let mut studios = calls
+                .iter()
+                .map(|v| &v["__discover"])
+                .filter(|d| d["mode"] == "studio_search");
+            assert_eq!(studio_ids(studios.next().unwrap()), expected, "{query}");
+            assert!(studios.next().is_none(), "combine company IDs in one request");
+        }
+    }
+
+    #[tokio::test]
+    async fn studio_search_keeps_title_results_without_a_confident_company_match() {
+        let ctrl = Arc::new(SeerrCompatTestControl::new());
+        let app = compat_app(ctrl.clone());
+        let series = native_search(&app, "q=Disney&kind=tv").await;
+        assert_eq!(series["candidates"][0]["kind"], "tv");
+        assert!(series.get("studio").is_none());
+        assert!(ctrl.submitted.lock().unwrap().is_empty(), "TV skips studio lookup");
+        for query in [
+            "q=Disney%20on%20Ice&kind=movie",
+            "q=Fight&kind=movie",
+            "q=offline&kind=movie",
+        ] {
+            let titles = native_search(&app, query).await;
+            assert!(titles.get("studio").is_none());
+            assert_eq!(titles["candidates"][0]["tmdb_id"], 550);
+            let calls = std::mem::take(&mut *ctrl.submitted.lock().unwrap());
+            let mut modes = calls.iter().map(|v| &v["__discover"]["mode"]);
+            assert!(modes.clone().any(|mode| mode == "company_search"));
+            assert!(!modes.any(|mode| mode == "studio_search"));
+        }
     }
 
     #[tokio::test]

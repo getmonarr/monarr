@@ -3086,6 +3086,10 @@ impl MonarrRuntime {
             .unwrap_or("movie");
         let kind = MediaKind::parse(kind_s).unwrap_or(MediaKind::Movie);
         let mt = if kind == MediaKind::Tv { "tv" } else { "movie" };
+        let studio_search = matches!(mode.as_str(), "company_search" | "studio_search");
+        if studio_search {
+            self.gate(kind.catalog_module()?)?;
+        }
         let page = params
             .get("page")
             .and_then(Value::as_u64)
@@ -3124,7 +3128,9 @@ impl MonarrRuntime {
         )
         .await?;
 
-        if mode == "genres" {
+        // Return company records unchanged. Native studio search applies the
+        // shared queue once, after combining studio movies and title matches.
+        if mode == "genres" || studio_search {
             return Ok(raw);
         }
 

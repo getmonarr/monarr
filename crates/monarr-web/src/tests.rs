@@ -4890,6 +4890,7 @@ async fn native_indexers_routes_enforce_auth_lock_and_never_echo_credentials() {
 
     // Unauthenticated requests are rejected with 401.
     for (method, uri) in [
+        ("GET", "/api/v1/indexers?view=settings"),
         ("GET", "/api/v1/indexers/presets"),
         ("POST", "/api/v1/indexers"),
         ("DELETE", "/api/v1/indexers/ptp-native"),
@@ -4907,6 +4908,20 @@ async fn native_indexers_routes_enforce_auth_lock_and_never_echo_credentials() {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
     }
+
+    let settings = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/indexers?view=settings")
+                .header(header::AUTHORIZATION, "Bearer web-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settings.status(), StatusCode::OK);
+    assert_eq!(settings.headers()[header::CACHE_CONTROL], "private, no-store");
 
     // Authenticated GET /api/v1/indexers/presets returns groups and presets.
     let presets_resp = app

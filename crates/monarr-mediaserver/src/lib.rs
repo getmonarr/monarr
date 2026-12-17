@@ -1438,7 +1438,7 @@ pub(crate) async fn open_playback_source(
         return Err(missing());
     }
     let path = resolve_allowed_media_path_for_kind(srv, &file.path, initial_parent.kind).await?;
-    let Ok(Some((active, handle))) = srv.db.open_verified_media_file(id).await else {
+    let Ok(Some((active, handle))) = srv.db.open_playback_media_file(id).await else {
         return Err(missing());
     };
     if active.path != file.path || active.catalog_item_id != file.catalog_item_id {
@@ -2692,17 +2692,7 @@ async fn hls_start_handler(
             && negotiated.container == "fmp4")
         || (matches!(negotiated.mode, PlaybackMode::DirectPlay) && caps.supports_hls_fmp4);
     let audio_ordinal = negotiated.audio_ordinal;
-    let effective_delivery = if audio_ordinal > 0 || !caps.allow_stream_copy {
-        if negotiated.delivery == playback_plan::Delivery::Remux && !caps.allow_stream_copy {
-            playback_plan::Delivery::VideoTranscode
-        } else {
-            negotiated.delivery
-        }
-    } else if audio_pref.is_none() && plan.delivery != negotiated.delivery {
-        negotiated.delivery
-    } else {
-        plan.delivery
-    };
+    let effective_delivery = negotiated.hls_delivery(plan);
     let variant_key = format!(
         "{}:a{}",
         if fmp4 { "hls_fmp4" } else { "hls_ts" },
@@ -2882,17 +2872,6 @@ async fn serve_hls_segment(
     if let Err(e) = hls::validate_segment_name(segment) {
         return hls_err_response(e);
     }
-    let revision = if segment == "master.m3u8" {
-        match verify_hls_master_wait_grant(srv, &uid, id, requested_rev).await {
-            Ok(rev) => rev,
-            Err(resp) => return resp,
-        }
-    } else {
-        match verify_hls_session_grant(srv, &uid, id, requested_rev).await {
-            Ok(rev) => rev,
-            Err(resp) => return resp,
-        }
-    };
     let hls_seg_err = |err: HlsError| match (segment == "master.m3u8", err) {
         (true, HlsError::EncoderFailed(msg)) => {
             let mut resp = (
@@ -2908,51 +2887,39 @@ async fn serve_hls_segment(
         }
         (_, other) => hls_err_response(other),
     };
-    let (seg_path, still_running) = match srv
-        .hls
-        .resolve_verified_segment_for_user(&uid, id, segment, &revision)
-        .await
-    {
-        Ok(res) => res,
-        Err(e) => return hls_seg_err(e),
-    };
-
-    async fn is_non_empty_regular_file(path: &Path) -> bool {
-        tokio::fs::metadata(path)
-            .await
-            .is_ok_and(|m| m.is_file() && m.len() > 0)
-    }
-
-    if segment == "master.m3u8" && !is_non_empty_regular_file(&seg_path).await && still_running {
+    // Only the master can require a wait. Check its grant throughout startup,
+    // then do the same full authorization as a segment immediately before serving.
+    if segment == "master.m3u8" {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
         loop {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let current_rev = match verify_hls_master_wait_grant(srv, &uid, id, requested_rev).await
-            {
+            let revision = match verify_hls_master_wait_grant(srv, &uid, id, requested_rev).await {
                 Ok(rev) => rev,
                 Err(resp) => return resp,
             };
-            match srv
+            let (path, running) = match srv
                 .hls
-                .resolve_verified_segment_for_user(&uid, id, segment, &current_rev)
+                .resolve_verified_segment_for_user(&uid, id, segment, &revision)
                 .await
             {
-                Ok((path, running)) if path == seg_path => {
-                    if is_non_empty_regular_file(&seg_path).await || !running {
-                        break;
-                    }
-                    if tokio::time::Instant::now() >= deadline {
-                        return (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            [(header::RETRY_AFTER, "1")],
-                            "HLS encoder is still preparing the first segment",
-                        )
-                            .into_response();
-                    }
-                }
-                Ok(_) => break,
+                Ok(res) => res,
                 Err(e) => return hls_seg_err(e),
+            };
+            if !running
+                || tokio::fs::metadata(path)
+                    .await
+                    .is_ok_and(|m| m.is_file() && m.len() > 0)
+            {
+                break;
             }
+            if tokio::time::Instant::now() >= deadline {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, "1")],
+                    "HLS encoder is still preparing the first segment",
+                )
+                    .into_response();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 

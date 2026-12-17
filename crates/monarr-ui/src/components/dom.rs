@@ -1203,14 +1203,6 @@ pub fn table_cells(
 }
 
 #[inline(never)]
-pub fn sortable_th(
-    label: Box<dyn Fn() -> String + Send + Sync>,
-    on_click: Box<dyn Fn()>,
-) -> AnyView {
-    view! { <th class="sortable-th" on:click=move |_| on_click()>{move || label()}</th> }.into_any()
-}
-
-#[inline(never)]
 pub fn th_cell(cls: &'static str, title: &'static str, child: AnyView) -> AnyView {
     let t = (!title.is_empty()).then_some(title);
     view! { <th class=cls title=t>{child}</th> }.into_any()
@@ -1236,7 +1228,7 @@ pub fn tr_clickable_boxed(cells: Vec<AnyView>, on_click: Box<dyn Fn()>) -> AnyVi
 }
 
 #[inline(never)]
-pub fn vpad_tr(colspan: &'static str, height_px: f64) -> AnyView {
+pub fn vpad_tr(colspan: usize, height_px: f64) -> AnyView {
     let h = cat2(&fmt_fixed0(height_px), "px");
     view! {
         <tr aria-hidden="true" class="vpad-row">
@@ -1271,17 +1263,6 @@ pub fn td_t_title(cls: &'static str, title: String, text: String) -> AnyView {
 #[inline(never)]
 pub fn td_stop(child: AnyView) -> AnyView {
     view! { <td on:click=move |ev| ev.stop_propagation()>{child}</td> }.into_any()
-}
-
-#[inline(never)]
-pub fn subbox_row(title: AnyView, sub: String, right: AnyView) -> AnyView {
-    el(
-        "subbox row",
-        vec![
-            el("mw-0", vec![title, div_t("field-hint trunc", sub)]),
-            right,
-        ],
-    )
 }
 
 pub fn modal_narrow(

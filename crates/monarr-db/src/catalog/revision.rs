@@ -302,7 +302,7 @@ fn precise_identity(meta: &Metadata) -> bool {
 
 #[derive(Clone, Copy)]
 enum Check<'a> {
-    // Explicit integrity checks and descriptor delivery always read all bytes.
+    // Explicit integrity checks and general descriptor opens always read all bytes.
     Full,
     // Only a recent, continuously watched local full read can satisfy this.
     Verified(&'a Revision),
@@ -344,7 +344,7 @@ fn observe_cancellable(
     };
     stable(&handle)?;
     let precise = precise_identity(&meta);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _reading = match (check, recent) {
         (Check::Verified(_), Some(cache)) if precise => Some(cache.begin(&token, cancelled)?),
         _ => None,
@@ -423,6 +423,7 @@ struct VerifiedMediainfoWrite {
 #[derive(Clone, Copy)]
 enum PageMode {
     Open,
+    Playback,
     Single,
     Bulk,
     Inventory,
@@ -536,6 +537,10 @@ impl Database {
         let mut input = batch.into_iter();
         while input.len() > 0 {
             let page: Vec<_> = input.by_ref().take(100).collect();
+            // Explicit imports already hash every byte. Watch that read so an
+            // immediate Play can reuse it once the matching mapping commits.
+            // Passive discovery (including a matching stat token) never primes it.
+            let recent = (!discovery).then(|| self.actor.recent_revisions.clone());
             let mut page_out = run_byte_verify_blocking(
                 self.byte_verify_admission_arc(),
                 false,
@@ -551,10 +556,11 @@ impl Database {
                             Some((_, _, Some(baseline))) if discovery => Check::Inventory(baseline),
                             _ => Check::Full,
                         };
-                        let revision = match observe_cancellable(&file, cancelled, check, None) {
-                            Some(Observation::Present(revision, _)) => Some(revision),
-                            _ => None,
-                        };
+                        let revision =
+                            match observe_cancellable(&file, cancelled, check, recent.as_deref()) {
+                                Some(Observation::Present(revision, _)) => Some(revision),
+                                _ => None,
+                            };
                         let (previous, baseline) = match previous {
                             Some((id, _, baseline)) => (Some(id), baseline),
                             None => (None, None),
@@ -725,9 +731,25 @@ impl Database {
         &self,
         id: &str,
     ) -> Result<Option<(MediaFileEntry, File)>> {
-        let mut checked = self
-            .check_media_page(vec![id.to_owned()], PageMode::Open)
-            .await?;
+        self.open_checked_media_file(id, PageMode::Open).await
+    }
+
+    /// Open a fresh descriptor for each playback request. Reuse a full SHA-256
+    /// check only while the same local inode has been continuously watched.
+    /// A missing, stale or invalidated watch requires another full read.
+    pub async fn open_playback_media_file(
+        &self,
+        id: &str,
+    ) -> Result<Option<(MediaFileEntry, File)>> {
+        self.open_checked_media_file(id, PageMode::Playback).await
+    }
+
+    async fn open_checked_media_file(
+        &self,
+        id: &str,
+        mode: PageMode,
+    ) -> Result<Option<(MediaFileEntry, File)>> {
+        let mut checked = self.check_media_page(vec![id.to_owned()], mode).await?;
         Ok(checked
             .pop()
             .and_then(|(file, _, handle)| handle.map(|h| (file, h))))
@@ -858,8 +880,8 @@ impl Database {
             return Ok(Vec::new());
         }
         let recent = self.actor.recent_revisions.clone();
-        let keep_handle = matches!(mode, PageMode::Open);
-        let interactive = matches!(mode, PageMode::Open | PageMode::Single);
+        let keep_handle = matches!(mode, PageMode::Open | PageMode::Playback);
+        let interactive = keep_handle || matches!(mode, PageMode::Single);
         let checked = run_byte_verify_blocking(
             self.byte_verify_admission_arc(),
             interactive,
@@ -872,7 +894,9 @@ impl Database {
                     let file = build_media_file(raw);
                     let check = match mode {
                         PageMode::Open => Check::Full,
-                        PageMode::Single | PageMode::Bulk => Check::Verified(&expected),
+                        PageMode::Playback | PageMode::Single | PageMode::Bulk => {
+                            Check::Verified(&expected)
+                        }
                         PageMode::Inventory => Check::Inventory(&expected),
                         PageMode::Badge => Check::Badge(&expected),
                     };
@@ -1036,7 +1060,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn concurrent_verification_shares_one_watched_read_and_invalidates_on_alias_write(
     ) -> Result<()> {
@@ -1078,14 +1102,49 @@ mod tests {
         pause.release();
         assert!(a.await.unwrap()?.is_some() && b.await.unwrap()?.is_some());
         assert_eq!(test_hooks::measure(&path), 32768);
-        // Close a writable fd without changing even one timestamp. This must
-        // invalidate the watch, including through another name for the inode.
-        let before = stamp(&fs::metadata(&alias)?);
-        drop(fs::File::options().write(true).open(&alias)?);
-        assert_eq!(before, stamp(&fs::metadata(&alias)?));
-        assert!(db.verified_media_file(&file.id).await?.is_some());
-        assert_eq!(test_hooks::measure(&path), 32768);
+        #[cfg(target_os = "linux")]
+        {
+            // inotify also sees a writable close with no timestamp change.
+            let before = stamp(&fs::metadata(&alias)?);
+            drop(fs::File::options().write(true).open(&alias)?);
+            assert_eq!(before, stamp(&fs::metadata(&alias)?));
+            assert!(db.verified_media_file(&file.id).await?.is_some());
+            assert_eq!(test_hooks::measure(&path), 32768);
+        }
+
+        // Media info, encoder and HLS requests share the watched proof, but
+        // each gets its own file position, including while another is reading.
+        let (_, proof) = db.verified_media_file_revision(&file.id).await?.unwrap();
+        let (_, mut first) = db.open_playback_media_file(&file.id).await?.unwrap();
+        let mut buf = [0; 16];
+        first.read_exact(&mut buf)?;
+        assert_eq!(buf, [7; 16]);
+        let (_, mut second) = db.open_playback_media_file(&file.id).await?.unwrap();
+        assert_eq!(second.stream_position()?, 0);
+        assert_eq!(first.stream_position()?, 16);
+        assert_eq!(test_hooks::measure(&path), 0);
+
+        // An explicit import also provides a watched full read. Playing it
+        // immediately should not scan the entire file a second time.
+        let fresh = dir.path().join("new.mkv");
+        fs::write(&fresh, [3; 32768])?;
+        let imported = MediaFileEntry::discovered(
+            &file.catalog_item_id,
+            fresh.clone(),
+            &fs::metadata(&fresh)?,
+        );
+        test_hooks::measure(&fresh);
+        let id = db.insert_media_file(&imported).await?;
+        assert_eq!(test_hooks::measure(&fresh), 32768);
+        assert!(db.open_playback_media_file(&id).await?.is_some());
+        assert_eq!(test_hooks::measure(&fresh), 0);
+
         fs::write(alias, [8; 32768])?;
+        // Query the old proof directly to ensure the watch fired even if
+        // filesystem timestamp precision would also have caught the rewrite.
+        assert!(!db.actor.recent_revisions.lookup(&proof));
+        assert!(db.open_playback_media_file(&file.id).await?.is_none());
+        assert_eq!(test_hooks::measure(&path), 32768);
         assert!(db.verified_media_file(&file.id).await?.is_none());
         assert!(db.catalog_item_has_identity_hold("single").await?);
         Ok(())

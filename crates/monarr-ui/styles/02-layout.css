@@ -488,10 +488,20 @@ body {
 .topbar-tools { display:flex; gap:6px; align-items:center; }
 .topbar-right .status-toggle { display:none; }
 .topbar-tools .qbit-fleet-btn { max-width:10rem; overflow:hidden; }
+.service-status { font-variant-numeric:tabular-nums; }
+.service-status > span:first-child { display:inline-flex; }
+.service-status .service-label { display:none; }
+.service-count + .service-count { border-inline-start:1px solid var(--border-strong); padding-inline-start:8px; }
 @container toolbar (max-width: 78rem) {
-  .topbar-right .status-toggle { display:inline-flex; }
-  .topbar-tools {
-    display:none;
+  .topbar-right .status-toggle:has(+ .topbar-tools button) { display:inline-flex; }
+  .topbar-tools { display:none; }
+}
+/* Read-only or paused sessions can add extra controls to the usual four. */
+@container toolbar (max-width: 110rem) {
+  .topbar-right .status-toggle:has(+ .topbar-tools > :nth-child(5)) { display:inline-flex; }
+  .topbar-tools:has(> :nth-child(5)) { display:none; }
+  .status-toggle[aria-expanded=true] + .topbar-tools {
+    display:flex;
     position:absolute;
     top:100%;
     inset-inline-end:8px;
@@ -503,18 +513,24 @@ body {
     box-shadow:var(--shadow-lg);
     flex-wrap:wrap;
   }
-  .status-toggle[aria-expanded=true] + .topbar-tools { display:flex; }
-  .topbar-tools .desktop-only { display:inline-flex !important; }
-  .topbar-tools .qbit-fleet-btn { max-width:100%; }
-  .topbar-tools .badge { white-space:normal; overflow-wrap:anywhere; }
+  .status-toggle[aria-expanded=true] + .topbar-tools .desktop-only { display:inline-flex !important; }
+  .status-toggle[aria-expanded=true] + .topbar-tools .qbit-fleet-btn { max-width:100%; }
+  .status-toggle[aria-expanded=true] + .topbar-tools .badge { white-space:normal; overflow-wrap:anywhere; }
+}
+@container toolbar (max-width: 40rem) or (max-width: 620px) {
+  .service-status .service-count { display:none; }
+  .service-status .service-label { display:inline; }
+}
+@container toolbar (max-width: 64rem) or (78rem < width <= 91rem) {
+  .topbar-right .status-toggle span, .topbar-right .display-label, .topbar-right .privacy-pill span,
+  .topbar-right > .btn[aria-label=Help] span, .topbar-right > .btn[aria-label=Refresh] span { display:none; }
 }
 @container toolbar (max-width: 42rem) {
-  .topbar-right .display-label, .topbar-right .privacy-pill span,
-  .topbar-right > .btn[aria-label=Help] span, .topbar-right > .btn[aria-label=Refresh] span,
   .topbar-left .cmd-trigger-text, .topbar-left .cmd-trigger kbd { display:none; }
   .topbar-left .cmd-trigger { width:40px; justify-content:center; }
 }
-@container toolbar (max-width: 350px) {
-  .topbar-right > .btn.sm, .app-topbar .topbar-left .btn.sm, .app-topbar .topbar-left .cmd-trigger { min-width:34px; padding-inline:5px; }
-  .topbar-right > .status-toggle { font-size:11px; }
+@container toolbar (max-width: 380px) {
+  .topbar-right > button.btn.sm, .app-topbar .topbar-left .btn.sm, .app-topbar .topbar-left .cmd-trigger { min-width:36px; padding-inline:5px; }
+  .topbar-right > .service-status { gap:4px; }
+  .service-status:has(~ .privacy-pill) .service-label { display:none; }
 }

@@ -63,14 +63,14 @@ function appendQueryParams(rawUrl, params) {
 }
 
 function measureClientCapabilities(probeEl, audioIndex) {
-  const can = mime => {
+  const support = mime => {
     try {
-      const res = probeEl.canPlayType(mime);
-      return res === 'probably' || res === 'maybe';
+      return probeEl.canPlayType(mime);
     } catch (_) {
-      return false;
+      return '';
     }
   };
+  const can = mime => Boolean(support(mime));
   const containers = [];
   if (can('video/mp4')) containers.push('mp4');
   if (can('video/webm')) containers.push('webm');
@@ -97,7 +97,8 @@ function measureClientCapabilities(probeEl, audioIndex) {
   if (can('audio/mp4; codecs="ec-3"')) audioCodecs.push('eac3');
   if (!audioCodecs.length) audioCodecs.push('aac');
 
-  const supportsNativeHls = can('application/vnd.apple.mpegurl') || can('application/x-mpegURL');
+  const nativeHls = [support('application/vnd.apple.mpegurl'), support('application/x-mpegURL')];
+  const supportsNativeHls = nativeHls.some(Boolean);
   const mseType = 'video/mp4; codecs="avc1.42E01E,mp4a.40.2"';
   const supportsMseHls = typeof window.MediaSource === 'function' &&
     typeof window.MediaSource.isTypeSupported === 'function' &&
@@ -114,6 +115,10 @@ function measureClientCapabilities(probeEl, audioIndex) {
     supports_native_hls: supportsNativeHls,
     supports_hls_fmp4: supportsNativeHls || supportsMseHls,
     supports_mse_hls: supportsMseHls,
+    // A tentative native HLS implementation may download the first fragment
+    // repeatedly before failing on a growing playlist. Keep AirPlay native.
+    prefer_mse_hls: supportsMseHls && !nativeHls.includes('probably') &&
+      !('webkitShowPlaybackTargetPicker' in probeEl),
     supports_progressive_mp4: supportsProgressiveMp4,
     audio: audioIndex,
   };
@@ -630,12 +635,12 @@ export async function openPlayer({play, file}) {
 
       let replacingCaptions = false;
       let directBtn = null;
-      let pendingMseFallback = null;
-      let mseRecovered = false;
+      let pendingHlsFallback = null;
+      let retryingPlayback = false;
       release = () => {
         clearInterval(refresh);
-        pendingMseFallback = null;
-        mseRecovered = false;
+        pendingHlsFallback = null;
+        retryingPlayback = false;
         mseCleanup();
         window.removeEventListener('pagehide', hide);
         dialog.onkeydown = null;
@@ -654,21 +659,14 @@ export async function openPlayer({play, file}) {
 
       let firstMetadata = true;
       video.ontimeupdate = () => {
-        if (video.currentTime > 0 && !video.error) pendingMseFallback = null;
+        if (video.currentTime > 0 && !video.error) pendingHlsFallback = null;
         save(false);
       };
       video.onloadedmetadata = () => {
         const at = state.loaded(turn, video.duration);
-        if (at < 0) {
-          if (mseRecovered) {
-            mseRecovered = false;
-            syncCaptions();
-            replacingCaptions = false;
-            if (!revoked) status.textContent = '';
-            playVideo();
-          }
-          return;
-        }
+        // An init fragment can fire metadata before the first frame fails.
+        if (at < 0 && !retryingPlayback) return;
+        retryingPlayback = false;
         if (at > 0) video.currentTime = at;
         if (firstMetadata && !audioOnly) state.choose_subtitle(turn, showingSlot());
         firstMetadata = false;
@@ -681,6 +679,17 @@ export async function openPlayer({play, file}) {
         }
         if (!revoked) status.textContent = '';
         playVideo();
+      };
+
+      const retryHls = () => {
+        if (!pendingHlsFallback || !active() || revoked) return false;
+        const retry = pendingHlsFallback;
+        pendingHlsFallback = null;
+        retryingPlayback = true;
+        status.dataset.failureKind = '';
+        status.textContent = 'Switching HLS player…';
+        retry();
+        return true;
       };
 
       const startMseFmp4 = (masterUrl, startOffsetSecs) => {
@@ -753,6 +762,12 @@ export async function openPlayer({play, file}) {
             targetSb.appendBuffer(buf);
           });
 
+          const loadInit = async url => {
+            const initBuf = await fetchMse(url, true);
+            if (disposed || !active() || revoked) return;
+            await appendBytes(ensureSourceBuffer(initBuf), initBuf);
+            initLoaded = true;
+          };
           const pump = async () => {
             if (disposed || !active() || revoked) return;
             try {
@@ -761,21 +776,23 @@ export async function openPlayer({play, file}) {
               const parsed = parsePlaylistLines(playlistUrl, text, rev);
               if (parsed.variantUri) {
                 playlistUrl = new URL(parsed.variantUri, location.origin).href;
-                pollTimer = setTimeout(pump, 50);
+                pump();
                 return;
               }
+              let firstSegment;
               if (parsed.initUri && !initLoaded) {
-                const initBuf = await fetchMse(parsed.initUri, true);
-                if (!disposed && active()) {
-                  const targetSb = ensureSourceBuffer(initBuf);
-                  await appendBytes(targetSb, initBuf);
-                  initLoaded = true;
-                }
+                // Fetch both immediately, but always append the codec init first.
+                const firstUrl = parsed.segments[0];
+                [, firstSegment] = await Promise.all([
+                  loadInit(parsed.initUri),
+                  firstUrl && !appended.has(firstUrl) ? fetchMse(firstUrl, true) : null,
+                ]);
               }
               for (const segUrl of parsed.segments) {
                 if (disposed || !active() || revoked) return;
                 if (appended.has(segUrl)) continue;
-                const segBuf = await fetchMse(segUrl, true);
+                const segBuf = firstSegment || await fetchMse(segUrl, true);
+                firstSegment = null;
                 if (disposed || !active()) return;
                 const targetSb = ensureSourceBuffer(null);
                 await appendBytes(targetSb, segBuf);
@@ -788,10 +805,13 @@ export async function openPlayer({play, file}) {
               pollTimer = setTimeout(pump, 1000);
             } catch (e) {
               if (e?.name === 'AbortError' || disposed) return;
-              if (checkFatalApiError(e)) return;
               clean();
+              if (checkFatalApiError(e)) return;
               if (active()) {
+                if (!(e instanceof PlaybackApiError) && retryHls()) return;
                 // Fall back to progressive fragmented MP4 stream if MSE segment delivery fails mid-start.
+                pendingHlsFallback = null;
+                retryingPlayback = video.currentTime === 0;
                 modeBadge.textContent = 'Progressive MP4';
                 status.textContent = 'Switching to progressive stream fallback…';
                 video.src = appendQueryParams(progressiveRevUrl, {start: startOffsetSecs || undefined});
@@ -808,7 +828,8 @@ export async function openPlayer({play, file}) {
       const container = negotiation?.container || '';
       const canPlayHlsNative = Boolean(measuredCaps.supports_native_hls && media.hls_start_url);
       const canPlayHlsMse = Boolean(measuredCaps.supports_mse_hls && media.hls_start_url);
-      const deliveryFlags = (canPlayHlsNative ? 8 : 0) | (canPlayHlsMse ? 16 : 0) | (audioOnly ? 32 : 0);
+      const nativeFirst = canPlayHlsNative && !(container === 'fmp4' && measuredCaps.prefer_mse_hls);
+      const deliveryFlags = (nativeFirst ? 8 : 0) | (canPlayHlsMse ? 16 : 0) | (audioOnly ? 32 : 0);
       const [, , selectedDelivery] = state.sync_policy(
         turn,
         mode,
@@ -827,8 +848,8 @@ export async function openPlayer({play, file}) {
         directBtn.onclick = () => {
           if (!active() || revoked) return;
           triedDirect = true;
-          pendingMseFallback = null;
-          mseRecovered = false;
+          pendingHlsFallback = null;
+          retryingPlayback = false;
           directBtn.remove();
           directBtn = null;
           mseCleanup();
@@ -846,16 +867,7 @@ export async function openPlayer({play, file}) {
         replacingCaptions = false;
         if (!active() || revoked) return;
         const code = video.error?.code || 0;
-        if (code !== 2 && pendingMseFallback) {
-          const fb = pendingMseFallback;
-          pendingMseFallback = null;
-          mseRecovered = true;
-          modeBadge.textContent = 'HLS fMP4 (MSE)';
-          status.dataset.failureKind = '';
-          status.textContent = 'Switching to MSE HLS…';
-          startMseFmp4(fb.masterRevUrl, fb.offset);
-          return;
-        }
+        if (code !== 2 && retryHls()) return;
         const errCode = code === 2 ? 'server_network_error' : 'browser_unsupported';
         const [kind, , msg] = state.classify_api_failure(
           turn,
@@ -933,14 +945,22 @@ export async function openPlayer({play, file}) {
             replacingCaptions = tracks.length > 0;
             syncCaptionsOffset();
             const masterRevUrl = appendQueryParams(stream.master_url, {rev});
-            if (!canPlayHlsNative && stream.container === 'fmp4' && canPlayHlsMse) {
-              pendingMseFallback = null;
+            const playMse = () => {
               modeBadge.textContent = 'HLS fMP4 (MSE)';
               startMseFmp4(masterRevUrl, offset);
-            } else {
-              pendingMseFallback = stream.container === 'fmp4' && canPlayHlsMse ? {masterRevUrl, offset} : null;
+            };
+            const playNative = () => {
+              mseCleanup();
               modeBadge.textContent = stream.container === 'fmp4' ? 'HLS fMP4' : 'HLS TS';
               video.src = masterRevUrl;
+            };
+            const mseAvailable = stream.container === 'fmp4' && canPlayHlsMse;
+            if (mseAvailable && (!canPlayHlsNative || measuredCaps.prefer_mse_hls)) {
+              pendingHlsFallback = canPlayHlsNative ? playNative : null;
+              playMse();
+            } else {
+              pendingHlsFallback = mseAvailable ? playMse : null;
+              playNative();
             }
           } catch (e) {
             if (checkFatalApiError(e)) return;

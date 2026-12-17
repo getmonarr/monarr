@@ -72,11 +72,15 @@ pub(crate) async fn read_bounded_text(resp: reqwest::Response, max_bytes: usize)
 /// hammer private trackers on every RSS interval.
 const PERMANENT_AUTH_BACKOFF_SECS: i64 = 6 * 3600;
 
+fn is_btn_ip_refusal(msg: &str) -> bool {
+    // Only the locally generated BTN policy code establishes an IP refusal.
+    msg.starts_with("protocol/policy violation: BTN API IP approval required (-32004):")
+}
+
 /// Returns `true` when an indexer error indicates bad/misconfigured credentials
 /// or permanent authorization failure rather than a transient network/5xx fault.
 pub fn is_permanent_auth_error(msg: &str) -> bool {
-    // Only the locally generated BTN policy code establishes an IP refusal.
-    if msg.starts_with("protocol/policy violation: BTN API IP approval required (-32004):") {
+    if is_btn_ip_refusal(msg) {
         return true;
     }
     let lower = msg.to_ascii_lowercase();
@@ -4049,6 +4053,15 @@ impl IndexerHub {
     }
 
     pub async fn status_report(&self) -> serde_json::Value {
+        self.build_status_report(false).await
+    }
+
+    /// Keep profile IDs out of diagnostics, persisted sync summaries and MCP.
+    pub async fn settings_status_report(&self) -> serde_json::Value {
+        self.build_status_report(true).await
+    }
+
+    async fn build_status_report(&self, for_settings: bool) -> serde_json::Value {
         let statuses = self.list_status().await;
         let mut indexers = serde_json::json!(statuses);
         {
@@ -4056,6 +4069,13 @@ impl IndexerHub {
             for row in indexers.as_array_mut().into_iter().flatten() {
                 if let Some(m) = guard.iter().find(|m| row["id"] == m.cfg.id) {
                     row["tags"] = serde_json::json!(self.status_tags(&m.cfg));
+                    if for_settings && row["last_error"].as_str().is_some_and(is_btn_ip_refusal) {
+                        if let Some(client) = &m.btn_rpc {
+                            row["btn_ip_approval"] = serde_json::json!({
+                                "user_id": client.profile_id()
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -4102,7 +4122,7 @@ impl IndexerHub {
     }
 
     async fn run_indexer_probe(&self, id: &str, expected: Option<&str>) -> Result<String> {
-        let (client, breaker, latency, observations, searchable, url, proxy_url) = {
+        let (client, gate_core, latency, observations, searchable, url, proxy_url) = {
             let guard = self.indexers.read().await;
             let revision = self.routing_revision();
             let target = if let Some(expected) = expected {
@@ -4120,7 +4140,7 @@ impl IndexerHub {
             self.db.ensure_indexer_revision(revision).await?;
             (
                 Arc::clone(&target.client),
-                target.breaker.clone(),
+                target.gate_core(Arc::clone(&self.clock)),
                 target.latency.clone(),
                 target.filter_observations.clone(),
                 target.searchable,
@@ -4145,8 +4165,26 @@ impl IndexerHub {
                 })?;
             }
         }
+        let breaker = gate_core.breaker.clone();
         let started = Instant::now();
-        let res = client.test_connection().await;
+        let res = if gate_core.client_enforces_quota {
+            // BTN gates its own userInfo call. A local rejection is not a failed
+            // request and must leave the original cause and cooldown intact.
+            let gate = gate::ActiveSendGate::new(
+                gate_core,
+                IndexerSearchIntent::Interactive,
+                CancellationToken::new(),
+            );
+            let result = gate::ACTIVE_SEND_GATE
+                .scope(gate.clone(), client.test_connection())
+                .await;
+            if gate.take_rejection().is_some() {
+                return result;
+            }
+            result
+        } else {
+            client.test_connection().await
+        };
         observations.record_probe(res.is_ok());
         let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
         latency.record(elapsed_ms);
@@ -7041,6 +7079,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn btn_blocked_probe_preserves_ip_refusal_until_reset() -> Result<()> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/",
+            axum::routing::post(move || {
+                let n = hits.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n != 1 {
+                        Json(serde_json::json!({"error":{"code":-32004,"message":"Invalid IP"}}))
+                    } else {
+                        Json(serde_json::json!({"result":{"UserID":42}}))
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let hub = IndexerHub::from_configs(&[], Database::open_in_memory()?, EventBus::default())?;
+        hub.upsert_runtime_indexer(IndexerConfig {
+            id: "btn".into(),
+            kind: IndexerKind::BtnJsonRpc,
+            url: format!("http://{addr}/"),
+            api_key: Some(SecretString::new("fixture")),
+            ..Default::default()
+        })
+        .await;
+
+        let refusal = hub.test_indexer("btn").await.unwrap_err().to_string();
+        assert!(refusal.contains("-32004"));
+        let before = hub.list_status().await.remove(0);
+        assert!(before.circuit_open_until.is_some());
+        let settings = hub.settings_status_report().await;
+        assert_eq!(
+            settings["indexers"][0]["btn_ip_approval"],
+            serde_json::json!({"user_id": null})
+        );
+        let blocked = hub.test_indexer("btn").await.unwrap_err().to_string();
+        assert!(blocked.contains("circuit open"));
+        let after = hub.list_status().await.remove(0);
+        assert_eq!(after.circuit_open_until, before.circuit_open_until);
+        assert_eq!(after.last_error.as_deref(), Some(refusal.as_str()));
+        assert_eq!(after.consecutive_failures, 1);
+        assert_eq!(after.hourly_quota.unwrap().used, 1);
+        assert_eq!(after.stats.unwrap()["queries"], 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        assert!(hub.reset_circuit("btn").await?);
+        hub.test_indexer("btn").await?;
+        let recovered = hub.list_status().await.remove(0);
+        assert!(recovered.circuit_open_until.is_none());
+        assert_eq!(recovered.consecutive_failures, 0);
+        assert_eq!(recovered.hourly_quota.unwrap().used, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(hub.settings_status_report().await["indexers"][0]
+            .get("btn_ip_approval")
+            .is_none());
+
+        // A later refusal can use this account's previous userInfo without a new lookup.
+        assert!(hub.test_indexer("btn").await.is_err());
+        let settings = hub.settings_status_report().await;
+        assert_eq!(settings["indexers"][0]["btn_ip_approval"]["user_id"], 42);
+        assert!(hub.status_report().await["indexers"][0]
+            .get("btn_ip_approval")
+            .is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn btn_quota_shared_across_hub_direct_and_racer_no_double_count_and_no_jsonrpc2() {
         use axum::{
             http::StatusCode,
@@ -7053,10 +7164,12 @@ mod tests {
 
         let rpc_calls = Arc::new(AtomicUsize::new(0));
         let rpc_calls_c = Arc::clone(&rpc_calls);
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let downloads_c = Arc::clone(&downloads);
         let saw_jsonrpc2 = Arc::new(AtomicBool::new(false));
         let saw_jsonrpc2_c = Arc::clone(&saw_jsonrpc2);
 
-        let sample_torrent = b"d8:announce19:http://tr.test/ann4:infod4:name4:btnee".to_vec();
+        let sample_torrent = b"d8:announce18:http://tr.test/ann4:infod4:name3:btnee".to_vec();
         let sample_torrent_c = sample_torrent.clone();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7105,6 +7218,7 @@ mod tests {
             .route(
                 "/torrents.php",
                 get(move || {
+                    downloads_c.fetch_add(1, AtomicOrdering::SeqCst);
                     let b = sample_torrent_c.clone();
                     async move { (StatusCode::OK, b) }
                 }),
@@ -7135,8 +7249,8 @@ mod tests {
             burst: 50,
             priority: 1,
             categories: vec![5000],
-            max_queries_per_hour: Some(5),
-            interactive_reserve: Some(2),
+            max_queries_per_hour: Some(6),
+            interactive_reserve: Some(3),
             hunt_enabled: true,
             ignore_env_proxy: Some(true),
             ..Default::default()
@@ -7161,9 +7275,9 @@ mod tests {
                 .await;
             assert_eq!(r1.results.len(), 1);
             assert_eq!(rpc_calls.load(AtomicOrdering::SeqCst), 1);
-            assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(4));
+            assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(5));
 
-            // 2. Hub BacklogHunt forwards BacklogHunt intent (consumes 2nd and 3rd slots, then yields at reserve=2).
+            // 2. Two backlog searches run before the remaining three slots are reserved.
             let r2 = hub
                 .search_with_intent(
                     &SearchQuery {
@@ -7174,7 +7288,7 @@ mod tests {
                 )
                 .await;
             assert_eq!(r2.results.len(), 1);
-            assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(3));
+            assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(4));
 
             let r3 = hub
                 .search_with_intent(
@@ -7186,7 +7300,7 @@ mod tests {
                 )
                 .await;
             assert_eq!(r3.results.len(), 1);
-            assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(2));
+            assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(3));
 
             let r4_yielded = hub
                 .search_with_intent(
@@ -7219,21 +7333,23 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(rpc_calls.load(AtomicOrdering::SeqCst), 4);
-            assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(1));
+            assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(2));
 
-            // 4. RacerAnnounce via BtnTorrentIdResolver (Racer style) + torrent fetch uses 1 slot total (no double-count!).
+            // 4. An IRC grab sends one lookup RPC and one torrent GET. Each costs one slot.
+            assert_eq!(downloads.load(AtomicOrdering::SeqCst), 0);
             use monarr_core::AnnounceDownloadResolver;
             let fetched = hub
                 .fetch_announced_torrent_bytes("irc://btn/torrent/9116", DEFAULT_MAX_TORRENT_BYTES)
                 .await
                 .unwrap();
             assert_eq!(fetched.bytes, sample_torrent);
+            assert_eq!(downloads.load(AtomicOrdering::SeqCst), 1);
             assert_eq!(rpc_calls.load(AtomicOrdering::SeqCst), 5);
             assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(0));
 
             let statuses = hub.list_status().await;
             let qv = statuses[0].hourly_quota.as_ref().unwrap();
-            assert_eq!((qv.used, qv.cap, qv.interactive_reserve), (5, 5, 2));
+            assert_eq!((qv.used, qv.cap, qv.interactive_reserve), (6, 6, 3));
 
             // 5. Exhausted quota blocks subsequent RacerAnnounce via BtnTorrentIdResolver (uncached id).
             let exhausted_err = btn_client.resolve_btn_torrent_id("9117").await.unwrap_err();
@@ -7241,13 +7357,13 @@ mod tests {
             assert_eq!(rpc_calls.load(AtomicOrdering::SeqCst), 5);
         }
 
-        // 6. Restart with same DB path preserves 5/5 exhausted BTN quota across static or runtime hub reload.
+        // 6. Restart preserves the exhausted budget for all six requests.
         {
             let db2 = Database::open(&db_path).unwrap();
             let hub2 = IndexerHub::from_configs(&[btn_cfg], db2, EventBus::default()).unwrap();
             assert_eq!(hub2.remaining_hourly_quota("btn-rpc").await, Some(0));
             let statuses2 = hub2.list_status().await;
-            assert_eq!(statuses2[0].hourly_quota.as_ref().unwrap().used, 5);
+            assert_eq!(statuses2[0].hourly_quota.as_ref().unwrap().used, 6);
             let r_after_restart = hub2
                 .search_with_intent(
                     &SearchQuery {
@@ -7260,6 +7376,7 @@ mod tests {
             assert!(r_after_restart.results.is_empty());
             assert_eq!(rpc_calls.load(AtomicOrdering::SeqCst), 5);
         }
+        assert_eq!(downloads.load(AtomicOrdering::SeqCst), 1);
         assert!(!saw_jsonrpc2.load(AtomicOrdering::SeqCst));
     }
 

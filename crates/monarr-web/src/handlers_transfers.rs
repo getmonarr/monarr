@@ -285,9 +285,18 @@ fn transfer_state_str(s: TransferState) -> &'static str {
 pub(crate) async fn api_indexers_list(
     State(st): State<WebAppState>,
     headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if query.get("view").is_some_and(|view| view == "settings") {
+        let mut response = json_control_result(st.control.list_indexers_for_settings().await);
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private, no-store"),
+        );
+        return response;
     }
     match st.control.list_indexers().await {
         Ok(v) => Json(v).into_response(),
@@ -1326,12 +1335,14 @@ pub(crate) async fn api_guardian_audit(
     State(st): State<WebAppState>,
     Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match cache.get_guardian_audit_json(&st).await {
-        Ok(bytes) => bytes_json_response((*bytes).clone()),
+    let summary = query.get("summary").is_some_and(|v| v == "true");
+    match cache.get_guardian_audit_json(&st, summary).await {
+        Ok(bytes) => bytes_json_response(bytes),
         Err(e) => monarr_err_response(&e),
     }
 }

@@ -141,6 +141,35 @@ const ASYNC_CHILD_REAP_TIMEOUT: Duration = Duration::from_millis(250);
 
 const MAX_STDERR_TAIL_BYTES: usize = 4096;
 
+// Cover a typical long GOP plus some audio lookahead, well inside the rolling
+// 60-second playlist. Never let a fast remux run to EOF and evict the start.
+const HLS_HEAD_START_SECS: u32 = 8;
+
+fn pace_hls_start(args: &mut Vec<String>, re: usize, native_burst: bool) {
+    if native_burst {
+        args.splice(
+            re + 1..re + 1,
+            [
+                "-readrate_initial_burst".into(),
+                HLS_HEAD_START_SECS.to_string(),
+            ],
+        );
+    } else if args.windows(2).any(|p| p == ["-c:v", "copy"]) {
+        // Older FFmpeg paces on the shifted input DTS. Offset the muxer clock
+        // by exactly the opposite amount, preserving the original A/V timeline.
+        // Never feed negative timestamps to a video encoder or a seek.
+        let out = args.len() - 1;
+        args.splice(
+            out..out,
+            ["-output_ts_offset".into(), HLS_HEAD_START_SECS.to_string()],
+        );
+        args.splice(
+            re + 1..re + 1,
+            ["-itsoffset".into(), format!("-{HLS_HEAD_START_SECS}")],
+        );
+    }
+}
+
 struct ActiveChild {
     child: Child,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
@@ -268,6 +297,7 @@ struct HlsSessionsState {
 struct HlsManagerInner {
     ffmpeg_bin: String,
     ffmpeg_prefix_args: Vec<String>,
+    native_burst: tokio::sync::OnceCell<bool>,
     max_sessions: usize,
     idle_timeout: Duration,
     max_session_bytes: u64,
@@ -467,6 +497,7 @@ impl HlsSessionManager {
             inner: Arc::new(HlsManagerInner {
                 ffmpeg_bin: ffmpeg_bin.into(),
                 ffmpeg_prefix_args: prefix_args,
+                native_burst: tokio::sync::OnceCell::new(),
                 max_sessions,
                 idle_timeout,
                 max_session_bytes: max_session_bytes.max(1024),
@@ -492,6 +523,7 @@ impl HlsSessionManager {
             inner: Arc::new(HlsManagerInner {
                 ffmpeg_bin: self.inner.ffmpeg_bin.clone(),
                 ffmpeg_prefix_args: self.inner.ffmpeg_prefix_args.clone(),
+                native_burst: tokio::sync::OnceCell::new(),
                 max_sessions: self.inner.max_sessions,
                 idle_timeout: self.inner.idle_timeout,
                 max_session_bytes: self.inner.max_session_bytes,
@@ -618,7 +650,31 @@ impl HlsSessionManager {
             .await
             .map_err(|e| HlsError::Io(e.to_string()))?;
         let output_m3u8 = session_dir.join("master.m3u8");
-        let args = build_args(&output_m3u8);
+        let mut args = build_args(&output_m3u8);
+        // Only probe a real, descriptor-backed FFmpeg launch. Hold the same
+        // admission permit and cache the result for this configured executable.
+        if input.is_some() && self.inner.ffmpeg_prefix_args.is_empty() {
+            if let Some(re) = args.iter().position(|arg| arg == "-re") {
+                let native = self
+                    .inner
+                    .native_burst
+                    .get_or_init(|| async {
+                        let mut probe = Command::new(&self.inner.ffmpeg_bin);
+                        probe
+                            .args(["-nostdin", "-readrate_initial_burst", "1", "-version"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .kill_on_drop(true);
+                        matches!(
+                            tokio::time::timeout(Duration::from_secs(1), probe.status()).await,
+                            Ok(Ok(status)) if status.success()
+                        )
+                    })
+                    .await;
+                pace_hls_start(&mut args, re, *native);
+            }
+        }
         let mut cmd = Command::new(&self.inner.ffmpeg_bin);
         if !self.inner.ffmpeg_prefix_args.is_empty() {
             cmd.args(&self.inner.ffmpeg_prefix_args);
@@ -1924,6 +1980,28 @@ fn prune_session_dir_to_quota(dir: &Path, max_bytes: u64) -> (usize, bool) {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn hls_head_start_keeps_pacing_and_balances_legacy_timestamps() {
+        for codec in ["copy", "libx264"] {
+            let args = ["-re", "-i", "/dev/fd/0", "-c:v", codec, "master.m3u8"]
+                .map(String::from)
+                .to_vec();
+            let mut native = args.clone();
+            pace_hls_start(&mut native, 0, true);
+            assert_eq!(native[..4], ["-re", "-readrate_initial_burst", "8", "-i"]);
+            assert_eq!(native[4..], args[2..]);
+
+            let mut legacy = args.clone();
+            pace_hls_start(&mut legacy, 0, false);
+            if codec == "copy" {
+                assert_eq!(legacy[..4], ["-re", "-itsoffset", "-8", "-i"]);
+                assert_eq!(legacy[7..], ["-output_ts_offset", "8", "master.m3u8"]);
+            } else {
+                assert_eq!(legacy, args);
+            }
+        }
+    }
 
     #[test]
     fn validates_segment_filenames_strictly() {

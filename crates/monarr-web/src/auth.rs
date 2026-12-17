@@ -3,7 +3,7 @@
 
 use crate::{
     check_auth, check_ws_query_token, json_control_result, json_err, monarr_err_response,
-    parse_optional_json_body, EffectiveWebConfig, WebAppState, INTERNAL_LAN_BYPASS_HEADER,
+    parse_optional_json_body, EffectiveWebConfig, WebAppState, WebReadCache, INTERNAL_LAN_BYPASS_HEADER,
     LAN_BYPASS_NONCE,
 };
 use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
@@ -25,6 +25,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
+mod studios;
 mod suggestions;
 
 pub const SESSION_COOKIE_NAME: &str = "monarr_session";
@@ -1743,7 +1744,7 @@ pub fn router() -> Router<WebAppState> {
         )
         .route("/api/v1/watchlist/{tmdb_id}", delete(api_watchlist_delete))
         .route("/api/v1/discover/genres", get(api_discover_genres))
-        .route("/api/v1/discover/search", get(api_discover_search))
+        .route("/api/v1/discover/search", get(api_requests_discover))
         .route("/api/v1/discover/{category}", get(api_discover_category))
         .route("/api/v1/discover/{kind}/{id}", get(api_discover_detail))
         .route(
@@ -2764,8 +2765,90 @@ async fn try_seerr_discover(st: &WebAppState, payload: Value) -> Option<Value> {
     }
 }
 
+async fn studio_movies(
+    st: &WebAppState,
+    cache: &WebReadCache,
+    q: &DiscoverQuery,
+    query: &str,
+) -> Result<Value> {
+    let page = q.page.unwrap_or(1).clamp(1, 500);
+    let sort = match q.sort.as_deref() {
+        Some("title" | "title_asc") => "title.asc",
+        Some("year" | "release_date" | "newest") => "primary_release_date.desc",
+        Some("rating" | "vote_average") => "vote_average.desc",
+        _ => "popularity.desc",
+    };
+    let studio = async {
+        let Some((name, companies)) = studios::resolve(st, cache, query).await? else {
+            return Ok(None);
+        };
+        let movies = st.control.submit_request(json!({
+            "__discover": {
+                "mode": "studio_search", "kind": "movie", "studio": companies,
+                "page": page, "year": q.year, "genre": q.genre, "sort": sort,
+            }
+        })).await?;
+        Ok(Some((name, movies)))
+    };
+    // Title lookup has one small result set. Keep it available on the first
+    // page even if the studio provider is unavailable, and vice versa.
+    let titles = async {
+        if page == 1 {
+            st.control.metadata_lookup("movie", query, q.year).await
+        } else {
+            Ok(json!({"kind":"movie", "query":query, "year":q.year}))
+        }
+    };
+    let (studio, titles) = tokio::join!(studio, titles);
+    let (name, mut movies) = match studio {
+        Ok(Some(found)) => found,
+        Err(e) if page > 1 => return Err(e),
+        Ok(None) if page > 1 => {
+            let titles = st.control.metadata_lookup("movie", query, q.year).await?;
+            return Ok(enrich_discover_value(st, titles, q, true).await);
+        }
+        _ => return Ok(enrich_discover_value(st, titles?, q, true).await),
+    };
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(rows) = movies["results"].as_array_mut() {
+        for mut row in rows.drain(..) {
+            let Some(id) = row["id"].as_u64().filter(|&n| n > 0) else {
+                continue;
+            };
+            if row["adult"] == true || !seen.insert(id) {
+                continue;
+            }
+            row["tmdb_id"] = json!(id);
+            row["kind"] = json!("movie");
+            row["studio_match"] = json!(true);
+            candidates.push(row);
+        }
+    }
+    if page == 1 && candidates.is_empty() {
+        return Ok(enrich_discover_value(st, titles?, q, true).await);
+    }
+    let mut result = titles.unwrap_or_else(|_| json!({"kind":"movie", "query":query}));
+    if let Some(rows) = result["candidates"].as_array_mut() {
+        filter_sort(rows, q);
+        candidates.extend(rows.drain(..).filter(|r| {
+            r["tmdb_id"].as_u64().is_none_or(|id| seen.insert(id))
+        }));
+    }
+    result["studio"] = json!(name);
+    result["page"] = json!(page);
+    result["total_pages"] = json!(movies["total_pages"].as_u64().unwrap_or(1).clamp(1, 500));
+    if let Some(total) = movies["total_results"].as_u64() {
+        result["total_results"] = json!(total);
+    }
+    result["candidates"] = Value::Array(candidates);
+    // TMDB paged the studio results already. Do not slice the combined page again.
+    Ok(enrich_discover_value(st, result, q, false).await)
+}
+
 async fn api_requests_discover(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     Extension(principal): Extension<Option<AuthPrincipal>>,
     headers: HeaderMap,
     Query(q): Query<DiscoverQuery>,
@@ -2778,8 +2861,16 @@ async fn api_requests_discover(
             Some(MediaKind::Tv) => "tv",
             _ => "movie",
         };
-        return match st.control.metadata_lookup(kind, query, q.year).await {
-            Ok(v) => with_no_store_private(Json(enrich_discover_value(&st, v, &q, true).await).into_response()),
+        let result = if kind == "movie" {
+            studio_movies(&st, &cache, &q, query).await
+        } else {
+            match st.control.metadata_lookup(kind, query, q.year).await {
+                Ok(v) => Ok(enrich_discover_value(&st, v, &q, true).await),
+                Err(e) => Err(e),
+            }
+        };
+        return match result {
+            Ok(v) => with_no_store_private(Json(v).into_response()),
             Err(e) => monarr_err_response(&e),
         };
     }
@@ -2787,17 +2878,9 @@ async fn api_requests_discover(
     browse_discover(&st, category, q).await
 }
 
-async fn api_discover_search(
-    State(st): State<WebAppState>,
-    Extension(principal): Extension<Option<AuthPrincipal>>,
-    headers: HeaderMap,
-    Query(q): Query<DiscoverQuery>,
-) -> Response {
-    api_requests_discover(State(st), Extension(principal), headers, Query(q)).await
-}
-
 async fn api_discover_category(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     Extension(principal): Extension<Option<AuthPrincipal>>,
     headers: HeaderMap,
     AxumPath(category): AxumPath<String>,
@@ -2808,7 +2891,9 @@ async fn api_discover_category(
     }
     let cat = category.trim().to_ascii_lowercase();
     if !matches!(cat.as_str(), "trending" | "popular" | "movies" | "tv" | "upcoming") {
-        return api_requests_discover(State(st), Extension(principal), headers, Query(q)).await;
+        return api_requests_discover(
+            State(st), Extension(cache), Extension(principal), headers, Query(q),
+        ).await;
     }
     browse_discover(&st, &cat, q).await
 }

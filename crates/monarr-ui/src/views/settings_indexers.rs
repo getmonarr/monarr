@@ -889,6 +889,20 @@ fn submit_indexer(app: AppState, form: IndexerForm, presets: Vec<Value>, verify:
     );
 }
 
+fn btn_approval_link(approval: &Value) -> AnyView {
+    let mut href = "https://broadcasthe.net/user.php?action=edit".to_string();
+    if let Some(id) = approval
+        .get("user_id")
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0)
+    {
+        href.push_str("&userid=");
+        href.push_str(&id.to_string());
+    }
+    href.push_str("#section5.editprofile");
+    d::ext_link("btn xs", href, "Authorize IP on BTN ↗")
+}
+
 fn render_indexer_card(
     app: AppState,
     idx: Value,
@@ -904,6 +918,7 @@ fn render_indexer_card(
     let id = s_field(&idx, &["id"]).to_string();
     let name = s_field(&idx, &["name"]).to_string();
     let kind = s_field(&idx, &["kind"]).to_string();
+    let is_btn = kind == "btn_json_rpc";
     let protocol = s_field(&idx, &["protocol"]).to_string();
     let privacy = s_field(&idx, &["privacy"]).to_string();
     let source_app = s_field(&idx, &["source_app"]).to_string();
@@ -1020,7 +1035,7 @@ fn render_indexer_card(
 
     let mut card_kids = vec![
         d::el(
-            "flex ai-start jc-sb g-10 nowrap",
+            "flex ai-start jc-sb g-10",
             vec![
                 d::el("mw-0 f-1", head_left),
                 d::el("shrink-0", vec![d::status_badge(status_tone, status_label)]),
@@ -1096,9 +1111,10 @@ fn render_indexer_card(
         let until_txt = if circuit_open_until.is_empty() {
             String::new()
         } else {
-            crate::api::fmt_pre(
+            crate::api::fmt_wrap(
                 " · Circuit open until ",
                 &(short_iso_time(&circuit_open_until)),
+                " (local time)",
             )
         };
         let mut deg_kids = vec![d::div_t(
@@ -1113,8 +1129,29 @@ fn render_indexer_card(
                 until_txt
             ),
         )];
-        if !last_error.is_empty() {
-            deg_kids.push(d::div_t("sensitive-text brk-word", last_error));
+        if let Some(approval) = idx.get("btn_ip_approval").filter(|_| is_btn) {
+            deg_kids.push(d::div_t(
+                "",
+                "BTN last rejected this server’s public IP (-32004).".into(),
+            ));
+            deg_kids.push(btn_approval_link(approval));
+            deg_kids.push(d::div_t(
+                "",
+                if circuit_open_until.is_empty() {
+                    "After approval, select Test connection."
+                } else {
+                    "After approval, select Reset Circuit, then Test connection."
+                }
+                .into(),
+            ));
+            deg_kids.push(d::details_box(
+                "",
+                "",
+                d::text("Error details"),
+                vec![d::div_t("sensitive-text brk-word", last_error.clone())],
+            ));
+        } else if !last_error.is_empty() {
+            deg_kids.push(d::div_t("sensitive-text brk-word", last_error.clone()));
         }
         card_kids.push(d::el(
             if enabled {
@@ -1128,6 +1165,11 @@ fn render_indexer_card(
 
     card_kids.push(d::dyn_v_boxed(Box::new(move || {
         match test_feedback.get() {
+            Some((fid, false, msg))
+                if fid == id_fb && !last_error.is_empty() && msg.ends_with(&last_error) =>
+            {
+                d::empty()
+            }
             Some((fid, ok, msg)) if fid == id_fb => d::el(
                 if ok {
                     "banner ok p-7-10 fs-xs"
@@ -1187,6 +1229,7 @@ fn render_indexer_card(
             Box::new(move || {
                 let i = id_tst.clone();
                 testing_id.set(Some(i.clone()));
+                test_feedback.set(None);
                 spawn_req_res(
                     "POST",
                     crate::api::fmt_wrap("/api/v1/indexers/", &(url_encode(&i)), "/test"),
@@ -1206,7 +1249,14 @@ fn render_indexer_card(
                             }
                             Ok(v) => {
                                 let err = s_field(&v, &["error", "message"]);
-                                let text = if err.is_empty() {
+                                let text = if is_btn
+                                    && err.starts_with(&crate::api::fmt_wrap(
+                                        "indexer error (",
+                                        &i,
+                                        "): circuit open until ",
+                                    )) {
+                                    "Monarr paused this test while the circuit is open. No request reached BTN.".to_string()
+                                } else if err.is_empty() {
                                     "Indexer probe failed".to_string()
                                 } else {
                                     err.to_string()
@@ -1220,6 +1270,7 @@ fn render_indexer_card(
                                 app.toast("danger", text);
                             }
                         }
+                        app.trigger_refresh();
                     }),
                 );
             }),
@@ -1239,10 +1290,17 @@ fn render_indexer_card(
                     Box::new(move |res| {
                         let _ = resetting_id.try_set(None);
                         match res {
-                            Ok(_) => {
+                            Ok(v) if b_field(&v, &["reset"]) => {
+                                let _ = test_feedback.try_update(|feedback| {
+                                    if matches!(feedback, Some((id, _, _)) if id == &i) {
+                                        *feedback = None;
+                                    }
+                                });
                                 app.toast("ok", "Circuit breaker reset");
                                 app.trigger_refresh();
                             }
+                            Ok(_) => app
+                                .toast("warn", "Circuit was not reset. Refresh the indexer list."),
                             Err(e) => app.toast("danger", e.to_string()),
                         }
                     }),
@@ -2240,7 +2298,7 @@ pub fn indexers_workspace() -> AnyView {
         }
         spawn_req_res(
             "GET",
-            "/api/v1/indexers".to_string(),
+            "/api/v1/indexers?view=settings".to_string(),
             None,
             Box::new(move |res| {
                 if generation.try_get_untracked() != Some(request) {

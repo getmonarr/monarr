@@ -121,6 +121,16 @@ pub struct NegotiatedPlayback {
 }
 
 impl NegotiatedPlayback {
+    // A manual HLS fallback from direct play still needs the mux budget check.
+    // For negotiated streams, the legacy summary cannot distinguish audio tracks.
+    pub(super) fn hls_delivery(self, plan: Plan) -> Delivery {
+        if self.mode == PlaybackMode::DirectPlay {
+            plan.delivery
+        } else {
+            self.delivery
+        }
+    }
+
     pub fn summary(&self) -> Value {
         let hls = match self.delivery {
             Delivery::Remux => "remux",
@@ -920,6 +930,17 @@ mod tests {
         assert_eq!(tracks[1].language.as_deref(), Some("jpn"));
 
         let browser = ClientCapabilities::default_browser(true);
+        let legacy = Plan::from_header(Some(&multi_audio), 200_000_000, 50_000_000, true);
+        assert_eq!(legacy.delivery, Delivery::VideoTranscode);
+        let primary = Plan::negotiate_with_audio(
+            Some(&multi_audio),
+            200_000_000,
+            50_000_000,
+            &browser,
+            Some(1),
+        );
+        assert_eq!(primary.audio_ordinal, 0);
+        assert_eq!(primary.hls_delivery(legacy), Delivery::AudioTranscode);
         let alt = Plan::negotiate_with_audio(
             Some(&multi_audio),
             200_000_000,
@@ -930,6 +951,7 @@ mod tests {
         assert!(alt.supported);
         assert_eq!(alt.mode, PlaybackMode::DirectStream);
         assert_eq!(alt.delivery, Delivery::Remux);
+        assert_eq!(alt.hls_delivery(legacy), Delivery::Remux);
         assert_eq!(alt.audio_stream_index, 2);
         assert_eq!(alt.audio_ordinal, 1);
 

@@ -29,6 +29,12 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
+mod columns;
+mod filters;
+mod grid;
+mod metrics;
+use metrics::TransferRow;
+
 pub(crate) mod inspection;
 mod usenet_retry;
 mod crossseed;
@@ -211,28 +217,6 @@ mod pk {
     }
 
     #[inline(never)]
-    pub fn td_dyn(
-        cls: &'static str,
-        style: &'static str,
-        f: Box<dyn Fn() -> AnyView + Send + Sync>,
-    ) -> AnyView {
-        hk::td_ex(cls, style, String::new(), vec![k::dyn_v(f)])
-    }
-
-    #[inline(never)]
-    pub fn transfer_tr(
-        cls: Box<dyn Fn() -> String + Send + Sync>,
-        style: Box<dyn Fn() -> String + Send + Sync>,
-        on_click: Box<dyn Fn()>,
-        cells: Vec<AnyView>,
-    ) -> AnyView {
-        view! {
-            <tr class=cls style=style on:click=move |_| on_click()>{cells}</tr>
-        }
-        .into_any()
-    }
-
-    #[inline(never)]
     pub fn card_head_sub(title: &'static str, sub: String, right: AnyView) -> AnyView {
         k::div(
             "card-head",
@@ -266,75 +250,9 @@ mod pk {
     }
 }
 
-#[derive(Clone, PartialEq)]
-struct TransferRow {
-    key: String,
-    hash: String,
-    name: String,
-    tracker: String,
-    state: String,
-    client_state: String,
-    tracker_status: String,
-    backend: String,
-    instance_id: String,
-    category: String,
-    tags: Vec<String>,
-    monarr_verified: Option<bool>,
-    is_private: bool,
-    pct: f64,
-    dl: u64,
-    ul: u64,
-    total_bytes: u64,
-    downloaded_bytes: u64,
-    uploaded_bytes: u64,
-    ratio: f64,
-    seed_secs: i64,
-    eta_secs: i64,
-    added_at: String,
-    last_activity_at: String,
-}
-
 #[inline(never)]
 fn norm_pct(raw: f64) -> f64 {
     (raw * if raw <= 1.0 { 100.0 } else { 1.0 }).clamp(0.0, 100.0)
-}
-
-impl TransferRow {
-    fn from_value(t: &Value) -> Self {
-        let pct = norm_pct(f_field(t, &["progress"]));
-        let hash = s_field(t, &["info_hash", "hash"]);
-        let client = s_field(t, &["instance_id"]);
-        Self {
-            key: crate::api::sbuf!(client, "\0", hash),
-            hash: hash.to_string(),
-            name: s_field(t, &["name"]).to_string(),
-            tracker: s_field(t, &["tracker_domain", "tracker_host"]).to_string(),
-            state: s_field(t, &["state"]).to_string(),
-            client_state: s_field(t, &["client_state"]).to_string(),
-            tracker_status: s_field(t, &["tracker_status"]).to_string(),
-            backend: s_field(t, &["backend", "client"]).to_string(),
-            instance_id: client.to_string(),
-            category: s_field(t, &["category"]).to_string(),
-            monarr_verified: verification::flag(t),
-            tags: arr_field(t, &["tags"])
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect(),
-            is_private: b_field(t, &["is_private"]),
-            pct,
-            dl: i_field(t, &["download_rate_bps", "dl_speed_bps", "download_rate"]).max(0) as u64,
-            ul: i_field(t, &["upload_rate_bps", "ul_speed_bps", "upload_rate"]).max(0) as u64,
-            total_bytes: i_field(t, &["total_bytes", "size_bytes", "total_size"]).max(0) as u64,
-            downloaded_bytes: i_field(t, &["downloaded_bytes", "completed_bytes"]).max(0) as u64,
-            uploaded_bytes: i_field(t, &["uploaded_bytes"]).max(0) as u64,
-            ratio: f_field(t, &["ratio"]),
-            seed_secs: i_field(t, &["seeding_time_secs", "seed_time_secs"]),
-            eta_secs: i_field(t, &["eta_secs", "eta"]),
-            added_at: s_field(t, &["added_at"]).to_string(),
-            last_activity_at: s_field(t, &["last_activity_at"]).to_string(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -388,6 +306,8 @@ fn transfer_matches_state(t: &TransferRow, filter: &str) -> bool {
         "active" => t.dl > 0 || t.ul > 0,
         "downloading" => matches!(b, TransferBucket::Downloading | TransferBucket::StalledDl),
         "seeding" => b == TransferBucket::Seeding,
+        "completed" => t.pct >= 100.,
+        "idle_seed" => b == TransferBucket::Seeding && t.ul == 0,
         "stalled_dl" | "stalled" => b == TransferBucket::StalledDl,
         "paused" => b == TransferBucket::Paused,
         "queued" => b == TransferBucket::Queued,
@@ -488,10 +408,12 @@ fn prio_options() -> Vec<(String, String)> {
 
 fn state_filter_options() -> Vec<(String, String)> {
     [
-        ("all", "All States"),
+        ("all", "All"),
         ("active", "Active"),
         ("downloading", "Downloading"),
         ("seeding", "Seeding"),
+        ("idle_seed", "Idle seeding"),
+        ("completed", "Completed"),
         ("stalled_dl", "Stalled DL"),
         ("paused", "Paused"),
         ("queued", "Queued"),
@@ -1603,6 +1525,12 @@ fn queue_notice(
     )
 }
 
+// Clients can set cross-seed before a torrent has ever seeded. Suppress it
+// in row labels while retaining the original metadata for filters and details.
+fn show_badge(label: &str) -> bool {
+    !matches!(crate::state::canonical_mod_id(label), "" | "cross-seed")
+}
+
 #[inline(never)]
 fn render_transfer_name_cell(r: &TransferRow, multi_inst: bool) -> AnyView {
     let show_err_hint = !r.tracker_status.is_empty()
@@ -1646,13 +1574,13 @@ fn render_transfer_name_cell(r: &TransferRow, multi_inst: bool) -> AnyView {
     if !tracker_line.is_empty() {
         bot.push(k::span("field-hint sensitive-text trunc", tracker_line));
     }
-    if !r.category.is_empty() {
+    if show_badge(&r.category) {
         bot.push(k::span("badge info", r.category.clone()));
     }
     for tg in r
         .tags
         .iter()
-        .filter(|tag| !verification::is_tag(tag))
+        .filter(|tag| show_badge(tag) && !verification::is_tag(tag))
         .take(2)
     {
         bot.push(k::span("badge", tg.clone()));
@@ -1661,7 +1589,7 @@ fn render_transfer_name_cell(r: &TransferRow, multi_inst: bool) -> AnyView {
         "",
         vec![
             sk::el_s("flex", "gap:6px;min-width:0;", top),
-            sk::el_s("flex", "gap:4px;min-width:0;overflow:hidden;", bot),
+            k::div("flex transfer-meta", bot),
         ],
     )
 }
@@ -1679,14 +1607,7 @@ fn render_transfer_state_cell(r: &TransferRow) -> AnyView {
 
 #[inline(never)]
 fn render_transfer_progress_cell(r: &TransferRow) -> AnyView {
-    let eta = if r.eta_secs > 0 && r.eta_secs < 8_640_000 {
-        crate::api::fmt_pre(" · ETA ", &(fmt_duration(r.eta_secs)))
-    } else if r.pct < 100.0 && r.dl > 0 && r.total_bytes > r.downloaded_bytes {
-        let secs = ((r.total_bytes - r.downloaded_bytes) / r.dl) as i64;
-        crate::api::fmt_pre(" · ETA ", &(fmt_duration(secs)))
-    } else {
-        String::new()
-    };
+    let eta = r.eta().map(|secs| crate::api::sbuf!(" · ETA ", fmt_duration(secs))).unwrap_or_default();
     let fill_cls = match transfer_bucket(&r.state, &r.client_state) {
         TransferBucket::Error => "progress-fill danger",
         TransferBucket::StalledDl => "progress-fill warn",
@@ -1705,374 +1626,6 @@ fn render_transfer_progress_cell(r: &TransferRow) -> AnyView {
             d::progress_track(fill_cls, r.pct),
         ],
     )
-}
-
-#[inline(never)]
-fn render_transfer_ratio_cell(r: &TransferRow) -> AnyView {
-    let tip = crate::api::sbuf!(
-        "Added: ",
-        if r.added_at.is_empty() {
-            "—".to_string()
-        } else {
-            short_iso_time(&r.added_at)
-        },
-        " · Last active: ",
-        if r.last_activity_at.is_empty() {
-            "—".to_string()
-        } else {
-            short_iso_time(&r.last_activity_at)
-        }
-    );
-    let top = if r.seed_secs > 0 {
-        crate::api::sbuf!(fmt_fixed2(r.ratio), " · ", fmt_duration(r.seed_secs))
-    } else {
-        fmt_fixed2(r.ratio)
-    };
-    d::el_title(
-        "",
-        tip,
-        vec![
-            k::div_text("", top),
-            k::div_text(
-                "field-hint",
-                crate::api::fmt_pre("↑ ", &(fmt_bytes(r.uploaded_bytes))),
-            ),
-        ],
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_transfer_row(
-    app: AppState,
-    key: String,
-    hash: String,
-    transfers: TransferFeed,
-    row_by_key: Memo<HashMap<String, TransferRow>>,
-    selection: RwSignal<BTreeSet<String>>,
-    focused_key: RwSignal<Option<String>>,
-    inspected_hash: RwSignal<Option<String>>,
-    inspect_data: RwSignal<Value>,
-    inspect_diag: RwSignal<Value>,
-    inspect_tab: RwSignal<String>,
-) -> AnyView {
-    let h_cls = key.clone();
-    let h_foc = key.clone();
-    let h_chk = key.clone();
-    let h_chk_val = key.clone();
-    let h_open = hash.clone();
-    let focus_open = key.clone();
-    let h_cell = key.clone();
-    let h_st = key.clone();
-    let h_pct = key.clone();
-    let h_spd = key.clone();
-    let h_sz = key.clone();
-    let h_rat = key.clone();
-    let h_act = key;
-
-    let cells = vec![
-        d::td_stop(d::checkbox_aria(
-            "Select transfer".to_string(),
-            Box::new(move || selection.with(|s| s.contains(&h_chk_val))),
-            Box::new(move |checked| {
-                let h = h_chk.clone();
-                selection.update(|s| {
-                    if checked {
-                        s.insert(h);
-                    } else {
-                        s.remove(&h);
-                    }
-                });
-            }),
-        )),
-        pk::td_dyn(
-            "",
-            "",
-            Box::new(move || {
-                let multi_inst = app.qbit_instances.with(Vec::len) > 1;
-                row_by_key.with(|m| {
-                    m.get(&h_cell)
-                        .map(|r| render_transfer_name_cell(r, multi_inst))
-                        .unwrap_or_else(sk::empty)
-                })
-            }),
-        ),
-        pk::td_dyn(
-            "",
-            "",
-            Box::new(move || {
-                row_by_key.with(|m| {
-                    m.get(&h_st)
-                        .map(render_transfer_state_cell)
-                        .unwrap_or_else(sk::empty)
-                })
-            }),
-        ),
-        pk::td_dyn(
-            "",
-            "min-width:120px;",
-            Box::new(move || {
-                row_by_key.with(|m| {
-                    m.get(&h_pct)
-                        .map(render_transfer_progress_cell)
-                        .unwrap_or_else(sk::empty)
-                })
-            }),
-        ),
-        pk::td_dyn(
-            "mono nowrap",
-            "",
-            Box::new(move || {
-                let (dl, ul) =
-                    row_by_key.with(|m| m.get(&h_spd).map(|r| (r.dl, r.ul)).unwrap_or((0, 0)));
-                speed_pair_cell(dl, ul)
-            }),
-        ),
-        pk::td_dyn(
-            "mono nowrap",
-            "",
-            Box::new(move || {
-                k::span(
-                    "",
-                    fmt_bytes(
-                        row_by_key.with(|m| m.get(&h_sz).map(|r| r.total_bytes).unwrap_or(0)),
-                    ),
-                )
-            }),
-        ),
-        pk::td_dyn(
-            "mono nowrap sensitive-text",
-            "",
-            Box::new(move || {
-                row_by_key.with(|m| {
-                    m.get(&h_rat)
-                        .map(render_transfer_ratio_cell)
-                        .unwrap_or_else(sk::empty)
-                })
-            }),
-        ),
-        pk::td_dyn(
-            "",
-            "",
-            Box::new(move || {
-                let is_paused = row_by_key.with(|m| {
-                    m.get(&h_act).is_some_and(|r| {
-                        transfer_bucket(&r.state, &r.client_state) == TransferBucket::Paused
-                    })
-                });
-                let act_busy = hk::sig_bool(false);
-                let focus_inspect = h_act.clone();
-                let h_i = hash.clone();
-                let h_c = hash.clone();
-                let h_g = hash.clone();
-                let act = if is_paused { "resume" } else { "pause" };
-                let act_lbl = if is_paused { "Resume" } else { "Pause" };
-                sk::el_s(
-                    "flex",
-                    "gap:4px;",
-                    vec![
-                        pk::btn_stop(
-                            "btn xs",
-                            "Inspect",
-                            Box::new(|| false),
-                            Box::new(move || {
-                                focused_key.set(Some(focus_inspect.clone()));
-                                open_inspector(
-                                    h_i.clone(),
-                                    inspected_hash,
-                                    inspect_data,
-                                    inspect_diag,
-                                    inspect_tab,
-                                );
-                            }),
-                        ),
-                        pk::btn_stop(
-                            "btn xs",
-                            act_lbl,
-                            Box::new(move || act_busy.get()),
-                            Box::new(move || {
-                                spawn_transfer_control(
-                                    app,
-                                    h_c.clone(),
-                                    act,
-                                    crate::api::fmt_wrap("Transfer ", &(act), "d"),
-                                    None,
-                                    Some(act_busy),
-                                    Some(transfers),
-                                    None,
-                                );
-                            }),
-                        ),
-                        pk::btn_stop(
-                            "btn xs",
-                            "Globe",
-                            Box::new(|| false),
-                            Box::new(move || {
-                                app.globe_hash_filter.set(Some(h_g.clone()));
-                                app.navigate(Route::Globe);
-                            }),
-                        ),
-                    ],
-                )
-            }),
-        ),
-    ];
-
-    pk::transfer_tr(
-        Box::new(move || {
-            let mut cls = "clickable".to_string();
-            if selection.with(|s| s.contains(&h_cls)) {
-                cls.push_str(" row-selected");
-            }
-            if focused_key.with(|key| key.as_ref() == Some(&h_foc)) {
-                cls.push_str(" row-focused");
-            }
-            cls
-        }),
-        Box::new(move || {
-            let h = if app.density.get() == "compact" {
-                46
-            } else {
-                58
-            };
-            crate::api::fmt_wrap("height:", &(h), "px;")
-        }),
-        Box::new(move || {
-            focused_key.set(Some(focus_open.clone()));
-            open_inspector(
-                h_open.clone(),
-                inspected_hash,
-                inspect_data,
-                inspect_diag,
-                inspect_tab,
-            );
-        }),
-        cells,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_transfers_table(
-    app: AppState,
-    transfers: TransferFeed,
-    filtered_rows: Memo<Vec<TransferRow>>,
-    row_by_key: Memo<HashMap<String, TransferRow>>,
-    vwin: Memo<crate::components::primitives::VirtualWindow>,
-    scroll_top: RwSignal<f64>,
-    sort_col: RwSignal<String>,
-    sort_asc: RwSignal<bool>,
-    selection: RwSignal<BTreeSet<String>>,
-    focused_key: RwSignal<Option<String>>,
-    inspected_hash: RwSignal<Option<String>>,
-    inspect_data: RwSignal<Value>,
-    inspect_diag: RwSignal<Value>,
-    inspect_tab: RwSignal<String>,
-) -> AnyView {
-    let sort_th = |col: &'static str, label: &'static str| {
-        d::sortable_th(
-            Box::new(move || {
-                let arrow = if sort_col.get() == col {
-                    if sort_asc.get() {
-                        " ▲"
-                    } else {
-                        " ▼"
-                    }
-                } else {
-                    ""
-                };
-                crate::api::sbuf!(label, arrow)
-            }),
-            Box::new(move || toggle_sort(sort_col, sort_asc, scroll_top, col)),
-        )
-    };
-    let select_all = d::checkbox_aria(
-        "Select all visible transfers".to_string(),
-        Box::new(move || {
-            filtered_rows.with(|list| {
-                !list.is_empty() && selection.with(|s| list.iter().all(|r| s.contains(&r.key)))
-            })
-        }),
-        Box::new(move |checked| {
-            filtered_rows.with_untracked(|list| {
-                selection.update(|s| {
-                    if checked {
-                        for r in list {
-                            s.insert(r.key.clone());
-                        }
-                    } else {
-                        for r in list {
-                            s.remove(&r.key);
-                        }
-                    }
-                });
-            });
-        }),
-    );
-    let ths = vec![
-        d::th_cell("pipeline-pick-row", "", select_all),
-        sort_th("name", "Name & Tracker"),
-        sort_th("state", "State"),
-        sort_th("progress", "Progress"),
-        sort_th("speed", "Speed (↓ / ↑)"),
-        sort_th("size", "Size"),
-        sort_th("ratio", "Ratio / Up"),
-        d::th_cell("", "", d::text("Actions")),
-        d::th_cell("queue-sort", "", d::el("flex", vec![
-            filter_select("Sort transfers", sort_col, scroll_top, Box::new(|| {
-                [("activity", "Activity"), ("name", "Name"), ("state", "State"),
-                 ("progress", "Progress"), ("speed", "Speed"), ("size", "Size"), ("ratio", "Ratio")]
-                    .into_iter().map(|(value, label)| (value.into(), label.into())).collect()
-            })),
-            d::dyn_v(move || d::btn("btn sm", if sort_asc.get() { "Ascending" } else { "Descending" },
-                move || { sort_asc.update(|v| *v = !*v); scroll_top.set(0.0); })),
-        ])),
-    ];
-
-    view! {
-        <div class="table-wrap vscroll-table" role="region" aria-label="Transfer queue" tabindex="0" on:scroll=on_virtual_scroll(scroll_top)>
-            <table>
-                <thead><tr>{ths}</tr></thead>
-                <tbody>
-                    {move || {
-                        let top = vwin.get().top_pad_px;
-                        (top > 0.0).then(|| d::vpad_tr("8", top))
-                    }}
-                    <For
-                        each=move || {
-                            let w = vwin.get();
-                            filtered_rows.with(|list| {
-                                let start = w.start.min(list.len());
-                                let end = w.end.min(list.len());
-                                (start..end)
-                                    .map(|idx| (list[idx].key.clone(), list[idx].hash.clone()))
-                                    .collect::<Vec<_>>()
-                            })
-                        }
-                        key=|(key, _)| key.clone()
-                        children=move |(key, hash)| {
-                            render_transfer_row(
-                                app,
-                                key,
-                                hash,
-                                transfers,
-                                row_by_key,
-                                selection,
-                                focused_key,
-                                inspected_hash,
-                                inspect_data,
-                                inspect_diag,
-                                inspect_tab,
-                            )
-                        }
-                    />
-                    {move || {
-                        let bot = vwin.get().bottom_pad_px;
-                        (bot > 0.0).then(|| d::vpad_tr("8", bot))
-                    }}
-                </tbody>
-            </table>
-        </div>
-    }
-    .into_any()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2574,11 +2127,9 @@ fn transfers_workspace(app: AppState) -> AnyView {
     let search_raw = hk::sig_str("");
     let search_debounced = hk::sig_str("");
     let search_seq = RwSignal::new(0u64);
-    let state_filter = hk::sig_str("all");
+    let filters = filters::Filters::new();
     let instance_filter = hk::sig_str("all");
     let backend_filter = hk::sig_str("all");
-    let tracker_filter = hk::sig_str("all");
-    let category_filter = hk::sig_str("all");
     let qbit_categories = hk::sig_vals();
     let batch_cat_in = hk::sig_str("");
     let batch_tag_in = hk::sig_str("");
@@ -2588,8 +2139,22 @@ fn transfers_workspace(app: AppState) -> AnyView {
     let batch_ratio = hk::sig_str("");
     let batch_seed_mins = hk::sig_str("");
     let batch_share_mode = hk::sig_str("");
-    let sort_col = hk::sig_str("activity");
-    let sort_asc = hk::sig_bool(true);
+    let viewport = || {
+        let w = window();
+        let width = w.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1024.);
+        let height = w.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(720.);
+        (width <= 900., height)
+    };
+    let (small, height) = viewport();
+    let cards = RwSignal::new(small);
+    let viewport_height = RwSignal::new(height);
+    let resize = window_event_listener(leptos::ev::resize, move |_| {
+        let (small, height) = viewport();
+        if small != cards.get_untracked() { cards.set(small); }
+        viewport_height.set(height);
+    });
+    on_cleanup(move || resize.remove());
+    let layout = columns::Layout::new(cards, app.density.get_untracked() == "compact");
     let scroll_top = RwSignal::new(0.0f64);
     let selection = RwSignal::new(BTreeSet::<String>::new());
     let focused_key = RwSignal::new(Option::<String>::None);
@@ -2716,6 +2281,11 @@ fn transfers_workspace(app: AppState) -> AnyView {
         let val = search_raw.get();
         let seq = search_seq.get_untracked().wrapping_add(1);
         search_seq.set(seq);
+        // Clear filters already applied the empty search synchronously. Cancel
+        // any older timer without clearing a newly focused transfer 150 ms later.
+        if search_debounced.with_untracked(|current| current == &val) {
+            return;
+        }
         let cb = Closure::once(move || {
             if search_seq.try_get_untracked() == Some(seq) {
                 let _ = search_debounced.try_set(val);
@@ -2780,29 +2350,21 @@ fn transfers_workspace(app: AppState) -> AnyView {
     // Filtered & sorted list memo
     let filtered_rows = Memo::new(move |_| -> Vec<TransferRow> {
         let q = search_debounced.get().trim().to_ascii_lowercase();
-        let sf = state_filter.get();
+        let chosen = filters.selected();
         let inf = instance_filter.get();
         let bf = backend_filter.get();
-        let tf = tracker_filter.get();
-        let cf = category_filter.get();
-        let col = sort_col.get();
-        let asc = sort_asc.get();
+        let col = layout.sort.get();
+        let asc = layout.asc.get();
         let mut out: Vec<TransferRow> = transfers.with(|list| {
             list.iter()
                 .filter(|t| {
-                    if !transfer_matches_state(t, &sf) {
+                    if !chosen.matches(t) {
                         return false;
                     }
                     if inf != "all" && !t.instance_id.is_empty() && t.instance_id != inf {
                         return false;
                     }
                     if bf != "all" && !t.backend.to_ascii_lowercase().contains(&bf) {
-                        return false;
-                    }
-                    if tf != "all" && t.tracker != tf {
-                        return false;
-                    }
-                    if cf != "all" && t.category != cf {
                         return false;
                     }
                     if !q.is_empty() {
@@ -2823,41 +2385,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
         });
 
         out.sort_by(|a, b| {
-            let ord = match col.as_str() {
-                "activity" => {
-                    let rank = |t: &TransferRow| -> (u8, std::cmp::Reverse<u64>) {
-                        if t.dl > 0 || t.ul > 0 {
-                            return (0, std::cmp::Reverse(t.dl.saturating_add(t.ul)));
-                        }
-                        let tier = match transfer_bucket(&t.state, &t.client_state) {
-                            TransferBucket::Checking => 1,
-                            TransferBucket::Queued => 2,
-                            TransferBucket::StalledDl | TransferBucket::Error => 3,
-                            TransferBucket::Downloading => 3,
-                            TransferBucket::Seeding => 4,
-                            TransferBucket::Paused => 5,
-                        };
-                        (tier, std::cmp::Reverse(0))
-                    };
-                    rank(a).cmp(&rank(b)).then_with(|| {
-                        a.name
-                            .to_ascii_lowercase()
-                            .cmp(&b.name.to_ascii_lowercase())
-                    })
-                }
-                "state" => a
-                    .state
-                    .cmp(&b.state)
-                    .then_with(|| a.client_state.cmp(&b.client_state)),
-                "progress" => a.pct.total_cmp(&b.pct),
-                "speed" => (a.dl + a.ul).cmp(&(b.dl + b.ul)),
-                "size" => a.total_bytes.cmp(&b.total_bytes),
-                "ratio" => a.ratio.total_cmp(&b.ratio),
-                _ => a
-                    .name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase()),
-            };
+            let ord = metrics::compare(a, b, &col);
             if asc {
                 ord
             } else {
@@ -2871,32 +2399,47 @@ fn transfers_workspace(app: AppState) -> AnyView {
         transfers.with(|list| list.iter().map(|r| (r.key.clone(), r.clone())).collect())
     });
 
-    // Keep card and table heights in sync with 11-pipeline.css on rotation.
-    let card_layout = || window().inner_width().ok().and_then(|v| v.as_f64()).is_some_and(|w| w <= 1100.0);
-    let cards = RwSignal::new(card_layout());
-    let resize = window_event_listener(leptos::ev::resize, move |_| cards.set(card_layout()));
-    on_cleanup(move || resize.remove());
-
+    let queue = grid::Queue {
+        app,
+        feed,
+        rows: filtered_rows,
+        by_key: row_by_key,
+        layout,
+        scroll: scroll_top,
+        selection,
+        focus: focused_key,
+        inspected_hash,
+        inspect_data,
+        inspect_diag,
+        inspect_tab,
+    };
+    // Set the row height from the same value used to calculate spacer heights.
     let row_height = move || {
         if cards.get() {
-            152.0
-        } else if app.density.get() == "compact" {
-            46.0
+            174.0
+        } else if layout.compact.get() {
+            28.0
         } else {
-            58.0
+            34.0
         }
     };
     let vwin = Memo::new(move |_| {
-        let total = filtered_rows.with(|v| v.len());
-        let vp_h = window()
-            .inner_height()
-            .ok()
-            .and_then(|v| v.as_f64())
-            .filter(|h| *h > 0.0)
-            .unwrap_or(720.0);
-        let table_vp = (vp_h - 290.0).max(420.0);
+        let total = filtered_rows.with(Vec::len);
+        let table_vp = (viewport_height.get() - 200.0).max(420.0);
         calc_virtual_window(total, scroll_top.get(), table_vp, row_height(), 6)
     });
+
+    let queue_element = || window().document().and_then(|doc| {
+        doc.query_selector(".pipeline-transfers .vscroll-table").ok().flatten()
+    });
+    // Filtering or sorting must rewind the DOM as well as the virtual window.
+    k::effect(Box::new(move || {
+        if scroll_top.get() == 0.0 {
+            if let Some(table) = queue_element() {
+                if table.scroll_top() != 0 { table.set_scroll_top(0); }
+            }
+        }
+    }));
 
     // Live speed changes can move a row between two keystrokes.
     let position = Memo::new(move |_| {
@@ -2911,9 +2454,8 @@ fn transfers_workspace(app: AppState) -> AnyView {
             }
             return;
         };
-        let Some(table) = window().document().and_then(|doc| {
-            doc.query_selector(".pipeline-transfers .vscroll-table").ok().flatten()
-        }) else { return };
+        let Some(table) = queue_element() else { return };
+        let _ = viewport_height.get();
         let height = row_height() as i32;
         let top = (index as i32) * height;
         let header = table.query_selector("thead").ok().flatten().map_or(0, |h| h.client_height());
@@ -3026,15 +2568,9 @@ fn transfers_workspace(app: AppState) -> AnyView {
     let clear_filters = move || {
         search_raw.set(String::new());
         search_debounced.set(String::new());
-        for filter in [
-            state_filter,
-            instance_filter,
-            backend_filter,
-            tracker_filter,
-            category_filter,
-        ] {
-            filter.set("all".into());
-        }
+        filters.clear();
+        instance_filter.set("all".into());
+        backend_filter.set("all".into());
         scroll_top.set(0.0);
         focused_key.set(None);
     };
@@ -3075,6 +2611,14 @@ fn transfers_workspace(app: AppState) -> AnyView {
                 "Filter transfers".into(),
                 false,
                 vec![
+                    view! {
+                        <button type="button" class="btn queue-filter-toggle"
+                            aria-expanded=move || layout.filters().get().to_string()
+                            class:filtered=move || filters.active()
+                            on:click=move |_| layout.filters().update(|v| *v = !*v)>
+                            {sk::icon(IconKind::Menu, 16)} "Filters"
+                        </button>
+                    }.into_any(),
                     d::input_aria(
                         "search",
                         "queue-search",
@@ -3082,12 +2626,6 @@ fn transfers_workspace(app: AppState) -> AnyView {
                         "Search transfers",
                         search_raw,
                         None,
-                    ),
-                    filter_select(
-                        "Filter by state",
-                        state_filter,
-                        scroll_top,
-                        Box::new(state_filter_options),
                     ),
                     filter_select(
                         "Filter by client",
@@ -3106,42 +2644,20 @@ fn transfers_workspace(app: AppState) -> AnyView {
                         }),
                     ),
                     d::show_if(
-                        move || sort_col.get() != "activity" || !sort_asc.get(),
-                        move || {
-                            d::btn("btn sm", "Sort by activity", move || {
-                                sort_col.set("activity".to_string());
-                                sort_asc.set(true);
-                                scroll_top.set(0.0);
-                            })
-                        },
+                        move || !cards.get(),
+                        move || layout.sort_controls(scroll_top),
                     ),
                     d::show_if(
                         move || {
                             !filtered_rows.with(Vec::is_empty)
                                 && (search_raw.with(|s| !s.trim().is_empty())
-                                    || [
-                                        state_filter,
-                                        instance_filter,
-                                        backend_filter,
-                                        tracker_filter,
-                                        category_filter,
-                                    ]
-                                    .into_iter()
-                                    .any(|filter| filter.with(|v| v != "all")))
+                                    || instance_filter.with(|v| v != "all")
+                                    || backend_filter.with(|v| v != "all")
+                                    || filters.active())
                         },
                         move || d::btn("btn sm", "Clear filters", clear_filters),
                     ),
-                    k::dyn_v(Box::new(move || {
-                        d::span_t(
-                            "queue-count",
-                            crate::api::sbuf!(
-                                filtered_rows.with(Vec::len),
-                                " of ",
-                                transfers.with(Vec::len),
-                                " shown"
-                            ),
-                        )
-                    })),
+                    d::show_if(move || !cards.get(), move || layout.chooser(scroll_top)),
                 ],
             )
         },
@@ -3195,7 +2711,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
 
     let heading = pipeline_heading(
         "Transfers",
-        "Track downloads, check progress and manage seeding.",
+        "Select a transfer to see details and controls.",
         d::el(
             "queue-actions",
             vec![
@@ -3211,129 +2727,27 @@ fn transfers_workspace(app: AppState) -> AnyView {
         ),
     );
 
-    let fleet_summary = k::dyn_v(Box::new(move || {
-        if !populated.get() {
-            return d::empty();
-        }
-        let (
-            all_len,
-            c_active,
-            c_dl,
-            c_seed,
-            c_stalled,
-            c_paused,
-            c_err,
-            total_sz,
-            total_dl,
-            total_ul,
-            trackers,
-            cats,
-        ) = transfers.with(|all| {
-            let mut c_active = 0usize;
-            let mut c_dl = 0usize;
-            let mut c_seed = 0usize;
-            let mut c_stalled = 0usize;
-            let mut c_paused = 0usize;
-            let mut c_err = 0usize;
-            let mut total_sz = 0u64;
-            let mut total_dl = 0u64;
-            let mut total_ul = 0u64;
-            let mut trackers = BTreeSet::<String>::new();
-            let mut cats = BTreeSet::<String>::new();
-            for t in all {
-                total_sz = total_sz.saturating_add(t.total_bytes);
-                total_dl = total_dl.saturating_add(t.dl);
-                total_ul = total_ul.saturating_add(t.ul);
-                if t.dl > 0 || t.ul > 0 {
-                    c_active += 1;
-                }
-                match transfer_bucket(&t.state, &t.client_state) {
-                    TransferBucket::Downloading => c_dl += 1,
-                    TransferBucket::StalledDl => {
-                        c_dl += 1;
-                        c_stalled += 1;
-                    }
-                    TransferBucket::Seeding => c_seed += 1,
-                    TransferBucket::Paused => c_paused += 1,
-                    TransferBucket::Error => c_err += 1,
-                    TransferBucket::Checking | TransferBucket::Queued => {}
-                }
-                if !t.tracker.is_empty() {
-                    trackers.insert(t.tracker.clone());
-                }
-                if !t.category.is_empty() {
-                    cats.insert(t.category.clone());
-                }
-            }
-            (
-                all.len(),
-                c_active,
-                c_dl,
-                c_seed,
-                c_stalled,
-                c_paused,
-                c_err,
-                total_sz,
-                total_dl,
-                total_ul,
-                trackers,
-                cats,
-            )
-        });
-        let chip_bar = chip_filter_bar(
-            vec![
-                ("all", "All", all_len),
-                ("active", "Active", c_active),
-                ("downloading", "Downloading", c_dl),
-                ("seeding", "Seeding", c_seed),
-                ("stalled_dl", "Stalled DL", c_stalled),
-                ("paused", "Paused", c_paused),
-                ("error", "Error", c_err),
-            ],
-            state_filter,
-            Some(scroll_top),
-        );
-        let tracker_opts = all_set_opts("All Trackers", trackers.into_iter().collect());
-        let cat_opts = all_set_opts("All Categories", cats.into_iter().collect());
-        hk::div_role(
-            "transfers-summary-bar",
-            "",
-            "region",
-            "Fleet Summary and Filters",
-            vec![
-                chip_bar,
-                k::div(
-                    "toolbar-group",
-                    vec![
-                        filter_select(
-                            "Filter by tracker",
-                            tracker_filter,
-                            scroll_top,
-                            Box::new(move || tracker_opts.clone()),
-                        ),
-                        filter_select(
-                            "Filter by category",
-                            category_filter,
-                            scroll_top,
-                            Box::new(move || cat_opts.clone()),
-                        ),
-                        hk::span_ex(
-                            "badge mono",
-                            "",
-                            "Fleet total size & live transfer speed".to_string(),
-                            crate::api::sbuf!(
-                                fmt_bytes(total_sz),
-                                " · ↓ ",
-                                fmt_speed(total_dl),
-                                " · ↑ ",
-                                fmt_speed(total_ul)
-                            ),
-                        ),
-                    ],
-                ),
-            ],
-        )
-    }));
+    let fleet_summary = d::show_if(move || populated.get(), move || {
+        d::dyn_v(move || {
+            let (size, dl, ul) = transfers.with(|rows| {
+                rows.iter().fold((0u64, 0u64, 0u64), |(size, dl, ul), t| {
+                    (size.saturating_add(t.total_bytes), dl.saturating_add(t.dl), ul.saturating_add(t.ul))
+                })
+            });
+            d::el("queue-totals", vec![
+                d::span_t("queue-count", crate::api::sbuf!(
+                    filtered_rows.with(Vec::len), " of ", transfers.with(Vec::len), " shown"
+                )),
+                d::span_t("", crate::api::sbuf!(fmt_bytes(size), " total")),
+                d::span_t("queue-down", crate::api::sbuf!("↓ ", fmt_speed(dl))),
+                d::span_t("queue-up", crate::api::sbuf!("↑ ", fmt_speed(ul))),
+            ])
+        })
+    });
+    let sidebar = d::show_if(
+        move || populated.get() && layout.filters().get(),
+        move || filters.sidebar(transfers, scroll_top),
+    );
 
     // Discard disappeared targets. Hide batch commands while filters obscure any selection.
     k::effect(Box::new(move || {
@@ -3817,22 +3231,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                 vec![d::btn("btn primary", "Clear filters", clear_filters)],
             )
         } else {
-            render_transfers_table(
-                app,
-                feed,
-                filtered_rows,
-                row_by_key,
-                vwin,
-                scroll_top,
-                sort_col,
-                sort_asc,
-                selection,
-                focused_key,
-                inspected_hash,
-                inspect_data,
-                inspect_diag,
-                inspect_tab,
-            )
+            queue.table(vwin)
         }
     }));
 
@@ -3859,10 +3258,12 @@ fn transfers_workspace(app: AppState) -> AnyView {
             heading,
             client_warning,
             toolbar,
-            fleet_summary,
             review_selection,
             batch_bar,
-            table_section,
+            d::el("queue-workspace", vec![
+                sidebar,
+                d::el("queue-main", vec![table_section, queue.details(), fleet_summary]),
+            ]),
             inspector_drawer,
             render_qbit_cats_drawer(app, qbit_categories),
             render_qbit_fleet_drawer(app),
@@ -8070,32 +7471,9 @@ mod tests {
             transfer_bucket("seeding", "stalledUP"),
             TransferBucket::Seeding
         ));
-        let row = TransferRow {
-            key: "client\0h1".into(),
-            hash: "h1".into(),
-            name: "Item".into(),
-            tracker: "t.org".into(),
-            state: "downloading".into(),
-            client_state: "stalledDL".into(),
-            tracker_status: String::new(),
-            backend: "qbittorrent".into(),
-            instance_id: String::new(),
-            category: String::new(),
-            tags: vec![],
-            monarr_verified: None,
-            is_private: true,
-            pct: 50.0,
-            dl: 0,
-            ul: 0,
-            total_bytes: 100,
-            downloaded_bytes: 50,
-            uploaded_bytes: 0,
-            ratio: 0.0,
-            seed_secs: 0,
-            eta_secs: 0,
-            added_at: String::new(),
-            last_activity_at: String::new(),
-        };
+        let row = TransferRow::from_value(&json!({
+            "state": "downloading", "client_state": "stalledDL", "progress": 0.5
+        }));
         assert!(transfer_matches_state(&row, "downloading"));
         assert!(transfer_matches_state(&row, "stalled_dl"));
         assert!(!transfer_matches_state(&row, "active"));

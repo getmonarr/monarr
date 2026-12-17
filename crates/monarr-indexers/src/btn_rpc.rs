@@ -956,6 +956,8 @@ pub struct BtnJsonRpcClient {
     api_key: SecretString,
     http: Client,
     next_id: Arc<AtomicU64>,
+    // Bound to this client's credentials. An IP refusal prevents a fresh userInfo lookup.
+    profile_id: Arc<AtomicU64>,
     cache_ttl: Duration,
     cache: Arc<RwLock<HashMap<String, (Instant, serde_json::Value)>>>,
     intel_cache: Arc<RwLock<Option<(Instant, BtnIntelSnapshot)>>>,
@@ -998,6 +1000,7 @@ impl BtnJsonRpcClient {
             api_key,
             http,
             next_id: Arc::new(AtomicU64::new(1)),
+            profile_id: Arc::new(AtomicU64::new(0)),
             cache_ttl: Duration::from_secs(BTN_DEFAULT_TTL_SECS),
             cache: Arc::new(RwLock::new(HashMap::new())),
             intel_cache: Arc::new(RwLock::new(None)),
@@ -1022,6 +1025,16 @@ impl BtnJsonRpcClient {
 
     pub fn budget(&self) -> &Arc<PersistentHourlyQuotaBudget> {
         &self.budget
+    }
+
+    pub(crate) fn profile_id(&self) -> Option<u64> {
+        std::num::NonZeroU64::new(self.profile_id.load(Ordering::Relaxed)).map(|id| id.get())
+    }
+
+    fn remember_profile(&self, info: &BtnUserInfo) {
+        if let Some(id) = info.user_id.filter(|&id| id > 0) {
+            self.profile_id.store(id, Ordering::Relaxed);
+        }
     }
 
     pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
@@ -1275,10 +1288,13 @@ impl BtnJsonRpcClient {
 
     pub async fn user_info_with_intent(&self, intent: IndexerSearchIntent) -> Result<BtnUserInfo> {
         let raw = self.call_raw("userInfo", Vec::new(), intent).await?;
-        serde_json::from_value::<BtnUserInfo>(raw).map_err(|e| MonarrError::Indexer {
-            indexer: self.indexer_id.clone(),
-            message: format!("failed to decode BTN userInfo payload: {e}"),
-        })
+        let info =
+            serde_json::from_value::<BtnUserInfo>(raw).map_err(|e| MonarrError::Indexer {
+                indexer: self.indexer_id.clone(),
+                message: format!("failed to decode BTN userInfo payload: {e}"),
+            })?;
+        self.remember_profile(&info);
+        Ok(info)
     }
 
     pub async fn get_user_snatchlist(
@@ -1886,6 +1902,7 @@ impl IndexerClient for BtnJsonRpcClient {
         let info: BtnUserInfo = self
             .call_typed("userInfo", Vec::new(), IndexerSearchIntent::Interactive)
             .await?;
+        self.remember_profile(&info);
         if info.user_id.is_none() && info.username.is_empty() && info.class.is_empty() {
             return Err(MonarrError::Indexer {
                 indexer: self.indexer_id.clone(),

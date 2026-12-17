@@ -12,21 +12,29 @@ fn provider_id(value: &Value) -> Option<u64> {
         .filter(|n| *n > 0)
 }
 
-fn prefixed_tmdb(value: Option<&str>) -> Option<u64> {
+fn prefixed_id(value: Option<&str>, prefix: &str) -> Option<u64> {
     value?
-        .strip_prefix("tmdb:")?
+        .strip_prefix(prefix)?
         .trim_start_matches('/')
         .parse()
         .ok()
         .filter(|&n| n > 0)
 }
 
-fn key(kind: MediaKind, tmdb: Option<u64>, tvdb: Option<u64>, fallback: &str) -> String {
+fn key(
+    kind: MediaKind,
+    tmdb: Option<u64>,
+    tvdb: Option<u64>,
+    tvmaze: Option<u64>,
+    fallback: &str,
+) -> String {
     let family = kind.as_str();
     if let Some(n) = tmdb {
         format!("{family}:tmdb:{n}")
     } else if let Some(n) = tvdb {
         format!("{family}:tvdb:{n}")
+    } else if let Some(n) = tvmaze {
+        format!("{family}:tvmaze:{n}")
     } else {
         format!("{family}:local:{fallback}")
     }
@@ -71,6 +79,7 @@ pub(super) async fn snapshot(rt: &MonarrRuntime) -> Result<Value> {
                 let scheme = match external_id.scheme.as_str() {
                     "tmdb" => "tmdb",
                     "tvdb" => "tvdb",
+                    "tvmaze" => "tvmaze",
                     _ => continue,
                 };
                 ids.insert((external_id.catalog_item_id, scheme), n);
@@ -97,11 +106,15 @@ pub(super) async fn snapshot(rt: &MonarrRuntime) -> Result<Value> {
     {
         let tmdb = provider_id(&c.metadata_json["tmdb_id"])
             .or_else(|| provider_id(&c.metadata_json["tmdbId"]))
-            .or_else(|| prefixed_tmdb(c.external_id.as_deref()))
+            .or_else(|| prefixed_id(c.external_id.as_deref(), "tmdb:"))
             .or_else(|| ids.get(&(c.id.clone(), "tmdb")).copied());
         let tvdb = provider_id(&c.metadata_json["tvdb_id"])
+            .or_else(|| prefixed_id(c.external_id.as_deref(), "tvdb:"))
             .or_else(|| ids.get(&(c.id.clone(), "tvdb")).copied());
-        let k = key(c.kind, tmdb, tvdb, &c.id);
+        let tvmaze = provider_id(&c.metadata_json["tvmaze_id"])
+            .or_else(|| prefixed_id(c.external_id.as_deref(), "tvmaze:"))
+            .or_else(|| ids.get(&(c.id.clone(), "tvmaze")).copied());
+        let k = key(c.kind, tmdb, tvdb, tvmaze, &c.id);
         links.insert((c.kind, c.id.as_str()), k.clone());
         if let Some(id) = tvdb {
             tvdb_keys.insert((c.kind, id), k.clone());
@@ -137,14 +150,15 @@ pub(super) async fn snapshot(rt: &MonarrRuntime) -> Result<Value> {
         rows.insert(
             k,
             json!({"kind":c.kind.as_str(), "title":c.title, "year":c.year,
-            "tmdb_id":tmdb, "tvdb_id":tvdb, "catalog_item_id":c.id, "source":source(c), "stage":stage,
+            "tmdb_id":tmdb, "tvdb_id":tvdb, "tvmaze_id":tvmaze,
+            "catalog_item_id":c.id, "source":source(c), "stage":stage,
             "monarr_status":status, "date":date, "visible":visible, "in_library":true,
             "available_on_plex":plex, "queued_hd":!partial, "queued_4k":false}),
         );
     }
     for &(kind, tmdb) in index.plex_by_tmdb.keys() {
         if matches!(kind, MediaKind::Movie | MediaKind::Tv) {
-            rows.entry(key(kind, Some(tmdb), None, ""))
+            rows.entry(key(kind, Some(tmdb), None, None, ""))
                 .or_insert_with(|| {
                     json!({
                         "kind":kind.as_str(), "tmdb_id":tmdb, "visible":false, "stage":"Available",
@@ -167,15 +181,16 @@ pub(super) async fn snapshot(rt: &MonarrRuntime) -> Result<Value> {
         let tmdb = r
             .tmdb_id
             .filter(|&id| id > 0)
-            .or_else(|| prefixed_tmdb(r.external_id.as_deref()));
+            .or_else(|| prefixed_id(r.external_id.as_deref(), "tmdb:"));
         let tvdb = r.tvdb_id.filter(|&id| id > 0);
+        let tvmaze = prefixed_id(r.external_id.as_deref(), "tvmaze:");
         let k = r
             .catalog_item_id
             .as_deref()
             .and_then(|id| links.get(&(r.kind, id)))
             .or_else(|| tvdb.and_then(|id| tvdb_keys.get(&(r.kind, id))))
             .cloned()
-            .unwrap_or_else(|| key(r.kind, tmdb, tvdb, &r.id));
+            .unwrap_or_else(|| key(r.kind, tmdb, tvdb, tvmaze, &r.id));
         let row = rows.entry(k).or_insert_with(|| {
             json!({
                 "kind":r.kind.as_str(), "tmdb_id":tmdb, "tvdb_id":tvdb, "source":"Request",
@@ -190,6 +205,9 @@ pub(super) async fn snapshot(rt: &MonarrRuntime) -> Result<Value> {
         }
         if row["tmdb_id"].is_null() {
             row["tmdb_id"] = json!(tmdb);
+        }
+        if row["tvmaze_id"].is_null() && tvmaze.is_some() {
+            row["tvmaze_id"] = json!(tvmaze);
         }
         row["visible"] = json!(true);
         row["has_request"] = json!(true);
@@ -227,14 +245,19 @@ mod tests {
     #[test]
     fn keys_respect_kind_and_provider() {
         assert_ne!(
-            key(MediaKind::Movie, Some(4), None, ""),
-            key(MediaKind::Tv, Some(4), None, "")
+            key(MediaKind::Movie, Some(4), None, None, ""),
+            key(MediaKind::Tv, Some(4), None, None, "")
         );
         assert_ne!(
-            key(MediaKind::Tv, Some(4), None, ""),
-            key(MediaKind::Tv, None, Some(4), "")
+            key(MediaKind::Tv, Some(4), None, None, ""),
+            key(MediaKind::Tv, None, Some(4), None, "")
         );
-        assert_eq!(prefixed_tmdb(Some("tmdb:42")), Some(42));
-        assert_eq!(prefixed_tmdb(Some("42")), None);
+        assert_ne!(
+            key(MediaKind::Tv, None, Some(4), None, ""),
+            key(MediaKind::Tv, None, None, Some(4), "")
+        );
+        assert_eq!(prefixed_id(Some("tmdb:42"), "tmdb:"), Some(42));
+        assert_eq!(prefixed_id(Some("42"), "tmdb:"), None);
+        assert_eq!(prefixed_id(Some("tvmaze:42"), "tvmaze:"), Some(42));
     }
 }

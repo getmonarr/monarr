@@ -1,3 +1,5 @@
+pub(crate) mod services;
+
 use crate::api::{
     api_get, api_post, arr_field, b_field, clear_token, fetch_qbit_instances, fetch_qbit_ip_audit,
     fmt_fixed2, fmt_speed, globe_disconnect, i_field, qbit_freshness_visual, qbit_vpn_visual,
@@ -633,6 +635,7 @@ fn display_popover_view(app: AppState) -> AnyView {
                     privacy_btns,
                 ],
             ),
+            crate::views::overview::pin_action(app),
         ],
     )
 }
@@ -643,19 +646,16 @@ fn modules_popover_view(app: AppState) -> AnyView {
     popover_shell(
         app.modules_popover_open,
         "popover-card modules-popover",
-        "Module Status",
+        "Service status",
         vec![
             dom::el(
                 "row",
                 vec![
-                    dom::strong_t("Runtime Modules".to_string()),
+                    dom::strong_t("Service status".to_string()),
                     dom::el(
                         "flex",
                         vec![
                             dom::btn("btn xs", "Refresh", move || crate::views::settings_setup::refresh_modules(app)),
-                            dom::btn("btn xs primary", "Manage", move || {
-                                app.navigate(Route::Settings(SettingsTab::Setup));
-                            }),
                             dom::btn("btn xs", "Close", move || {
                                 app.modules_popover_open.set(false);
                             }),
@@ -663,6 +663,8 @@ fn modules_popover_view(app: AppState) -> AnyView {
                     ),
                 ],
             ),
+            services::details(app),
+            dom::strong_t("Runtime modules".into()),
             dom::div_t("field-hint", "Changes affect this running server. Startup settings stay unchanged.".into()),
             dom::el("module-list", vec![dom::dyn_v(move || {
                 let mut rows = Vec::new();
@@ -1326,7 +1328,6 @@ pub fn admin_shell(children: AnyView) -> AnyView {
 
     let status_summary = move || {
         let st = app.status.get();
-        let (running, compiled, unhealthy, _uncompiled) = app.module_counts();
         let dl = app
             .dl_rate_bps
             .get()
@@ -1344,7 +1345,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                 "read_only",
             ],
         );
-        (running, compiled, unhealthy, dl, ul, read_only)
+        (dl, ul, read_only)
     };
 
     view! {
@@ -1470,12 +1471,14 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                 </div>
 
                 <div class="topbar-right">
-                    <button class="btn sm status-toggle" type="button" aria-expanded="false" aria-controls="runtime-tools">"Status ▾"</button>
+                    <button class="btn sm status-toggle" type="button" aria-expanded="false" aria-controls="runtime-tools"
+                        title="Transfer controls" aria-label="Transfer controls">
+                        {dom::icon(IconKind::Pipeline, 16)}
+                        <span>"Transfers ▾"</span>
+                    </button>
                     <div class="topbar-tools" id="runtime-tools">
                     {move || {
-                        let (running, compiled, unhealthy, dl, ul, read_only) = status_summary();
-                        let mod_btn_cls = if unhealthy > 0 { "btn sm warning" } else { "btn sm" };
-                        let mod_btn_title = crate::api::sbuf!("Runtime Modules: ", running, " running / ", compiled, " compiled (", unhealthy, " unhealthy)");
+                        let (dl, ul, read_only) = status_summary();
                         let routing_val = routing_info.get();
                         let default_be = s_field(&routing_val, &["default_backend"]).to_string();
                         let speed_title = if default_be.is_empty() {
@@ -1636,22 +1639,10 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                                     })
                                     .unwrap_or_else(dom::empty)
                             }))}
-                            <button
-                                class=mod_btn_cls
-                                aria-expanded=move || app.modules_popover_open.get().to_string()
-                                type="button"
-                                on:click=move |_| {
-                                    app.speed_popover_open.set(false);
-                                    app.display_popover_open.set(false);
-                                    app.modules_popover_open.update(|v| *v = !*v);
-                                }
-                                title=mod_btn_title
-                            >
-                                {crate::api::sbuf!("Modules (", running, "/", compiled, ")")}
-                            </button>
                         }
                     }}
                     </div>
+                    {services::button(app)}
                     {dom::show_if(
                         move || app.incognito.get(),
                         move || {

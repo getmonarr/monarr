@@ -1,3 +1,8 @@
+mod layout;
+mod widgets;
+
+use layout::Widget;
+pub(crate) use widgets::pin_action;
 use crate::api::{
     arr_field, b_field, fmt_speed, format_event_summary, get_stored, i_field,
     s_field, set_stored, spawn_req_res,
@@ -7,6 +12,7 @@ use crate::components::icons::IconKind;
 use crate::components::modals::ui_kit::effect;
 use crate::components::modals::{incident_has_pr, is_reviewable_pr};
 use crate::json_lite::{json, Value};
+use crate::shell::services::{Indexers, Reports};
 use crate::state::{AppState, LibraryTab, OpsTab, PipelineTab, Route, SettingsTab};
 use leptos::prelude::*;
 
@@ -28,7 +34,7 @@ fn summary_item(
     action: AnyView,
 ) -> AnyView {
     el(
-        "overview-stat",
+        "card overview-stat",
         vec![
             el("overview-label", vec![icon(icon_kind, 18), text(label)]),
             strong_cls("overview-value", value),
@@ -49,14 +55,6 @@ fn open_incident(inc: &Value) -> bool {
     )
 }
 
-#[derive(Clone, Copy, Default)]
-struct Activity {
-    library: Option<(u64, u64, u64)>,
-    transfers: Option<(u64, u64, u64, u64)>,
-    guardian: Option<(i64, i64, i64, i64, i64)>,
-    indexers: Option<(usize, usize)>,
-}
-
 #[inline(never)]
 fn load(path: &'static str, done: Box<dyn FnOnce(Option<Value>)>) {
     spawn_req_res(
@@ -73,30 +71,14 @@ pub fn overview_view() -> AnyView {
     let transition_status = sig_null();
     let tx_banner_dismissed =
         RwSignal::new(get_stored("monarr_tx_banner_dismissed").as_deref() == Some("true"));
-    let plex_sessions = RwSignal::new(None::<Vec<Value>>);
     let incidents = RwSignal::new(None::<Vec<Value>>);
-    let activity = RwSignal::new(Activity::default());
+    let dashboard = widgets::Dashboard::new();
+    let transfers = RwSignal::new(None);
+    let reports = expect_context::<RwSignal<Reports>>();
     let readiness = sig_null();
     let attention = sig_null();
     let queue_read = RwSignal::new(0u64);
     let queue_time = sig_str("");
-    let resume = sig_null();
-    let resume_read = RwSignal::new(0u64);
-
-    effect(Box::new(move || {
-        let _ = app.refresh_tick.get();
-        resume_read.update(|n| *n = n.wrapping_add(1));
-        let epoch = resume_read.get_untracked();
-        if !app.module_active("media-server") {
-            resume.set(Value::Null);
-            return;
-        }
-        load("/media/resume", Box::new(move |res| {
-            if resume_read.try_get_untracked() == Some(epoch) {
-                resume.set(res.unwrap_or_default());
-            }
-        }));
-    }));
 
     effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
@@ -115,19 +97,6 @@ pub fn overview_view() -> AnyView {
                 }));
             }),
         );
-        load(
-            "/api/v1/library?summary=true",
-            Box::new(move |res| {
-                let counts = res.and_then(|v| {
-                    let total = v.get("total")?.as_u64()?;
-                    if total == 0 {
-                        return Some((0, 0, 0));
-                    }
-                    Some((total, v.get("tv")?.as_u64()?, v.get("movies")?.as_u64()?))
-                });
-                let _ = activity.try_update(|a| a.library = counts);
-            }),
-        );
     }));
 
     effect(Box::new(move || {
@@ -137,7 +106,7 @@ pub fn overview_view() -> AnyView {
         if !app.module_active("bt-external") && !app.module_active("usenet") {
             attention.set(Value::Null);
             queue_time.set(String::new());
-            activity.update(|a| a.transfers = None);
+            transfers.set(None);
             return;
         }
         load(
@@ -160,81 +129,11 @@ pub fn overview_view() -> AnyView {
                     queue_time.set(format!("{:02}:{:02}", now.get_hours(), now.get_minutes()));
                 }
                 attention.set(res.unwrap_or(Value::Bool(false)));
-                let _ = activity.try_update(|a| a.transfers = counts);
+                let _ = transfers.try_set(counts);
             }),
         );
     }));
 
-    effect(Box::new(move || {
-        let _tick = app.refresh_tick.get();
-        if !app.module_active("guardian") {
-            activity.update(|a| a.guardian = None);
-            return;
-        }
-        load(
-            "/api/v1/guardian/audit",
-            Box::new(move |res| {
-                let counts = res.and_then(|v| {
-                    if s_field(&v, &["generated_at"]).is_empty()
-                        || v.get("hydration_degraded")?.as_bool()?
-                        || v.get("total_transfers")?.as_u64()? == 0
-                    {
-                        return None;
-                    }
-                    Some((
-                        v.get("protected_hnr_count")?.as_i64()?,
-                        v.get("protected_bonus_count")?.as_i64()?,
-                        v.get("protected_tag_count")?.as_i64()?,
-                        v.get("protected_hardlink_count")?.as_i64()?,
-                        v.get("eligible_prune_count")?.as_i64()?
-                            + v.get("unregistered_count")?.as_i64()?,
-                    ))
-                });
-                let _ = activity.try_update(|a| a.guardian = counts);
-            }),
-        );
-    }));
-
-    effect(Box::new(move || {
-        let _tick = app.refresh_tick.get();
-        if !app.module_active("indexers") {
-            activity.update(|a| a.indexers = None);
-            return;
-        }
-        load(
-            "/api/v1/indexers",
-            Box::new(move |res| {
-                let counts = res.map(|v| {
-                    let items = arr_field(&v, &["indexers", "items"]);
-                    let enabled = items.iter().filter(|i| b_field(i, &["enabled"]));
-                    let issues = enabled
-                        .clone()
-                        .filter(|i| {
-                            !s_field(i, &["circuit_open_until"]).is_empty()
-                                || i_field(i, &["consecutive_failures"]) > 0
-                        })
-                        .count();
-                    (issues, enabled.count())
-                });
-                let _ = activity.try_update(|a| a.indexers = counts);
-            }),
-        );
-    }));
-
-    effect(Box::new(move || {
-        let _tick = app.refresh_tick.get();
-        if !app.module_active("plex") {
-            plex_sessions.set(None);
-            return;
-        }
-        load(
-            "/api/v1/plex/sessions",
-            Box::new(move |res| {
-                let _ = plex_sessions
-                    .try_set(res.map(|v| arr_field(&v, &["sessions", "items"]).to_vec()));
-            }),
-        );
-    }));
 
     let banners = dyn_v(move || {
         let st = app.status.get();
@@ -247,7 +146,7 @@ pub fn overview_view() -> AnyView {
                 "read_only",
             ],
         );
-        let pending_prunes = activity.get().guardian.map_or(0, |s| s.4);
+        let pending_prunes = reports.get().guardian.map_or(0, |audit| audit.pending);
         let pending_prunes = pending_prunes.max(i_field(
             &st,
             &["pending_prune_proposals", "guardian_pending"],
@@ -345,7 +244,7 @@ pub fn overview_view() -> AnyView {
                 ],
             ));
         }
-        if let Some((failures, enabled)) = activity.get().indexers {
+        if let Some(Indexers { issues: failures, enabled }) = reports.get().indexers {
             if failures > 0 {
                 list.push(el(
                     "banner warn",
@@ -434,110 +333,9 @@ pub fn overview_view() -> AnyView {
         el("overview-alerts", list)
     });
 
-    let kpi_strip = dyn_v(move || {
-        let unavailable = || ("—".to_string(), "Data unavailable".to_string());
-        let (titles, library) = activity
-            .get()
-            .library
-            .map_or_else(unavailable, |(n, t, m)| {
-                (
-                    n.to_string(),
-                    crate::api::sbuf!(t, " series · ", m, " movies"),
-                )
-            });
-        let mut stats = vec![summary_item(
-            IconKind::Library, "Library", titles, library,
-            btn("btn ghost", "Browse library", move || open_workspace(app, Route::Library(LibraryTab::All))),
-        )];
-        if app.module_active("bt-external") || app.module_active("usenet") {
-            let (active, transfers) = activity.get().transfers.map_or_else(unavailable, |(n, a, d, u)| (
-                format!("{a} / {n}"),
-                format!("↓ {} · ↑ {}", fmt_speed(d), fmt_speed(u)),
-            ));
-            stats.push(summary_item(
-                IconKind::Pipeline, "Active transfers", active, transfers,
-                btn("btn ghost", "View transfers", move || open_workspace(app, Route::Pipeline(PipelineTab::Transfers))),
-            ));
-        }
-        if app.module_active("plex") {
-            let (playing, users) = plex_sessions.get().map_or_else(unavailable, |sessions| {
-                (sessions.len().to_string(), "Plex sessions".to_string())
-            });
-            stats.push(summary_item(
-                IconKind::Play, "Now playing", playing, users,
-                btn("btn ghost", "Open Plex", move || open_workspace(app, Route::Ops(OpsTab::Plex))),
-            ));
-        }
-        el("card overview-stats", stats)
-    });
-
-    let shelf = dyn_v(move || {
-        let data = resume.get();
-        let mut entries = Vec::new();
-        for row in arr_field(&data, &["Items"]) {
-            let file = s_field(row, &["Id"]).to_string();
-            let name = s_field(row, &["Name"]).to_string();
-            let secs = crate::api::f_field(row, &["PositionSecs"]) as i64;
-            if file.is_empty() || name.is_empty() || secs <= 0 || b_field(row, &["Completed"]) {
-                continue;
-            }
-            let position = crate::api::fmt_duration(secs);
-            entries.push(view! {
-                <button type="button" class="resume-title" data-play="" data-file=file>
-                    {icon(IconKind::Play, 18)}
-                    <span><strong class="sensitive-text">{name}</strong>
-                    <span class="field-hint">{format!("Resume at {position}")}</span></span>
-                </button>
-            }.into_any());
-        }
-        if entries.is_empty() { return empty(); }
-        section("home-shelf", vec![
-            h3_t("card-title", "Continue watching".into()),
-            el("resume-grid", entries),
-        ])
-    });
-
+    // Keep the readiness probe alive for the write restrictions banner even
+    // when the user removes every optional widget.
     let readiness_card = super::readiness::panel(app, false, readiness);
-
-    let plex_card = dyn_v(move || {
-        let sessions = plex_sessions.get().unwrap_or_default();
-        if sessions.is_empty() {
-            return empty();
-        }
-        let items: Vec<AnyView> = sessions
-            .into_iter()
-            .map(|s| {
-                let title = s_field(&s, &["title", "grandparent_title"]).to_string();
-                let user = s_field(&s, &["user", "username"]).to_string();
-                let state = s_field(&s, &["state", "player_state"]).to_string();
-                el(
-                    "subbox mw-220",
-                    vec![
-                        div_t("sensitive-text fw-600", title),
-                        div_t(
-                            "field-hint sensitive-text",
-                            crate::api::sbuf!(user, " · ", state),
-                        ),
-                    ],
-                )
-            })
-            .collect();
-        el(
-            "card",
-            vec![
-                el(
-                    "card-head",
-                    vec![
-                        div_t("card-title", "Now Playing on Plex".to_string()),
-                        btn("btn sm", "Plex Details", move || {
-                            app.navigate(Route::Ops(OpsTab::Plex))
-                        }),
-                    ],
-                ),
-                el("portal-rail-row", items),
-            ],
-        )
-    });
 
     let incident_rows = dyn_v(move || {
         let list = incidents.get().unwrap_or_default();
@@ -615,86 +413,13 @@ pub fn overview_view() -> AnyView {
         el("stack", rows)
     });
 
-    let health = dyn_v(move || {
-        let (running, _, degraded, _) = app.module_counts();
-        let modules = if app.modules.get().is_empty() {
-            "Status unavailable".to_string()
-        } else {
-            crate::api::sbuf!(running, " running · ", degraded, " degraded or failed")
-        };
-        let guardian = if !app.module_active("guardian") {
-            if app.modules.get().is_empty() {
-                "Status unavailable"
-            } else {
-                app.module_status("guardian").label()
-            }
-            .to_string()
-        } else {
-            activity.get().guardian.map_or_else(
-                || "No complete transfer audit".to_string(),
-                |(h, b, t, l, _)| {
-                    crate::api::sbuf!(
-                        h + b + t + l,
-                        " protected · ",
-                        h,
-                        " HnR · ",
-                        b,
-                        " bonus · ",
-                        t,
-                        " tag · ",
-                        l,
-                        " hardlink"
-                    )
-                },
-            )
-        };
-        let indexers = if !app.module_active("indexers") {
-            if app.modules.get().is_empty() {
-                "Status unavailable"
-            } else {
-                app.module_status("indexers").label()
-            }
-            .to_string()
-        } else {
-            activity.get().indexers.map_or_else(
-                || "Report unavailable".to_string(),
-                |(n, t)| crate::api::sbuf!(t, " enabled · ", n, " reporting issues"),
-            )
-        };
-        el(
-            "overview-health",
-            vec![
-                subbox_row(
-                    strong_t("Modules".into()),
-                    modules,
-                    btn("btn sm", "Open setup", move || {
-                        app.navigate(Route::Settings(SettingsTab::Setup))
-                    }),
-                ),
-                subbox_row(
-                    strong_t("Indexer access".into()),
-                    indexers,
-                    btn("btn sm", "Indexers", move || {
-                        app.navigate(Route::Settings(SettingsTab::Indexers))
-                    }),
-                ),
-                subbox_row(
-                    strong_t("Seeding protection".into()),
-                    guardian,
-                    btn("btn sm", "Guardian", move || {
-                        app.navigate(Route::Ops(OpsTab::Guardian))
-                    }),
-                ),
-            ],
-        )
-    });
-
     el(
         "page-wrap overview-page",
         vec![
             el("workspace-heading", vec![
                 h2_cls("workspace-title", vec![text("Media overview")]),
                 el("flex wrap", vec![
+                    dashboard.customize(),
                     btn_icon("btn", IconKind::Schedule, 16, "Calendar", move || {
                         open_workspace(app, Route::Library(LibraryTab::Schedule))
                     }),
@@ -704,16 +429,174 @@ pub fn overview_view() -> AnyView {
                 ]),
             ]),
             el("overview-attention", vec![banners, incident_rows]),
-            shelf,
-            kpi_strip,
-            plex_card,
-            super::schedule::overview_calendar(app),
+            dashboard.editor(app),
+            dashboard.grid(move |widget| match widget {
+                Widget::Resume => continue_watching(app),
+                Widget::Library => library_card(app),
+                Widget::Transfers => dyn_v(move || {
+                    if !app.module_active("bt-external") && !app.module_active("usenet") {
+                        return empty();
+                    }
+                    let (active, detail) = transfers.get().map_or_else(unavailable, |(n, a, d, u)| (
+                        format!("{a} / {n}"),
+                        format!("↓ {} · ↑ {}", fmt_speed(d), fmt_speed(u)),
+                    ));
+                    summary_item(
+                        IconKind::Pipeline, widget.label(), active, detail,
+                        btn("btn ghost", "View transfers", move || open_workspace(app, Route::Pipeline(PipelineTab::Transfers))),
+                    )
+                }),
+                Widget::Playing => now_playing(app),
+                Widget::Calendar => super::schedule::overview_calendar(app),
+                Widget::Find => find_and_add(app),
+                Widget::Services => el("card", vec![
+                    h3_t("card-title", widget.label().into()),
+                    crate::shell::services::details(app),
+                ]),
+                Widget::Events => event_viewer(app),
+            }),
             el("overview-tools", vec![
-                disclosure("Service status", health),
                 disclosure("System health and migration checks", readiness_card),
             ]),
         ],
     )
+}
+
+fn unavailable() -> (String, String) {
+    ("—".into(), "Data unavailable".into())
+}
+
+fn library_card(app: AppState) -> AnyView {
+    let library = RwSignal::new(None);
+    effect(Box::new(move || {
+        let _ = app.refresh_tick.get();
+        load(
+            "/api/v1/library?summary=true",
+            Box::new(move |res| {
+                let counts = res.and_then(|v| {
+                    let total = v.get("total")?.as_u64()?;
+                    if total == 0 {
+                        return Some((0, 0, 0));
+                    }
+                    Some((total, v.get("tv")?.as_u64()?, v.get("movies")?.as_u64()?))
+                });
+                let _ = library.try_set(counts);
+            }),
+        );
+    }));
+    dyn_v(move || {
+        let (titles, detail) = library.get().map_or_else(unavailable, |(n, t, m)| {
+            (n.to_string(), crate::api::sbuf!(t, " series · ", m, " movies"))
+        });
+        summary_item(
+            IconKind::Library, Widget::Library.label(), titles, detail,
+            btn("btn ghost", "Browse library", move || open_workspace(app, Route::Library(LibraryTab::All))),
+        )
+    })
+}
+
+fn continue_watching(app: AppState) -> AnyView {
+    let resume = sig_null();
+    let resume_read = RwSignal::new(0u64);
+
+    effect(Box::new(move || {
+        let _ = app.refresh_tick.get();
+        resume_read.update(|n| *n = n.wrapping_add(1));
+        let epoch = resume_read.get_untracked();
+        if !app.module_active("media-server") {
+            resume.set(Value::Null);
+            return;
+        }
+        load("/media/resume", Box::new(move |res| {
+            if resume_read.try_get_untracked() == Some(epoch) {
+                resume.set(res.unwrap_or_default());
+            }
+        }));
+    }));
+    dyn_v(move || {
+        let data = resume.get();
+        let mut entries = Vec::new();
+        for row in arr_field(&data, &["Items"]) {
+            let file = s_field(row, &["Id"]).to_string();
+            let name = s_field(row, &["Name"]).to_string();
+            let secs = crate::api::f_field(row, &["PositionSecs"]) as i64;
+            if file.is_empty() || name.is_empty() || secs <= 0 || b_field(row, &["Completed"]) {
+                continue;
+            }
+            let position = crate::api::fmt_duration(secs);
+            entries.push(view! {
+                <button type="button" class="resume-title" data-play="" data-file=file>
+                    {icon(IconKind::Play, 18)}
+                    <span><strong class="sensitive-text">{name}</strong>
+                    <span class="field-hint">{format!("Resume at {position}")}</span></span>
+                </button>
+            }.into_any());
+        }
+        if entries.is_empty() { return empty(); }
+        section("home-shelf", vec![
+            h3_t("card-title", "Continue watching".into()),
+            el("resume-grid", entries),
+        ])
+    })
+}
+
+fn now_playing(app: AppState) -> AnyView {
+    let plex_sessions = RwSignal::new(None::<Vec<Value>>);
+    effect(Box::new(move || {
+        let _tick = app.refresh_tick.get();
+        if !app.module_active("plex") {
+            plex_sessions.set(None);
+            return;
+        }
+        load(
+            "/api/v1/plex/sessions",
+            Box::new(move |res| {
+                let _ = plex_sessions
+                    .try_set(res.map(|v| arr_field(&v, &["sessions", "items"]).to_vec()));
+            }),
+        );
+    }));
+    dyn_v(move || {
+        if !app.module_active("plex") {
+            return empty();
+        }
+        let sessions = plex_sessions.get();
+        let (playing, detail) = sessions.as_ref().map_or_else(unavailable, |s| {
+            (s.len().to_string(), "Plex sessions".to_string())
+        });
+        let summary = summary_item(
+            IconKind::Play, Widget::Playing.label(), playing, detail,
+            btn("btn ghost", "Open Plex", move || open_workspace(app, Route::Ops(OpsTab::Plex))),
+        );
+        let mut cards = vec![summary];
+        for session in sessions.unwrap_or_default() {
+            let title = s_field(&session, &["title", "grandparent_title"]);
+            let user = s_field(&session, &["user", "username"]);
+            let state = s_field(&session, &["state", "player_state"]);
+            cards.push(el("subbox sensitive-text", vec![
+                div_t("fw-600", title.into()),
+                div_t("field-hint", format!("{user} · {state}")),
+            ]));
+        }
+        el("stack", cards)
+    })
+}
+
+fn find_and_add(app: AppState) -> AnyView {
+    let query = sig_str("");
+    view! {
+        <form class="card" on:submit=move |ev| {
+            ev.prevent_default();
+            app.open_find_add(query.get_untracked().trim());
+        }>
+            <h3 class="card-title">{Widget::Find.label()}</h3>
+            <div class="flex wrap">
+                <input type="search" class="f-1 sensitive-text" aria-label="Search for a title"
+                    placeholder="Search for a title" on:input=move |ev| query.set(event_target_value(&ev)) />
+                <button type="submit" class="btn primary">{icon(IconKind::Search, 16)} "Search"</button>
+            </div>
+        </form>
+    }.into_any()
 }
 
 pub(super) fn event_viewer(app: AppState) -> AnyView {

@@ -1,5 +1,6 @@
 //! Shared membership is projected on every read, outside the metadata caches.
 use super::*;
+use monarr_core::ExternalIdScheme;
 use std::collections::{HashMap, HashSet};
 
 pub(super) async fn list(
@@ -99,7 +100,7 @@ pub(super) fn clear(row: &mut Value, status: &str) {
 }
 
 pub(super) struct Index<'a> {
-    providers: HashMap<(MediaKind, bool, u64), &'a Value>,
+    providers: HashMap<(MediaKind, ExternalIdScheme, u64), &'a Value>,
     catalog: HashSet<(MediaKind, &'a str)>,
 }
 
@@ -110,10 +111,13 @@ impl<'a> Index<'a> {
         for row in snapshot["items"].as_array().into_iter().flatten() {
             let Some(k) = kind(row, "") else { continue };
             if let Some(id) = tmdb(row) {
-                map.insert((k, true, id), row);
+                map.insert((k, ExternalIdScheme::Tmdb, id), row);
             }
             if let Some(id) = tvdb(row) {
-                map.insert((k, false, id), row);
+                map.insert((k, ExternalIdScheme::Tvdb, id), row);
+            }
+            if let Some(id) = num(&row["tvmaze_id"]) {
+                map.insert((k, ExternalIdScheme::TvMaze, id), row);
             }
             if let Some(id) = row["catalog_item_id"].as_str() {
                 catalog.insert((k, id));
@@ -126,15 +130,20 @@ impl<'a> Index<'a> {
     }
 
     fn matched(&self, row: &Value, k: MediaKind, id: Option<u64>) -> Option<&Value> {
-        id.and_then(|n| self.providers.get(&(k, true, n)).copied())
-            .or_else(|| {
-                let by_tvdb = self.providers.get(&(k, false, tvdb(row)?))?;
-                // A reused or stale secondary ID cannot supersede a conflicting TMDB ID.
-                if matches!((id,tmdb(by_tvdb)), (Some(a),Some(b)) if a != b) {
-                    return None;
-                }
-                Some(*by_tvdb)
-            })
+        let lookup = |scheme, n: Option<u64>| self.providers.get(&(k, scheme, n?)).copied();
+        if let Some(found) = lookup(ExternalIdScheme::Tmdb, id) {
+            return Some(found);
+        }
+        let tvdb_id = tvdb(row);
+        let found = lookup(ExternalIdScheme::Tvdb, tvdb_id)
+            .or_else(|| lookup(ExternalIdScheme::TvMaze, num(&row["tvmaze_id"])))?;
+        // A reused or stale secondary ID cannot supersede a conflicting primary ID.
+        if matches!((id, tmdb(found)), (Some(a), Some(b)) if a != b)
+            || matches!((tvdb_id, tvdb(found)), (Some(a), Some(b)) if a != b)
+        {
+            return None;
+        }
+        Some(found)
     }
 
     pub(super) fn enrich(&self, row: &mut Value, fallback: &str) {
@@ -467,8 +476,14 @@ mod tests {
             {"kind":"movie","tmdb_id":7,"visible":false},
             {"kind":"tv","tmdb_id":8,"tvdb_id":100},
             {"kind":"tv","tvdb_id":101},
+            {"kind":"tv","tvmaze_id":7,"monarr_status":"pending","queued_hd":true},
         ]});
         let index = Index::new(&snapshot);
+        let mut maze = json!({"kind":"tv","tvmaze_id":7});
+        index.enrich(&mut maze, "tv");
+        assert_eq!(maze["monarr_status"], "pending");
+        assert_eq!(maze["queued_hd"], true);
+        assert!(maze["tmdb_id"].is_null());
         let mut local = json!({"movies":[{"external_id":"tmdb://7"},{"id":7,"title":"Different local record"}],
             "new_tv":[{"tvdbId":101},{"tmdb_id":9,"tvdb_id":100}],
             "returning_tv":[{"external_ids":{"tvdb_id":100}}]});

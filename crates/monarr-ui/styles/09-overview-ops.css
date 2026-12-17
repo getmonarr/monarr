@@ -1,12 +1,7 @@
 /* Overview brings activity, decisions and the schedule into one reading order. */
-.overview-stats, .guard-guide {
+.guard-guide {
   display: grid;
   grid-template-columns: repeat(3,minmax(0,1fr));
-}
-.overview-stats {
-  padding: 0;
-  gap: 0;
-  background: linear-gradient(110deg,var(--bg-active),var(--bg-surface) 54%);
 }
 .overview-stat {
   display: grid;
@@ -15,7 +10,6 @@
   justify-items: start;
   padding: clamp(1rem,2vw,1.55rem);
 }
-.overview-stat + .overview-stat { border-inline-start: 1px solid var(--border); }
 .overview-label, .guard-summary, .guard-off {
   display: flex;
   align-items: center;
@@ -326,13 +320,7 @@
   .overview-columns { grid-template-columns: minmax(0,1fr); }
 }
 @media (max-width: 760px) {
-  .overview-stats, .guard-guide { grid-template-columns: minmax(0,1fr); }
-  .overview-stat { grid-template-columns: minmax(0,1fr) auto; align-items: center; }
-  .overview-stat + .overview-stat { border-inline-start: 0; border-top: 1px solid var(--border); }
-  .overview-stat .overview-label { grid-row: 1; }
-  .overview-stat .overview-value { grid-row: 2; font-size: 1.55rem; }
-  .overview-stat .overview-detail { grid-row: 3; grid-column: 1 / -1; }
-  .overview-stat .btn.ghost { grid-column: 2; grid-row: 1 / 3; margin: 0; }
+  .guard-guide { grid-template-columns: minmax(0,1fr); }
   .overview-columns .subbox { flex-wrap: wrap; }
   .overview-columns .subbox > .f-1 { min-width: min(100%,10rem); }
   .guard-off { flex-direction: column; }
@@ -355,10 +343,68 @@
 /* The weekly overview and full agenda share the same local dates. */
 .overview-calendar, .readiness-report, .calendar-page { min-width: 0; overflow-wrap: anywhere; }
 .readiness-report :is(.overview-detail, .kv-val, .subbox) { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
-.overview-days { display: grid; grid-template-columns: repeat(7,minmax(0,1fr)); gap: clamp(2px,0.5vw,10px); }
-.overview-date { display: grid; align-content: space-between; gap: 4px; padding: 9px 1px; border: 1px solid var(--border); background: var(--bg-elevated); color: var(--ink-2); border-radius: 8px; font-size: .875rem; cursor: pointer; }
-.overview-date[aria-pressed=true], .overview-date:focus-visible { color: var(--accent-fg); border-color: var(--accent); outline: 1px solid var(--accent); }
-.calendar-release { display: grid; grid-template-columns: minmax(5rem,auto) minmax(0,1fr) auto; align-items: center; gap: 10px; padding: 5px 0; border-top: 1px solid var(--border-subtle); }
+.overview-calendar { container: home-calendar / inline-size; }
+.overview-calendar > .card-head, .overview-cal-toolbar, .overview-cal-views {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.overview-calendar > .card-head > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; }
+.overview-cal-views .seg-btn.active { background: var(--accent-bg); color: var(--accent-fg); border-color: var(--accent-border); }
+.overview-cal-views > .btn { min-width: 10.5rem; }
+.overview-cal-views > .btn:disabled { color: var(--ink-2); background: transparent; border-color: transparent; opacity: 1; cursor: default; }
+.overview-cal-views > .btn:disabled::before { content: "✓"; color: var(--accent-fg); }
+.overview-cal-body { padding: 2px; max-height: clamp(22rem,60vh,38rem); overflow: auto; }
+.overview-cal-body .cal-week-grid { grid-template-columns: repeat(7,minmax(0,1fr)); gap: 8px; }
+.overview-cal-body .cal-week-col .cal-week-col-body { min-height: 0; }
+.overview-cal-body .cal-week-col-head { flex-direction: row; flex-wrap: wrap; gap: 5px; }
+.overview-cal-body .cal-week-col-dow { color: var(--ink-2); }
+.overview-cal-body .cal-week-col-num { font-size: .95rem; }
+.overview-cal-body .cal-week-empty { margin: 0; border: 0; padding: 12px 4px; color: var(--ink-2); }
+.overview-cal-body .cal-week-card-title { font-size: .875rem; }
+.overview-cal-body .cal-day-count { display: inline-flex; color: var(--ink-2); }
+.overview-cal-body .cal-agenda-day-head { top: 0; }
+.overview-cal-body .cal-agenda-row, .overview-cal-body .cal-premieres-wrap > .row > .flex { flex-wrap: wrap; }
+.overview-cal-body .cal-agenda-actions { flex-shrink: 1; }
+.overview-cal-body .cal-premiere-meta .badge { white-space: normal; }
+.overview-cal-body .cal-premiere-poster { max-width: 32%; height: auto; aspect-ratio: 2 / 3; }
+.overview-cal-body:has(.cal-main-panel) { max-height: none; }
+.overview-cal-body .cal-grid .cal-cell { min-height: 4.5rem; }
+:root[data-incognito="true"] .overview-cal-body :is(.cal-week-card-meta,.cal-agenda-sub,.cal-premiere-poster):not(:hover) {
+  filter: blur(7px);
+  user-select: none;
+}
+
+/* A narrow widget needs the same layout as a phone, even on a wide screen. */
+@container home-calendar (max-width: 60rem) {
+  .overview-cal-body .cal-week-grid { grid-template-columns: minmax(0,1fr); }
+  .overview-cal-body .cal-week-col { display: grid; grid-template-columns: 6rem minmax(0,1fr); }
+  .overview-cal-body .cal-week-col-head { flex-direction: column; padding: 5px; border: 0; }
+  .overview-cal-body .cal-week-col-body { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,12rem),1fr)); }
+  .overview-cal-body .cal-week-empty { text-align: left; align-self: center; padding: 4px 8px; }
+  .overview-cal-body .cal-cell-pills, .overview-cal-body .cal-cell-dots, .overview-cal-body .cal-day-month-tag { display: none; }
+  .overview-cal-body .cal-grid .cal-cell { padding: 4px 1px; min-height: 3.8rem; }
+  .overview-cal-body .cal-cell-head { flex-direction: column; justify-content: center; gap: 3px; }
+  .overview-cal-body .cal-dow { padding-inline: 1px; letter-spacing: 0; }
+}
+@container home-calendar (max-width: 32rem) {
+  .overview-calendar > .card-head { display: grid; grid-template-columns: minmax(0,1fr) auto; }
+  .overview-calendar > .card-head > div { display: contents; }
+  .overview-calendar > .card-head .card-sub { grid-column: 1 / -1; grid-row: 2; margin: 0; }
+  .overview-cal-views, .overview-cal-views > .segmented { width: 100%; }
+  .overview-cal-views .seg-btn { flex: 1; padding-inline: .25rem; }
+  .overview-cal-views > .btn { flex: 1; }
+  .overview-cal-toolbar .cal-period-title { flex: 1; font-size: .95rem; min-width: 8rem; }
+}
+@container home-calendar (max-width: 19rem) {
+  .overview-calendar > .card-head { grid-template-columns: auto minmax(0,1fr); }
+  .overview-calendar > .card-head .btn { justify-self: end; white-space: normal; }
+  .overview-cal-views > .segmented { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .overview-cal-body .cal-week-col { grid-template-columns: 5rem minmax(0,1fr); }
+}
 .page-wrap.calendar-page:not(.full-bleed) { max-width: none; }
 .calendar-page .cal-layout.day-hidden { grid-template-columns: minmax(0,1fr); }
 .calendar-page .day-hidden .cal-inspector { display: none; }
@@ -373,12 +419,6 @@
   .calendar-page .cal-day-count { display: inline-flex; font-size: .75rem; }
   .calendar-page .cal-cell-dots { display: none; }
 }
-@media (max-width: 540px) {
-  .overview-date { font-size: .75rem; }
-  .overview-date strong { max-width: 4ch; margin-inline: auto; }
-  .calendar-release { grid-template-columns: minmax(0,1fr) auto; gap: 4px; }
-  .calendar-release .sensitive-text { grid-column: 1/-1; grid-row: 1; }
-}
 
 .page-wrap.collections-page:not(.full-bleed) { max-width: none; }
 .collection-paths { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 1rem; }
@@ -390,11 +430,63 @@
 .collection-fields > *, .collections-page :is(.stack,.subbox) { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 @media (max-width: 640px) { .collection-paths { grid-template-columns: minmax(0,1fr); gap: .5rem; } .collection-choice { padding: .75rem; } }
 .crossseed-dir { display: block; flex-basis: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
-@media (max-width: 365px) {
-  .overview-date > span:first-child { font-size: .6875rem; white-space: nowrap; letter-spacing: -.025em; }
+
+/* The editor previews the same grid in the same reading order as Home. */
+.overview-page { container: home / inline-size; }
+.home-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: var(--gap-section);
+  align-items: start;
+}
+.home-grid > * { grid-column: 1/-1; min-width: 0; overflow-wrap: anywhere; }
+.home-grid > [data-width="third"] { grid-column: span 2; }
+.home-grid > [data-width="half"] { grid-column: span 3; }
+.home-widget:empty, .home-widgets:has(.home-widget:not(:empty)) .home-empty { display: none; }
+.home-empty { align-items: center; }
+.home-widget :is(.chip-bar, .service-row) { flex-wrap: wrap; }
+.home-widget :is(.card-head > .flex, .event-feed, .stack) { min-width: 0; }
+.home-editor { border-color: var(--accent-border); gap: 16px; }
+.home-editor .home-grid { gap: 10px; }
+.home-editor .home-grid:empty { display: none; }
+.home-preview {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  cursor: grab;
+}
+.home-preview.drop-target { background: var(--accent-bg); border-color: var(--accent); }
+.home-preview strong { display: flex; align-items: center; gap: 10px; font-size: var(--text-sm); }
+.home-preview strong svg { color: var(--ink-3); }
+.home-editor .home-preview .field-hint { font-size: var(--text-xs); }
+.home-preview .field-hint:empty { display: none; }
+.home-preview select { min-height: var(--ctrl-h-sm); padding-block: 2px; font-size: var(--text-xs); }
+.home-available { border-top: 1px solid var(--border-subtle); padding-top: 12px; }
+.home-available strong { margin-right: 8px; font-size: var(--text-sm); }
+@container home (max-width: 55rem) {
+  .home-grid > [data-width="third"] { grid-column: span 3; }
+}
+@container home (max-width: 40rem) {
+  .home-grid > [data-width] { grid-column: 1/-1; }
+  .home-widgets { gap: 12px; }
+  .overview-cal-body:has(.cal-week-grid) { max-height: none; }
+  .home-preview > .flex { width: 100%; }
+  .home-preview select { flex: 1; }
+}
+@media (max-width: 700px), (pointer: coarse) {
+  .home-editor .btn, .home-preview select { min-height: 44px; }
+  .home-editor .btn.icon-btn { width: 44px; }
+  .home-preview > .flex { flex-wrap: wrap; }
 }
 
-/* Exceptions and the signed-in viewer's shelf precede aggregate counts. */
+/* Keep safety messages visible independently of widget choices. */
 .overview-attention, .overview-alerts, .home-shelf { display:grid; gap:12px; min-width:0; }
 .overview-attention:empty { display:none; }
 .overview-attention .banner { gap:12px; padding:14px 16px; }
@@ -409,20 +501,17 @@
 .resume-title svg { flex:none; color:var(--accent-fg); }
 .resume-title .field-hint { display:block; margin-top:4px; }
 .resume-title:hover { background:var(--bg-active); border-color:var(--accent-border); }
-.overview-page .overview-stats { grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr)); background:var(--bg-surface); }
 .overview-page .overview-stat { padding:1rem 1.25rem; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:6px 12px; }
 .overview-page .overview-stat .overview-label { grid-column:1; grid-row:1; }
 .overview-page .overview-stat .overview-value { grid-column:2; grid-row:1; font-size:1.3rem; }
 .overview-page .overview-stat .overview-detail { grid-column:1/-1; grid-row:2; }
 .overview-page .overview-stat .btn.ghost { grid-column:1/-1; grid-row:3; margin:0 0 0 -.55rem; }
-.overview-tools .overview-health { padding:0 0 12px; display:grid; gap:8px; }
 @media (max-width:700px), (pointer:coarse) {
   .overview-page .workspace-heading .btn, .overview-page .overview-stat .btn.ghost, .overview-attention .btn { min-height:44px; }
   .overview-page .workspace-heading > .flex { width:100%; }
   .overview-page .workspace-heading > .flex .btn { flex:1 1 auto; }
 }
 @media (max-width:700px) {
-  .overview-page .overview-stats {grid-template-columns:1fr}
   .overview-page .overview-stat { padding:12px 14px; }
   .overview-page .overview-stat .overview-detail { grid-column:1; }
   .overview-page .overview-stat .btn.ghost { grid-column:2; grid-row:2; margin:0; padding:0; }

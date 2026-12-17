@@ -14,6 +14,8 @@ use tokio::sync::{watch, OnceCell, Semaphore};
 
 pub(crate) const MAX_WANTED_CACHE_KEYS: usize = 32;
 pub(crate) const MAX_CONCURRENT_HEAVY_FETCHES: usize = 2;
+const COMPANY_TTL: Duration = Duration::from_secs(600);
+type CompanyCache = SingleFlightCache<Vec<(u64, String)>>;
 
 static CACHE_ACCESS_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -167,6 +169,42 @@ pub(crate) struct CachedTransfers {
     raw_json: OnceCell<Arc<Bytes>>,
 }
 
+struct CachedGuardianAudit {
+    full: Bytes,
+    summary: Bytes,
+}
+
+impl CachedGuardianAudit {
+    // Both views come from the same visibility-filtered report and expire together.
+    fn new(report: Value) -> Result<Self> {
+        let encode = |value: &Value| {
+            serde_json::to_vec(value)
+                .map(Bytes::from)
+                .map_err(|e| MonarrError::Internal(e.to_string()))
+        };
+        let mut summary = json!({});
+        for key in [
+            "generated_at",
+            "hydration_degraded",
+            "total_transfers",
+            "protected_hnr_count",
+            "protected_bonus_count",
+            "protected_tag_count",
+            "protected_hardlink_count",
+            "eligible_prune_count",
+            "unregistered_count",
+        ] {
+            if let Some(value) = report.get(key) {
+                summary[key] = value.clone();
+            }
+        }
+        Ok(Self {
+            full: encode(&report)?,
+            summary: encode(&summary)?,
+        })
+    }
+}
+
 /// Shared short-TTL read cache across heavy web API endpoints so concurrent sessions share one fetch and serialization.
 pub(crate) struct WebReadCache {
     heavy_fetch_sem: Arc<Semaphore>,
@@ -187,7 +225,8 @@ pub(crate) struct WebReadCache {
     pub(crate) wanted_full_json: Mutex<HashMap<String, Arc<SingleFlightCache<Bytes>>>>,
     calendar_json: Mutex<HashMap<String, Arc<SingleFlightCache<Bytes>>>>,
     globe_snapshots: Mutex<HashMap<String, Arc<SingleFlightCache<CachedGlobeSnapshot>>>>,
-    guardian_audit_json: SingleFlightCache<Bytes>,
+    studio_companies: Mutex<HashMap<String, Arc<CompanyCache>>>,
+    guardian_audit_json: SingleFlightCache<CachedGuardianAudit>,
 }
 
 impl WebReadCache {
@@ -211,6 +250,7 @@ impl WebReadCache {
             wanted_full_json: Mutex::new(HashMap::new()),
             calendar_json: Mutex::new(HashMap::new()),
             globe_snapshots: Mutex::new(HashMap::new()),
+            studio_companies: Mutex::new(HashMap::new()),
             guardian_audit_json: SingleFlightCache::new(Duration::from_secs(25)),
         }
     }
@@ -244,6 +284,11 @@ impl WebReadCache {
         let created = Arc::new(SingleFlightCache::new(ttl));
         guard.insert(key.to_string(), Arc::clone(&created));
         created
+    }
+
+    // Cache public company identities only. Each page still gets a fresh queue projection.
+    pub(crate) fn studio_companies(&self, query: &str) -> Arc<CompanyCache> {
+        Self::slot_for_key(&self.studio_companies, query, COMPANY_TTL)
     }
 
     pub(crate) async fn get_status_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
@@ -546,16 +591,23 @@ impl WebReadCache {
         .await
     }
 
-    pub(crate) async fn get_guardian_audit_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
-        self.guardian_audit_json
+    pub(crate) async fn get_guardian_audit_json(
+        &self,
+        st: &WebAppState,
+        summary: bool,
+    ) -> Result<Bytes> {
+        let cached = self
+            .guardian_audit_json
             .get_or_fetch(|| async {
                 let _permit = self.acquire_heavy().await?;
-                let val = st.control.guardian_audit().await?;
-                let raw =
-                    serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
-                Ok(Bytes::from(raw))
+                CachedGuardianAudit::new(st.control.guardian_audit().await?)
             })
-            .await
+            .await?;
+        Ok(if summary {
+            cached.summary.clone()
+        } else {
+            cached.full.clone()
+        })
     }
 
     pub(crate) async fn get_calendar_json(
@@ -692,6 +744,7 @@ impl WebReadCache {
         Self::prune_map(&self.wanted_full_json, short).await;
         Self::prune_map(&self.calendar_json, short).await;
         Self::prune_map(&self.globe_snapshots, tiny).await;
+        Self::prune_map(&self.studio_companies, COMPANY_TTL).await;
     }
 
     async fn prune_map<T>(
@@ -757,6 +810,7 @@ impl WebReadCache {
     pub(crate) async fn invalidate_all(&self) {
         self.invalidate_status().await;
         self.invalidate_library_and_wanted().await;
+        Self::invalidate_map(&self.studio_companies).await;
     }
 
     async fn invalidate_map<T>(map: &Mutex<HashMap<String, Arc<SingleFlightCache<T>>>>) {
@@ -870,6 +924,34 @@ pub(crate) fn is_cacheable_globe_backend(backend: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guardian_audit_summary_returns_only_status_fields() {
+        let summary = json!({
+            "generated_at": "2026-12-17T12:00:00Z",
+            "hydration_degraded": false,
+            "total_transfers": 21,
+            "protected_hnr_count": 1,
+            "protected_bonus_count": 2,
+            "protected_tag_count": 3,
+            "protected_hardlink_count": 4,
+            "eligible_prune_count": 5,
+            "unregistered_count": 6,
+        });
+        let mut report = summary.clone();
+        report["entries"] = json!([{"name": "private"}]);
+        report["orphan_files"] = json!(["private/path"]);
+        report["future_field"] = json!("other details");
+        let cached = CachedGuardianAudit::new(report.clone()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&cached.full).unwrap(),
+            report
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&cached.summary).unwrap(),
+            summary
+        );
+    }
 
     #[test]
     fn p13a_cache_strips_mixed_synthetic_envelopes_and_updates_counts() {
@@ -1171,7 +1253,7 @@ mod tests {
             .unwrap();
         cache
             .guardian_audit_json
-            .get_or_fetch(|| async { Ok(Bytes::from_static(b"guardian-v1")) })
+            .get_or_fetch(|| async { CachedGuardianAudit::new(json!({"total_transfers": 1})) })
             .await
             .unwrap();
         cache
@@ -1233,10 +1315,11 @@ mod tests {
 
         let guardian_fresh = cache
             .guardian_audit_json
-            .get_or_fetch(|| async { Ok(Bytes::from_static(b"guardian-v2")) })
+            .get_or_fetch(|| async { CachedGuardianAudit::new(json!({"total_transfers": 2})) })
             .await
             .unwrap();
-        assert_eq!(guardian_fresh.as_ref(), &Bytes::from_static(b"guardian-v2"));
+        assert_eq!(guardian_fresh.full, r#"{"total_transfers":2}"#);
+        assert_eq!(guardian_fresh.summary, guardian_fresh.full);
 
         let transfers_fresh = cache
             .transfers_unified

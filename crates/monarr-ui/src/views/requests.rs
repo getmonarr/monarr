@@ -305,6 +305,39 @@ fn tmdb_id_of(v: &Value) -> i64 {
     i_field(v, &["tmdb_id", "tmdbId", "id"])
 }
 
+// Movie and series IDs overlap. TVMaze can also supply series without a TMDB ID.
+#[derive(Clone, Copy, PartialEq)]
+enum RequestKey {
+    Tmdb(&'static str, i64),
+    Tvdb(i64),
+    Tvmaze(i64),
+}
+
+fn request_key(it: &Value) -> Option<RequestKey> {
+    let kind = norm_kind(it);
+    let id = tmdb_id_of(it);
+    if id > 0 {
+        return Some(RequestKey::Tmdb(kind, id));
+    }
+    if kind == "tv" {
+        let tvdb = i_field(it, &["tvdb_id", "tvdbId"]);
+        if tvdb > 0 {
+            return Some(RequestKey::Tvdb(tvdb));
+        }
+        let maze = i_field(it, &["tvmaze_id"]);
+        if maze > 0 {
+            return Some(RequestKey::Tvmaze(maze));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum QuickRequest {
+    Submitting,
+    Submitted,
+}
+
 fn insert_nonempty_str(body: &mut Value, key: &str, val: &str) {
     let trimmed = val.trim();
     if !trimmed.is_empty() {
@@ -335,10 +368,14 @@ struct ReqState {
     detail_epoch: RwSignal<u64>,
     issue_cursors: RwSignal<Vec<String>>,
     quota: PortalRead,
+    quota_refresh: RwSignal<()>,
+    quick_requests: RwSignal<Vec<(RequestKey, QuickRequest)>>,
     discover_q: RwSignal<String>,
     discover_kind: RwSignal<String>,
     submitted_q: RwSignal<String>,
     submitted_kind: RwSignal<String>,
+    search_epoch: RwSignal<u64>,
+    movie_page: RwSignal<i64>,
     discover_items: PortalRead,
     series_items: PortalRead,
     receipt: RwSignal<Option<String>>,
@@ -373,10 +410,14 @@ impl ReqState {
             detail_epoch: RwSignal::new(0),
             issue_cursors: RwSignal::new(Vec::new()),
             quota: PortalRead::new(),
+            quota_refresh: RwSignal::new(()),
+            quick_requests: RwSignal::new(Vec::new()),
             discover_q: d::sig_str(""),
             discover_kind: d::sig_str("all"),
             submitted_q: d::sig_str(""),
             submitted_kind: d::sig_str("all"),
+            search_epoch: RwSignal::new(0),
+            movie_page: RwSignal::new(1),
             discover_items: PortalRead::new(),
             series_items: PortalRead::new(),
             receipt: d::sig_opt_str(),
@@ -407,11 +448,36 @@ impl ReqState {
     }
 
     fn run_discover(&self) {
+        self.movie_page.set(1);
         self.discover_items.reset();
         self.series_items.reset();
         self.submitted_kind.set(self.discover_kind.get_untracked());
         self.submitted_q
             .set(self.discover_q.get_untracked().trim().to_string());
+    }
+
+    fn read_movie_page(self, page: i64) {
+        self.movie_page.set(page);
+        let query = self.submitted_q.with_untracked(|q| url_encode(q));
+        let mut url = crate::api::sbuf!("/api/v1/discover/search?q=", query, "&kind=movie");
+        if page > 1 {
+            url.push_str(&format!("&page={page}"));
+        }
+        read_portal(url, self.discover_items, self.search_epoch);
+    }
+
+    fn quick_status(self, key: RequestKey) -> Option<QuickRequest> {
+        self.quick_requests.with(|requests| {
+            requests.iter().find(|(id, _)| *id == key).map(|(_, status)| *status)
+        })
+    }
+
+    fn reset_quick_requests(self) {
+        // A new search gets fresh availability, but an in-flight POST can
+        // still finish after the same title appears in a different result set.
+        self.quick_requests.update(|requests| {
+            requests.retain(|(_, status)| *status == QuickRequest::Submitting);
+        });
     }
 
     fn close_detail(self) {
@@ -499,6 +565,7 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
         }
         match tab.get() {
             RequestsTab::Discover => {
+                st.quota_refresh.get();
                 read_portal("/api/v1/requests/quota".into(), st.quota, list_epoch);
             }
             RequestsTab::Requests => {
@@ -520,10 +587,10 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
         }
     });
 
-    let search_epoch = RwSignal::new(0u64);
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
-        search_epoch.update(|e| *e = e.wrapping_add(1));
+        st.search_epoch.update(|e| *e = e.wrapping_add(1));
+        st.reset_quick_requests();
         if tab.get() != RequestsTab::Discover || !requests_portal_available(app) {
             st.discover_items.reset();
             return;
@@ -537,13 +604,14 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
             } else {
                 "/api/v1/discover/trending"
             };
-            read_portal(url.into(), st.discover_items, search_epoch);
+            read_portal(url.into(), st.discover_items, st.search_epoch);
         } else {
-            for (source, read) in [("movie", st.discover_items), ("tv", st.series_items)] {
-                if kind == "all" || source == kind {
-                    let url = crate::api::sbuf!("/api/v1/discover/search?q=", url_encode(&q), "&kind=", source);
-                    read_portal(url, read, search_epoch);
-                }
+            if kind != "tv" {
+                st.read_movie_page(st.movie_page.get_untracked());
+            }
+            if kind != "movie" {
+                let url = crate::api::sbuf!("/api/v1/discover/search?q=", url_encode(&q), "&kind=tv");
+                read_portal(url, st.series_items, st.search_epoch);
             }
         }
     });
@@ -674,7 +742,7 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
                 d::h2_cls("workspace-title", vec![d::text("Find a title")]),
                 d::p_t(
                     "workspace-description",
-                    "Open a movie or TV series to check availability or request it.".into(),
+                    "Request a movie or series here. Open a title to choose seasons or 4K.".into(),
                 ),
             ],
         )];
@@ -693,8 +761,8 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
             d::input_aria(
                 "search",
                 "portal-search-input",
-                "Search by title",
-                "Search by title",
+                "Search by title or movie studio",
+                "Search by title or movie studio",
                 st.discover_q,
                 Some(Box::new(move || st.run_discover())),
             ),
@@ -772,6 +840,9 @@ fn discover_results(app: AppState, st: ReqState, read: PortalRead, kind: &'stati
             Ok(value) => value,
             Err(view) => return view,
         };
+        let studio = s_field(&value, &["studio"]).to_string();
+        let page = i_field(&value, &["page"]).max(1);
+        let pages = i_field(&value, &["total_pages"]);
         let mut list = extract_discover_arr(value);
         if trending {
             // The server checks the shared queue. Older feeds can still contain
@@ -786,59 +857,164 @@ fn discover_results(app: AppState, st: ReqState, read: PortalRead, kind: &'stati
                         .any(|key| b_field(row, &[*key]))
             });
         }
-        if list.is_empty() {
+        if list.is_empty() && studio.is_empty() {
             return d::p_t("workspace-description", if trending {
                 "No new titles right now. Search above to check availability."
             } else {
                 "No matches. Try another title or check the spelling."
             }.into());
         }
-        let cards = list
-            .into_iter()
-            .map(|mut it| {
-                if s_field(&it, &["media_type", "kind"]).is_empty() {
-                    insert_nonempty_str(&mut it, "kind", kind);
-                }
-                let title = s_field(&it, &["title", "name"]).to_string();
-                let kind = if norm_kind(&it) == "tv" {
-                    "TV series"
-                } else {
-                    "Movie"
-                };
-                let year = extract_year(&it);
-                let poster_src = tmdb_img(s_field(&it, &["poster_url", "poster_path"]), "w342");
-                let status = s_field(
-                    &it,
-                    &["monarr_status", "availability_status", "availability"],
-                )
-                .to_string();
-                let label = match status.as_str() {
-                    "" | "not_requested" => "",
-                    _ => modal_status_label(&status),
-                };
-                let art = if poster_src.is_empty() {
-                    d::div_t("poster-fallback", "No artwork".into())
-                } else {
-                    d::img("", poster_src, String::new(), true)
-                };
-                let context = if year > 0 { format!("{kind} · {year}") } else { kind.to_string() };
-                let name = format!("{title}, {context} {label}");
-                let mut meta = vec![d::div_t("poster-title", title), d::div_t("poster-sub", context)];
-                if !label.is_empty() {
-                    meta.push(d::div_t("discover-status", format!("● {label}")));
-                }
-                d::btn_kids(
-                    "poster-card",
-                    String::new(),
-                    name,
-                    Box::new(move || st.open_discover_detail(it.clone())),
-                    vec![d::el("poster-art", vec![art]), d::el("poster-meta", meta)],
-                )
-            })
-            .collect();
-        d::el("poster-grid", cards)
+        let grid = |rows: Vec<Value>| {
+            let cards = rows.into_iter().map(|it| discover_card(app, st, it, kind)).collect();
+            d::el("poster-grid", cards)
+        };
+        if studio.is_empty() {
+            return grid(list);
+        }
+        let mut header = vec![d::h3_t("", format!("{studio} movies"))];
+        if pages > 1 {
+            header.push(d::el("flex wrap", vec![
+                d::btn_dis("btn", "Previous".into(), page <= 1, move || st.read_movie_page(page - 1)),
+                d::span_t("field-hint", format!("Page {page} of {pages}")),
+                d::btn_dis("btn", "Next".into(), page >= pages, move || st.read_movie_page(page + 1)),
+            ]));
+        }
+        let (films, titles): (Vec<_>, Vec<_>) =
+            list.into_iter().partition(|it| b_field(it, &["studio_match"]));
+        let mut groups = vec![d::el("workspace-heading", header), grid(films)];
+        if !titles.is_empty() {
+            groups.push(d::h3_t("", "Movie title matches".into()));
+            groups.push(grid(titles));
+        }
+        d::el("stack", groups)
     });
-    d::el("stack request-results", vec![d::h3_t("", label.into()), results])
+    let heading = d::dyn_v(move || {
+        if read.data.with(|v| s_field(v, &["studio"]).is_empty()) {
+            d::h3_t("", label.into())
+        } else {
+            d::empty()
+        }
+    });
+    d::el("stack request-results", vec![heading, results])
+}
+
+fn discover_status(it: &Value) -> String {
+    let status = s_field(
+        it,
+        &["monarr_status", "availability_status", "availability", "request_status"],
+    )
+    .trim()
+    .to_ascii_lowercase();
+    if !matches!(status.as_str(), "" | "not_requested" | "declined" | "failed") {
+        return status;
+    }
+    // Legacy responses can have flags without a matching status string.
+    if b_field(it, &["in_library"]) || b_field(it, &["available_on_plex"]) {
+        "available".into()
+    } else if ["queued_hd", "queued_4k", "has_request"].iter().any(|key| b_field(it, &[*key])) {
+        "processing".into()
+    } else if status.is_empty() {
+        "not_requested".into()
+    } else {
+        status
+    }
+}
+
+fn can_quick_request(status: &str) -> bool {
+    matches!(status, "not_requested" | "declined" | "failed")
+}
+
+fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static str) -> AnyView {
+    if s_field(&it, &["media_type", "kind"]).is_empty() {
+        insert_nonempty_str(&mut it, "kind", source);
+    }
+    let title = s_field(&it, &["title", "name"]).to_string();
+    let kind = norm_kind(&it);
+    let media = if kind == "tv" { "TV series" } else { "Movie" };
+    let year = extract_year(&it);
+    let context = if year > 0 { format!("{media} · {year}") } else { media.to_string() };
+    let poster = tmdb_img(s_field(&it, &["poster_url", "poster_path"]), "w342");
+    let art = if poster.is_empty() {
+        d::div_t("poster-fallback", "No artwork".into())
+    } else {
+        d::img("", poster, String::new(), true)
+    };
+    let status = discover_status(&it);
+    let label = if status == "not_requested" { "" } else { modal_status_label(&status) };
+    let name = format!("{title}, {context}");
+    let key = request_key(&it).filter(|_| !title.trim().is_empty() && can_quick_request(&status));
+    let row = StoredValue::new(it);
+    let mut meta = vec![d::div_t("poster-title", title), d::div_t("poster-sub", context)];
+    if !label.is_empty() {
+        meta.push(d::div_t("discover-status", format!("● {label}")));
+    }
+    let details = d::btn_kids(
+        "poster-details",
+        String::new(),
+        format!("{name} {label}"),
+        Box::new(move || st.open_discover_detail(row.get_value())),
+        vec![d::el("poster-art", vec![art]), d::el("poster-meta", meta)],
+    );
+    let mut children = vec![details];
+    if let Some(key) = key {
+        let idle = if kind == "tv" { "Request all seasons" } else { "Request" };
+        let blocked = Memo::new(move |_| {
+            match st.quick_status(key) {
+                Some(QuickRequest::Submitting) => Some("Requesting…"),
+                Some(QuickRequest::Submitted) => Some("Requested"),
+                None => request_limit(app, st, kind, false),
+            }
+        });
+        children.push(d::dyn_v(move || {
+            let state = blocked.get();
+            let text = state.unwrap_or(idle);
+            d::btn_aria(
+                if state.is_some() { "btn poster-request" } else { "btn primary poster-request" },
+                text.into(),
+                format!("{text} · {name}"),
+                String::new(),
+                state.is_some(),
+                move || {
+                    if blocked.get_untracked().is_none() && st.selected_item.with_untracked(Value::is_null) {
+                        row.with_value(|it| submit_quick_request(app, st, key, it));
+                    }
+                },
+            )
+        }));
+    }
+    d::el("poster-card", children)
+}
+
+fn submit_quick_request(app: AppState, st: ReqState, key: RequestKey, it: &Value) {
+    let body = match build_request_payload(it, false, "") {
+        Ok(body) => body,
+        Err(msg) => return app.toast("danger", msg),
+    };
+    let title = s_field(it, &["title", "name"]).to_string();
+    st.quick_requests.update(|requests| {
+        requests.push((key, QuickRequest::Submitting));
+    });
+    spawn_req_res(
+        "POST",
+        "/api/v1/request".into(),
+        Some(body),
+        Box::new(move |result| {
+            let _ = st.quick_requests.try_update(|requests| {
+                requests.retain(|(id, _)| *id != key);
+                if result.is_ok() {
+                    requests.push((key, QuickRequest::Submitted));
+                }
+            });
+            match result {
+                Ok(response) => {
+                    app.toast("ok", format!("{title} · {}", request_outcome(&response)));
+                    // Refresh quota without replacing the grid or losing loaded pages.
+                    let _ = st.quota_refresh.try_set(());
+                }
+                Err(err) => app.toast("danger", format!("{title} · {err}")),
+            }
+        }),
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -1809,6 +1985,8 @@ fn modal_status_label(status: &str) -> &'static str {
         "tracking" => "Tracking",
         "waiting_release" => "Tracking · Waiting for release",
         "pending" => "Awaiting approval",
+        "submitting" => "Requesting…",
+        "requested" => "Requested",
         "unknown" => "Queue unavailable",
         "declined" => "Declined",
         "failed" => "Failed",
@@ -1821,14 +1999,14 @@ fn missing_seasons(raw: &str) -> bool {
 }
 
 fn build_request_payload(
-    title: String,
-    kind: &str,
+    it: &Value,
     is_4k: bool,
-    tmdb_id: i64,
-    year: i64,
-    poster_url: &str,
     seasons_raw: &str,
 ) -> Result<Value, &'static str> {
+    let title = s_field(it, &["title", "name"]);
+    let kind = norm_kind(it);
+    let year = extract_year(it);
+    let poster_url = tmdb_img(s_field(it, &["poster_url", "poster_path"]), "w342");
     let mut requested = Vec::new();
     // Only a blank field means all seasons. Never discard malformed entries.
     if kind == "tv" && !seasons_raw.trim().is_empty() {
@@ -1848,8 +2026,18 @@ fn build_request_payload(
         if !requested.is_empty() {
             o.insert("season_numbers".into(), json!(requested));
         }
-        if tmdb_id > 0 {
-            o.insert("tmdb_id".into(), json!(tmdb_id));
+        match request_key(it) {
+            Some(RequestKey::Tmdb(_, id)) => {
+                o.insert("tmdb_id".into(), json!(id));
+            }
+            Some(RequestKey::Tvdb(id)) => {
+                o.insert("tvdb_id".into(), json!(id));
+                o.insert("external_id".into(), json!(format!("tvdb:{id}")));
+            }
+            Some(RequestKey::Tvmaze(id)) => {
+                o.insert("external_id".into(), json!(format!("tvmaze:{id}")));
+            }
+            None => {}
         }
         if year > 0 {
             o.insert("year".into(), json!(year));
@@ -1859,6 +2047,18 @@ fn build_request_payload(
         }
     }
     Ok(body)
+}
+
+fn request_limit(app: AppState, st: ReqState, kind: &str, is_4k: bool) -> Option<&'static str> {
+    if is_admin(app) {
+        None
+    } else if st.quota.loading.get() {
+        Some("Checking request limits…")
+    } else if st.quota.error.get().is_some() {
+        Some("Request limits unavailable")
+    } else {
+        st.quota.data.with(|q| request_blocked(q, kind, is_4k))
+    }
 }
 
 fn request_blocked(q: &Value, kind: &str, is_4k: bool) -> Option<&'static str> {
@@ -1950,34 +2150,25 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
             };
             let imdb_id = valid_imdb_id(&imdb_raw);
 
-            let monarr_status = {
-                let s = s_field(
-                    &it,
-                    &[
-                        "monarr_status",
-                        "availability_status",
-                        "availability",
-                        "request_status",
-                    ],
-                )
-                .trim()
-                .to_ascii_lowercase();
-                if !s.is_empty() {
-                    s
-                } else if b_field(&it, &["in_library", "available_on_plex"]) {
-                    "available".to_string()
-                } else {
-                    "not_requested".to_string()
+            let quick = request_key(&it).and_then(|key| st.quick_status(key));
+            let mut monarr_status = discover_status(&it);
+            if can_quick_request(&monarr_status) {
+                match quick {
+                    Some(QuickRequest::Submitting) => monarr_status = "submitting".into(),
+                    Some(QuickRequest::Submitted) => monarr_status = "requested".into(),
+                    None => {}
                 }
-            };
+            }
             let is_available = monarr_status == "available";
             let tracked = matches!(monarr_status.as_str(), "tracking" | "waiting_release");
-            let already_queued = tracked || matches!(monarr_status.as_str(), "pending" | "approved" | "processing");
+            let already_queued = tracked || quick == Some(QuickRequest::Submitted)
+                || matches!(monarr_status.as_str(), "pending" | "approved" | "processing");
             let selected_4k = st.req_is_4k.get();
             let quality_taken = if selected_4k {
                 b_field(&it, &["queued_4k"])
             } else {
-                it.get("queued_hd").and_then(Value::as_bool).unwrap_or(already_queued)
+                quick == Some(QuickRequest::Submitted)
+                    || it.get("queued_hd").and_then(Value::as_bool).unwrap_or(already_queued)
             };
             let is_requested = (already_queued || is_available) && quality_taken && kind != "tv";
 
@@ -2019,7 +2210,6 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
             } else {
                 String::new()
             };
-            let poster_req = poster_src.clone();
             let title_req = title.clone();
 
             let mut hero_kids = Vec::new();
@@ -2171,18 +2361,10 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                 ],
             );
 
-            let blocked = if is_admin(app) {
-                None
-            } else if st.quota.loading.get() {
-                Some("Checking request limits…")
-            } else if st.quota.error.get().is_some() {
-                Some("Request limits unavailable")
-            } else {
-                st.quota
-                    .data
-                    .with(|q| request_blocked(q, kind, st.req_is_4k.get()))
-            };
-            let primary_action = if is_available && !selected_4k && kind != "tv" {
+            let blocked = request_limit(app, st, kind, selected_4k);
+            let primary_action = if quick == Some(QuickRequest::Submitting) {
+                d::btn_dis("btn", "Requesting…".into(), true, || {})
+            } else if is_available && !selected_4k && kind != "tv" {
                 d::empty()
             } else if monarr_status == "unknown" || is_requested {
                 track_title(app, st, title_req.clone())
@@ -2208,15 +2390,7 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                             app.toast("warn", "Enter the additional seasons you need.");
                             return;
                         }
-                        let body = match build_request_payload(
-                            title_req.clone(),
-                            kind,
-                            st.req_is_4k.get_untracked(),
-                            tmdb_id,
-                            year,
-                            &poster_req,
-                            &seasons,
-                        ) {
+                        let body = match build_request_payload(&it, selected_4k, &seasons) {
                             Ok(b) => b,
                             Err(msg) => {
                                 app.toast("danger", msg);
@@ -3291,14 +3465,45 @@ mod tests {
     }
 
     #[test]
+    fn quick_requests_keep_movie_and_series_identities_and_use_all_seasons() {
+        let movie = json!({"title":"Frozen","kind":"movie","tmdb_id":12,"year":2013});
+        let series = json!({"name":"Frozen","media_type":"tv","id":12});
+        assert!(super::request_key(&movie) != super::request_key(&series));
+        assert_eq!(
+            build_request_payload(&movie, false, "").unwrap(),
+            json!({"title":"Frozen","kind":"movie","tmdb_id":12,"year":2013,"is_4k":false})
+        );
+        assert_eq!(
+            build_request_payload(&series, false, "").unwrap(),
+            json!({"title":"Frozen","kind":"tv","tmdb_id":12,"is_4k":false})
+        );
+        let fallback = json!({"kind":"tv","title":"Echo","tvmaze_id":12});
+        let payload = build_request_payload(&fallback, false, "").unwrap();
+        assert!(payload.get("tmdb_id").is_none());
+        assert_eq!(payload["external_id"], json!("tvmaze:12"));
+        assert!(super::request_key(&series) != super::request_key(&fallback));
+    }
+
+    #[test]
+    fn quick_requests_leave_existing_or_uncertain_availability_to_details() {
+        let eligible = |it| super::can_quick_request(&super::discover_status(&it));
+        assert!(eligible(json!({"monarr_status":"not_requested"})));
+        assert!(eligible(json!({"availability":"failed"})));
+        for status in ["available", "partially_available", "processing", "pending", "tracking",
+            "waiting_release", "unknown"] {
+            assert!(!eligible(json!({"monarr_status":status})), "{status}");
+        }
+        assert!(!eligible(json!({"in_library":false, "available_on_plex":true})));
+        assert!(!eligible(json!({"availability":"not_requested", "queued_hd":true})));
+        assert!(!eligible(json!({"queued_4k":true})));
+    }
+
+    #[test]
     fn build_request_payload_validates_tv_seasons_and_optional_fields() {
         let ok = build_request_payload(
-            "Severance".to_string(),
-            "tv",
+            &json!({"name":"Severance","media_type":"tv","id":95396,
+                "first_air_date":"2022-02-18","poster_path":"/abc.jpg"}),
             true,
-            95396,
-            2022,
-            "https://image.tmdb.org/t/p/w342/abc.jpg",
             "1, 2",
         )
         .expect("valid tv payload");
@@ -3315,7 +3520,7 @@ mod tests {
             })
         );
 
-        let tv = |raw: &str| build_request_payload("Severance".into(), "tv", false, 0, 0, "", raw);
+        let tv = |raw: &str| build_request_payload(&json!({"title":"Severance","kind":"tv"}), false, raw);
         assert!(tv("  ").unwrap().get("season_numbers").is_none());
         assert_eq!(tv("0, 1").unwrap()["season_numbers"], json!([0, 1]));
         assert!(super::missing_seasons(" , , "));
@@ -3324,7 +3529,7 @@ mod tests {
             assert!(tv(raw).is_err(), "accepted invalid seasons {raw:?}");
         }
 
-        let movie = build_request_payload("Dune".to_string(), "movie", false, 0, 0, "", "bad")
+        let movie = build_request_payload(&json!({"title":"Dune","kind":"movie"}), false, "bad")
             .expect("movie ignores seasons input");
         assert_eq!(
             movie,

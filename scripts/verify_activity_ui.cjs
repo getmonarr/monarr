@@ -27,7 +27,14 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     name, backend: 'qbittorrent', instance_id: 'demo', progress: i ? 0.12 : 0.62,
     info_hash: (i ? 'b' : 'a').repeat(40), client_state: 'downloading',
     state: 'downloading', download_rate_bps: rates[i], total_bytes: 2e9,
-  }));
+    num_seeds: i ? 2 : 10, num_complete: 36, num_leechs: i ? 4 : 1, num_incomplete: 8,
+    availability: i ? 1.5 : 1.9, category: i ? 'series' : 'movies',
+  })).concat({
+    name: 'Winter Crossing', backend: 'qbittorrent', instance_id: 'demo', info_hash: 'c'.repeat(40),
+    state: 'seeding', client_state: 'stalledUP', progress: 1, tracker_domain: 'tracker.example',
+    category: 'cross-seed', tags: ['Cross-Seed', 'keep', 'archive'], is_private: true,
+    total_bytes: 966000000, uploaded_bytes: 530000000, ratio: 0.55, seeding_time_secs: 32100000,
+  });
   const batch = base + '/api/v1/transfers/batch';
   // Use a local event stream. Never issue a real ticket or contact a client.
   const socket = base.replace(/^http:/, 'ws:') + '/ws/events?ticket=fixture';
@@ -72,7 +79,15 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     modules: [{ id: 'bt-external', compiled: true, enabled: true, state: 'running' }],
   }));
   await mock('transfers', () => ({ transfers: rows() }));
-  await mock('transfers/routing', () => ({ default_backend: 'qbittorrent' }));
+  await mock('transfers?summary=true', () => ({
+    total: rows().length, active: 2, download_rate_bps: 1350000, upload_rate_bps: 0,
+  }));
+  await mock('qbit/fleet/ip-audit', () => ({ distinct_ips: [], max_allowed: 3 }));
+  await mock('qbit/instances', () => ({ instances: [{ instance_id: 'demo', reachable: true }] }));
+  await mock('transfers/routing', () => ({
+    default_backend: 'qbittorrent', registered_backends: ['qbittorrent'],
+    clients: [{ backend: 'qbittorrent', reachable: true }],
+  }));
   await mock('guardian/audit', () => ({ entries: [] }));
 
   await page.goto(base + '/pipeline/transfers');
@@ -81,10 +96,83 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await first.filter({ hasText: 'Night Ferry' }).waitFor();
   console.log('PASS cold transfer route');
 
+  await page.setViewportSize({ width: 1920, height: 960 });
+  await page.evaluate(() => { document.documentElement.dataset.scale = '125'; });
+  const idle = queue.locator('tr.clickable', { hasText: 'Winter Crossing' });
+  await idle.getByText('seeding (idle)', { exact: true }).waitFor();
+  assert.equal(await idle.getByText(/^cross-seed$/i).count(), 0);
+  for (const tag of ['keep', 'archive']) await idle.getByText(tag, { exact: true }).waitFor();
+  assert.ok(await idle.evaluate(row => {
+    const cells = [...row.cells];
+    const fields = row.querySelectorAll('.queue-state .trunc, td.queue-number, td.queue-progress');
+    return fields.length >= 8 && [...fields].every(el => el.scrollWidth <= el.clientWidth + 1) &&
+      cells.every((cell, i) => !i ||
+        cell.getBoundingClientRect().left >= cells[i - 1].getBoundingClientRect().right - 1);
+  }), 'State, progress and numeric columns must fit without overlap at 125%');
+  await page.evaluate(() => { document.documentElement.dataset.scale = '100'; });
+  console.log('PASS scaled transfer columns and client labels');
+
+  const sidebar = page.getByRole('complementary', { name: 'Transfer filters' });
+  await sidebar.getByRole('button', { name: /^keep / }).click();
+  await page.getByText('1 of 3 shown').waitFor();
+  await idle.waitFor();
+  await page.getByRole('button', { name: 'Clear filters' }).click();
+  await first.locator('[data-col=seeds]', { hasText: '10 (36)' }).waitFor();
+  await first.locator('.queue-name').click();
+  const details = page.getByRole('region', { name: 'Transfer details' });
+  await details.getByText('1.90', { exact: true }).waitFor();
+  const target = 'transfers/' + rows()[0].info_hash;
+  await mock(target, () => ({ info: rows()[0], peers: [{ client: 'Demo peer' }] }));
+  await mock(target + '/diagnose', () => ({ cause: 'healthy' }));
+  for (const endpoint of ['pieces', 'piece-availability', 'webseeds']) {
+    await mock(target + '/' + endpoint, () => []);
+  }
+  await details.getByRole('button', { name: 'Peers' }).click();
+  const inspector = page.getByRole('dialog', { name: 'Transfer Inspector' });
+  await inspector.getByText('Demo peer').waitFor();
+  await inspector.getByRole('button', { name: 'Close', exact: true }).click();
+  await details.getByRole('button', { name: 'Close details' }).click();
+
+  const head = id => queue.locator('th[data-col=' + id + ']');
+  const size = async id => (await head(id).boundingBox()).width;
+  const initialSize = await size('name');
+  const handle = await head('name').getByRole('separator').boundingBox();
+  await page.mouse.move(handle.x + 3, handle.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(handle.x + 43, handle.y + 10, { steps: 4 });
+  await page.mouse.up();
+  assert.ok(Math.abs(await size('name') - initialSize - 40) < 1);
+  const chooser = page.getByRole('region', { name: 'Transfer columns' });
+  await head('size').click({ button: 'right' });
+  await chooser.getByRole('checkbox', { name: 'Size', exact: true }).uncheck();
+  await chooser.getByRole('checkbox', { name: 'Availability' }).check();
+  await chooser.getByRole('button', { name: 'Move Status left' }).click();
+  await chooser.getByRole('checkbox', { name: 'Compact rows' }).check();
+  await chooser.getByRole('button', { name: 'Done' }).click();
+  await head('seeds').getByRole('button').click();
+  await head('seeds').getByRole('button').click();
+  await page.reload();
+  await first.filter({ hasText: 'Night Ferry' }).waitFor();
+  assert.equal(await head('seeds').getAttribute('aria-sort'), 'descending');
+  assert.equal(await head('size').count(), 0);
+  assert.ok(Math.abs(await size('name') - initialSize - 40) < 1);
+  assert.equal((await first.boundingBox()).height, 28);
+  await first.locator('[data-col=availability]', { hasText: '1.90' }).waitFor();
+  const ids = await queue.locator('th[data-col]').evaluateAll(cols => cols.map(c => c.dataset.col));
+  assert.deepEqual(ids.slice(0, 3), ['name', 'state', 'progress']);
+  assert.deepEqual(await first.locator('td[data-col]').evaluateAll(cells => cells.map(c => c.dataset.col)), ids);
+  await page.getByRole('button', { name: 'Columns', exact: true }).click();
+  await chooser.getByRole('checkbox', { name: 'Compact rows' }).uncheck();
+  await chooser.getByRole('button', { name: 'Reset columns' }).click();
+  await chooser.getByRole('button', { name: 'Done' }).click();
+  assert.equal(await size('name'), initialSize);
+  console.log('PASS transfer filters, details and persisted column customization');
+
   await page.setViewportSize({ width: 390, height: 844 });
   await first.scrollIntoViewIfNeeded();
   await first.getByText('downloading', { exact: true }).waitFor();
   await first.getByText(/62(?:\.0)?%/).waitFor();
+  await first.getByText('↓ 878.91 KiB/s', { exact: true }).waitFor();
   for (const name of ['Inspect', 'Pause', 'Globe']) {
     await first.getByRole('button', { name, exact: true }).waitFor();
   }
@@ -95,7 +183,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
 
   // A table row can grow beyond the requested height. Even a small mismatch
   // accumulates until the keyboard target leaves the virtual window.
-  for (const [width, height] of [[768, 152], [1280, 58]]) {
+  for (const [width, height] of [[768, 174], [1280, 34]]) {
     await page.setViewportSize({ width, height: 800 });
     await page.waitForFunction(expected => {
       const table = document.querySelector('.pipeline-transfers .vscroll-table');
