@@ -110,7 +110,14 @@
 .pipeline-transfers .vscroll-table > table { min-width:max(1140px,70rem); }
 .pipeline-transfers .vscroll-table th:nth-child(8) { width:max(208px,13rem); }
 .pipeline-transfers .vscroll-table td:nth-child(8) .btn { flex-shrink:0; }
-@media (min-width:701px) {
+/* A table row's height is a minimum. Keep both lines of metadata, the
+   border and touch controls inside the virtualizer's 58px / 46px tracks. */
+.pipeline-transfers .vscroll-table tr.clickable td { line-height:1.2; }
+.pipeline-transfers .vscroll-table td:nth-child(2) .badge { line-height:1.2; padding-block:1px; }
+@media (min-width:1101px) {
+  .pipeline-transfers .vscroll-table tr.clickable td { padding-block:4px; }
+  [data-density="compact"] .pipeline-transfers .vscroll-table tr.clickable td,
+  [data-density="compact"] .pipeline-transfers .vscroll-table td:nth-child(2) .badge { padding-block:0; }
   .pipeline-transfers .vscroll-table :is(th,td):nth-child(8) {
     position:sticky;
     right:0;
@@ -123,7 +130,7 @@
 .pipeline-transfers .drawer-body .banner { overflow-wrap:anywhere; }
 .pipeline-transfers .drawer-body .banner .btn { justify-self:start; align-self:start; }
 
-@media (max-width:700px) {
+@media (max-width:1100px) {
   /* A fixed-height card keeps the virtual window aligned. Detail metrics
      stay available in Inspect, with all sorts in the compact header. */
   .pipeline-transfers .vscroll-table > table {
@@ -146,7 +153,7 @@
   .pipeline-transfers .vscroll-table th { position:static; padding:4px; }
   .pipeline-transfers .vscroll-table th:not(:first-child,.queue-sort) { display:none; }
   .pipeline-transfers .vscroll-table .queue-sort { display:block; min-width:0; }
-  .pipeline-transfers .queue-sort select { min-width:0; flex:1; min-height:44px; }
+  .pipeline-transfers .queue-sort select { min-width:0; flex:1; min-height:44px !important; }
   .pipeline-transfers .vscroll-table input[type=checkbox] { width:24px; height:24px; margin:0; }
   .pipeline-transfers .vscroll-table :is(th,td):first-child { text-align:center; padding-inline:0; }
   .pipeline-transfers .vscroll-table tr.clickable {

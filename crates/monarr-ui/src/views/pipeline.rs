@@ -2871,21 +2871,23 @@ fn transfers_workspace(app: AppState) -> AnyView {
         transfers.with(|list| list.iter().map(|r| (r.key.clone(), r.clone())).collect())
     });
 
-    // Match the two-line transfer rows in 11-pipeline.css, including rotation.
-    let phone_layout = || window().inner_width().ok().and_then(|v| v.as_f64()).is_some_and(|w| w <= 700.0);
-    let phone = RwSignal::new(phone_layout());
-    let resize = window_event_listener(leptos::ev::resize, move |_| phone.set(phone_layout()));
+    // Keep card and table heights in sync with 11-pipeline.css on rotation.
+    let card_layout = || window().inner_width().ok().and_then(|v| v.as_f64()).is_some_and(|w| w <= 1100.0);
+    let cards = RwSignal::new(card_layout());
+    let resize = window_event_listener(leptos::ev::resize, move |_| cards.set(card_layout()));
     on_cleanup(move || resize.remove());
 
-    let vwin = Memo::new(move |_| {
-        let total = filtered_rows.with(|v| v.len());
-        let row_h = if phone.get() {
+    let row_height = move || {
+        if cards.get() {
             152.0
         } else if app.density.get() == "compact" {
             46.0
         } else {
             58.0
-        };
+        }
+    };
+    let vwin = Memo::new(move |_| {
+        let total = filtered_rows.with(|v| v.len());
         let vp_h = window()
             .inner_height()
             .ok()
@@ -2893,7 +2895,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
             .filter(|h| *h > 0.0)
             .unwrap_or(720.0);
         let table_vp = (vp_h - 290.0).max(420.0);
-        calc_virtual_window(total, scroll_top.get(), table_vp, row_h, 6)
+        calc_virtual_window(total, scroll_top.get(), table_vp, row_height(), 6)
     });
 
     // Live speed changes can move a row between two keystrokes.
@@ -2912,7 +2914,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
         let Some(table) = window().document().and_then(|doc| {
             doc.query_selector(".pipeline-transfers .vscroll-table").ok().flatten()
         }) else { return };
-        let height = vwin.get_untracked().row_h as i32;
+        let height = row_height() as i32;
         let top = (index as i32) * height;
         let header = table.query_selector("thead").ok().flatten().map_or(0, |h| h.client_height());
         let min = top + height + header - table.client_height();
@@ -4194,20 +4196,20 @@ fn transfer_inspector_drawer(
                 "Blocklist",
                 Box::new(move || {
                     app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                        title: "Blocklist & Remove Transfer".to_string(),
+                        title: "Blocklist release".to_string(),
                         subtitle: h_b.clone(),
                         blast_summary:
-                            "Marks release blocklisted so it is never re-grabbed and removes transfer."
+                            "Monarr will block future grabs of this release. The current transfer stays in the client and its files stay on disk."
                                 .to_string(),
-                        confirm_label: "Blocklist Transfer".to_string(),
+                        confirm_label: "Blocklist release".to_string(),
                         ack_label: Some(
-                            "I understand this will blocklist the release and remove the transfer."
+                            "I understand that removing this transfer requires a separate review."
                                 .to_string(),
                         ),
                         endpoint: transfer_ep(&h_b, "/blocklist"),
                         method: "POST".to_string(),
                         payload: json!({ "reason": "manual_blocklist" }),
-                        on_done_msg: "Transfer blocklisted".to_string(),
+                        on_done_msg: "Release blocklisted".to_string(),
                     }));
                 }),
             ),

@@ -265,6 +265,7 @@ pub fn validate_mcp_path(path: &str) -> Result<()> {
                 | "ops"
                 | "settings"
                 | "globe"
+                | "calendar"
                 | "schedule"
                 | "pipeline"
         )
@@ -297,6 +298,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/overview", get(index_html))
         .route("/library", get(index_html))
         .route("/library/{*rest}", get(index_html))
+        .route("/calendar", get(index_html))
         .route("/schedule", get(index_html))
         .route("/schedule/{*rest}", get(index_html))
         .route("/requests", get(index_html))

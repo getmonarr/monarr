@@ -2030,11 +2030,6 @@ async fn build_resume_items_response(
     profile: String,
     limit: Option<usize>,
 ) -> Response {
-    let files = srv.db.list_media_files(None).await.unwrap_or_default();
-    let catalog = srv.db.list_catalog_items(None).await.unwrap_or_default();
-    let catalog_by_id: HashMap<&str, &CatalogItem> =
-        catalog.iter().map(|c| (c.id.as_str(), c)).collect();
-
     let progress_rows = srv
         .db
         .list_watch_progress_for_profile(&profile)
@@ -2048,28 +2043,41 @@ async fn build_resume_items_response(
         }
     }
 
-    let mut pairs: Vec<(MediaFileEntry, WatchProgressRow)> = Vec::new();
-    for f in files {
-        if let Some(progress) = progress_by_file.remove(&f.id) {
-            if catalog_by_id
+    // Most Home visits have no unfinished playback. Avoid reading the entire
+    // library for an empty shelf and keep the same private response headers.
+    if progress_by_file.is_empty() || limit == Some(0) {
+        return Json(serde_json::json!({"TotalRecordCount": 0, "Items": []})).into_response();
+    }
+    let files = srv.db.list_media_files(None).await.unwrap_or_default();
+    let catalog = srv.db.list_catalog_items(None).await.unwrap_or_default();
+    let catalog_by_id: HashMap<&str, &CatalogItem> =
+        catalog.iter().map(|c| (c.id.as_str(), c)).collect();
+
+    // Choose the most recent candidates before opening files on storage.
+    // Count only verified, accessible files toward the requested shelf size.
+    let mut candidates: Vec<_> = files
+        .into_iter()
+        .filter(|f| {
+            catalog_by_id
                 .get(f.catalog_item_id.as_str())
                 .is_some_and(|p| !p.kind.is_restricted())
-            {
-                if let Ok((active, _, _)) = open_playback_source(srv, &f.id).await {
-                    pairs.push((active, progress));
-                }
-            }
-        }
-    }
-
-    pairs.sort_by(|a, b| {
-        b.1.updated_at
-            .cmp(&a.1.updated_at)
-            .then_with(|| a.0.id.cmp(&b.0.id))
+        })
+        .filter_map(|f| progress_by_file.remove(&f.id))
+        .collect();
+    candidates.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.media_file_id.cmp(&b.media_file_id))
     });
 
-    if let Some(limit) = limit {
-        pairs.truncate(limit);
+    let mut pairs = Vec::new();
+    for progress in candidates {
+        if let Ok((active, _, _)) = open_playback_source(srv, &progress.media_file_id).await {
+            pairs.push((active, progress));
+            if limit == Some(pairs.len()) {
+                break;
+            }
+        }
     }
 
     let ids: Vec<_> = pairs.iter().map(|(file, _)| file.id.clone()).collect();

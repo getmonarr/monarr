@@ -1816,6 +1816,10 @@ fn modal_status_label(status: &str) -> &'static str {
     }
 }
 
+fn missing_seasons(raw: &str) -> bool {
+    raw.split(',').all(|part| part.trim().is_empty())
+}
+
 fn build_request_payload(
     title: String,
     kind: &str,
@@ -1826,9 +1830,10 @@ fn build_request_payload(
     seasons_raw: &str,
 ) -> Result<Value, &'static str> {
     let mut requested = Vec::new();
-    if kind == "tv" {
-        for value in split_csv(seasons_raw) {
-            match value.parse::<i32>() {
+    // Only a blank field means all seasons. Never discard malformed entries.
+    if kind == "tv" && !seasons_raw.trim().is_empty() {
+        for value in seasons_raw.split(',') {
+            match value.trim().parse::<i32>() {
                 Ok(n) if n >= 0 => requested.push(n),
                 _ => return Err("Enter season numbers separated by commas"),
             }
@@ -2191,14 +2196,15 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                     "Submitting...",
                     Box::new(move || st.req_submitting.get()),
                     Box::new(move || st.req_submitting.get()
-                        || (additional && st.req_seasons.with(|s| s.trim().is_empty()))),
+                        || (additional && st.req_seasons.with(|s| missing_seasons(s)))),
                     Box::new(move || {
                         if st.req_submitting.get_untracked()
                             || st.detail_epoch.get_untracked() != selection
                         {
                             return;
                         }
-                        if additional && st.req_seasons.get_untracked().trim().is_empty() {
+                        let seasons = st.req_seasons.get_untracked();
+                        if additional && missing_seasons(&seasons) {
                             app.toast("warn", "Enter the additional seasons you need.");
                             return;
                         }
@@ -2209,7 +2215,7 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                             tmdb_id,
                             year,
                             &poster_req,
-                            &st.req_seasons.get_untracked(),
+                            &seasons,
                         ) {
                             Ok(b) => b,
                             Err(msg) => {
@@ -2217,7 +2223,7 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                                 return;
                             }
                         };
-                        let scope = request_scope(kind, &st.req_seasons.get_untracked(), selected_4k);
+                        let scope = request_scope(kind, &seasons, selected_4k);
                         st.req_submitting.set(true);
                         run_api(
                             "POST",
@@ -3309,10 +3315,14 @@ mod tests {
             })
         );
 
-        assert!(
-            build_request_payload("Severance".to_string(), "tv", false, 0, 0, "", "1, nope",)
-                .is_err()
-        );
+        let tv = |raw: &str| build_request_payload("Severance".into(), "tv", false, 0, 0, "", raw);
+        assert!(tv("  ").unwrap().get("season_numbers").is_none());
+        assert_eq!(tv("0, 1").unwrap()["season_numbers"], json!([0, 1]));
+        assert!(super::missing_seasons(" , , "));
+        assert!(!super::missing_seasons("0"));
+        for raw in [",", " , , ", "1,", "1,,2", "1, nope", "-1", "2147483648"] {
+            assert!(tv(raw).is_err(), "accepted invalid seasons {raw:?}");
+        }
 
         let movie = build_request_payload("Dune".to_string(), "movie", false, 0, 0, "", "bad")
             .expect("movie ignores seasons input");

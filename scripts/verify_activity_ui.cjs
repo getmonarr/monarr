@@ -93,7 +93,22 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     button.getBoundingClientRect().height >= 44)));
   console.log('PASS phone row context and touch targets');
 
-  await page.setViewportSize({ width: 1280, height: 800 });
+  // A table row can grow beyond the requested height. Even a small mismatch
+  // accumulates until the keyboard target leaves the virtual window.
+  for (const [width, height] of [[768, 152], [1280, 58]]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.waitForFunction(expected => {
+      const table = document.querySelector('.pipeline-transfers .vscroll-table');
+      const rows = table?.querySelectorAll('tr.clickable');
+      return rows?.length && [...rows].every(row =>
+        Math.abs(row.getBoundingClientRect().height - expected) < 0.5);
+    }, height);
+    if (width === 768) {
+      await queue.getByRole('combobox', { name: 'Sort transfers' }).waitFor();
+      assert.ok(await queue.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    }
+  }
+  console.log('PASS tablet and desktop transfer row heights after resize');
   await queue.focus();
   await page.keyboard.press('j');
   const focused = queue.locator('.row-focused', { hasText: 'Night Ferry' });

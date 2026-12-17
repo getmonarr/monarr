@@ -580,7 +580,10 @@ pub fn resolve_route_and_canonicalize() -> Route {
     let route = Route::from_location(&pathname, &hash);
     let p = pathname.trim_end_matches('/');
     let h = hash.trim_start_matches('#').trim_start_matches('/');
-    if p.starts_with("/schedule") || ((p.is_empty() || p == "/") && h == "calendar") {
+    if p == "/calendar"
+        || p.starts_with("/schedule")
+        || ((p.is_empty() || p == "/") && h == "calendar")
+    {
         if let Ok(hist) = crate::api::window().history() {
             let search = loc.search().unwrap_or_default();
             let canonical = crate::api::cat2(&route.to_path(), &search);
@@ -1007,6 +1010,10 @@ mod route_tests {
 
     #[test]
     fn schedule_routes_fold_under_library() {
+        assert_eq!(
+            Route::from_location("/calendar", "").to_path(),
+            "/library/schedule"
+        );
         assert_eq!(
             Route::from_location("/schedule", ""),
             Route::Library(LibraryTab::Schedule)

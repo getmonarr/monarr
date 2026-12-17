@@ -578,6 +578,7 @@ fn is_spa_shell_route(path: &str) -> bool {
         || path == "/overview"
         || path == "/library"
         || path.starts_with("/library/")
+        || path == "/calendar"
         || path == "/schedule"
         || path.starts_with("/schedule/")
         || path == "/requests"
