@@ -703,20 +703,34 @@ impl Database {
         Ok(false)
     }
 
+    fn write_postprocess_job_v2(
+        conn: &rusqlite::Connection,
+        prepared: &PreparedPostprocessJobV2,
+    ) -> Result<()> {
+        let mut stmt = conn
+            .prepare_cached(Self::UPSERT_POSTPROCESS_JOB_V2_SQL)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        if !Self::exec_upsert_postprocess_job_v2(conn, &mut stmt, prepared)? {
+            return Err(MonarrError::Policy(
+                "postprocess job is actively claimed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Record execution history inside the caller's transaction, applying the
+    /// same catalog and active-lease protections as the standalone upsert.
+    pub fn insert_postprocess_job_v2_tx(
+        tx: &rusqlite::Transaction<'_>,
+        job: &PostprocessJobV2Row,
+    ) -> Result<()> {
+        Self::write_postprocess_job_v2(tx, &Self::prepare_postprocess_job_v2(job)?)
+    }
+
     pub async fn insert_postprocess_job_v2(&self, job: &PostprocessJobV2Row) -> Result<()> {
         let prepared = Self::prepare_postprocess_job_v2(job)?;
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare_cached(Self::UPSERT_POSTPROCESS_JOB_V2_SQL)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            if !Self::exec_upsert_postprocess_job_v2(conn, &mut stmt, &prepared)? {
-                return Err(MonarrError::Policy(
-                    "postprocess job is actively claimed".into(),
-                ));
-            }
-            Ok(())
-        })
-        .await
+        self.with_conn(move |conn| Self::write_postprocess_job_v2(conn, &prepared))
+            .await
     }
 
     pub async fn insert_postprocess_jobs_v2_batch(

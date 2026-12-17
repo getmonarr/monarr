@@ -1527,7 +1527,8 @@ impl TranscodeEngine {
                         created_at: now_dt,
                         updated_at: now_dt,
                     };
-                    Database::enqueue_postprocess_jobs_tx(&tx, &[row])?;
+                    // Direct execution can finish without a previously queued job.
+                    Database::insert_postprocess_job_v2_tx(&tx, &row)?;
                 }
                 tx.commit()
                     .map_err(|e| MonarrError::Database(e.to_string()))

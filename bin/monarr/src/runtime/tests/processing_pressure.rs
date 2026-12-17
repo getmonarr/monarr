@@ -478,7 +478,10 @@ async fn admission_overlap_usenet_queue_offline_transcode_and_hls_capacity_conte
         .await
         .expect("offline transcode completed after lease drop")
         .expect_err("offline transcode must propagate ffprobe failure");
-    assert!(!transcode_err.to_string().is_empty());
+    assert!(
+        matches!(&transcode_err, MonarrError::Storage(reason) if reason.contains("ffprobe")),
+        "expected the original probe failure, got {transcode_err:?}"
+    );
 
     let jobs = rt
         .db
@@ -489,7 +492,8 @@ async fn admission_overlap_usenet_queue_offline_transcode_and_hls_capacity_conte
         .iter()
         .find(|j| j.id == "tdarr:mf-pressure-1")
         .expect("persisted transcode job row");
-    assert_eq!(failed_job.status, "failed");
+    assert_eq!(failed_job.status, "dead_letter");
+    assert_eq!(failed_job.detail_json["reason"], transcode_err.to_string());
 
     let snap_after_transcode = rt.admission.snapshot();
     assert_eq!(snap_after_transcode.heavy_available, 1);
@@ -1026,7 +1030,8 @@ async fn external_tools_overlap_cpu_hls_offline_transcode_and_par2_repair() {
         .await
         .expect("offline transcode finished")
         .expect("offline transcode succeeded");
-    assert_eq!(transcode_out["status"], "completed_copy_on_write");
+    assert_eq!(transcode_out["status"], "succeeded");
+    assert_eq!(transcode_out["mode"], "copy_on_write");
     assert_eq!(transcode_out["executed"], true);
 
     let jobs = rt
@@ -1038,7 +1043,8 @@ async fn external_tools_overlap_cpu_hls_offline_transcode_and_par2_repair() {
         .iter()
         .find(|j| j.id == "tdarr:mf-ext-1")
         .expect("durable transcode job row");
-    assert_eq!(row.status, "completed_copy_on_write");
+    assert_eq!(row.status, "succeeded");
+    assert_eq!(row.detail_json["execution_mode"], "copy_on_write");
 
     let final_snap = rt.admission.snapshot();
     assert_eq!(final_snap.heavy_available, 1);
